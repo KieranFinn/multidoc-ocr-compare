@@ -74,5 +74,7 @@ out_layout/
 # 泛化重构多版本重跑产物（可按命令复现）
 out_layout_*/
 layoutx/data/
+# audit_verify.py 生成物（含本机绝对路径与生成时间，可重跑）
+audit_run.json
 # 一次性扫描脚本: 量误杀面用, 跑完即弃
 _scan_guard.py

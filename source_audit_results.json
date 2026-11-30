@@ -1,0 +1,77 @@
+{
+  "OLD_RIGHT": {
+    "13563549": [
+      "title_en"
+    ],
+    "13564024": [
+      "title_en"
+    ],
+    "13564173": [
+      "authors"
+    ],
+    "13564468": [
+      "authors"
+    ],
+    "13564494": [
+      "affiliations"
+    ],
+    "13564499": [
+      "title_en"
+    ],
+    "13567051": [
+      "title_en"
+    ]
+  },
+  "BOTH_PARTIAL": {
+    "13564027": [
+      "title",
+      "title_en"
+    ],
+    "13564202": [
+      "authors"
+    ],
+    "13564392": [
+      "affiliations"
+    ],
+    "13564436": [
+      "title",
+      "title_en"
+    ],
+    "13564468": [
+      "title",
+      "title_en"
+    ],
+    "13564488": [
+      "title_en",
+      "affiliations"
+    ],
+    "13565663": [
+      "title"
+    ],
+    "13567094": [
+      "title_en"
+    ],
+    "13567111": [
+      "title_en"
+    ],
+    "13567139": [
+      "title_en"
+    ],
+    "13567494": [
+      "authors"
+    ],
+    "13568651": [
+      "authors",
+      "keywords"
+    ],
+    "13569382": [
+      "affiliations"
+    ],
+    "13569394": [
+      "affiliations"
+    ],
+    "13569404": [
+      "affiliations"
+    ]
+  }
+}

@@ -1,40 +1,40 @@
 {
   "total": 953,
   "categories": {
-    "新版更优": 709,
-    "一致": 227,
-    "双错且不同": 17
+    "一致": 221,
+    "新版更优": 730,
+    "双错且不同": 2
   },
   "fields": {
     "title": {
-      "same": 787,
-      "new_better": 152,
-      "different_unresolved": 14
+      "same": 794,
+      "new_better": 156,
+      "different_unresolved": 3
     },
     "title_en": {
-      "new_better": 393,
-      "same": 540,
-      "different_unresolved": 20
+      "same": 559,
+      "new_better": 387,
+      "different_unresolved": 7
     },
     "authors": {
       "same": 868,
-      "new_better": 58,
-      "different_unresolved": 27
+      "new_better": 67,
+      "different_unresolved": 18
     },
     "affiliations": {
-      "same": 588,
-      "new_better": 312,
-      "different_unresolved": 53
+      "same": 622,
+      "new_better": 298,
+      "different_unresolved": 33
     },
     "keywords": {
-      "same": 900,
-      "different_unresolved": 35,
-      "new_better": 18
+      "same": 892,
+      "different_unresolved": 26,
+      "new_better": 35
     },
     "keywords_en": {
-      "same": 750,
-      "new_better": 187,
-      "different_unresolved": 16
+      "same": 704,
+      "new_better": 245,
+      "different_unresolved": 4
     }
   }
 }
