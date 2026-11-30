@@ -7,8 +7,16 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = os.path.dirname(HERE)
-OUT = os.path.join(PIPE, "out")
+ROOT = os.path.join(PIPE, "out")
 ANCHORS = ["13569913", "13567494", "13568651", "13569417", "13569428", "13564500", "13564501", "13569720"]
+
+
+def configure(root=None):
+    """设定本轮数据根目录。只在入口调用一次，单篇函数不持有跨篇可变状态。"""
+    global ROOT
+    if root:
+        ROOT = os.path.abspath(root)
+    return ROOT
 
 
 def load(path):
@@ -17,7 +25,7 @@ def load(path):
 
 
 def pages(doc):
-    folder = os.path.join(OUT, doc, "unified")
+    folder = os.path.join(ROOT, doc, "unified")
     names = [n for n in os.listdir(folder) if re.fullmatch(r"page_\d+\.json", n)]
     return [load(os.path.join(folder, n)) for n in sorted(names, key=lambda n: int(n[5:-5]))]
 
@@ -145,9 +153,12 @@ def fingerprint(doc):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default=ROOT, help="数据集 out 目录（含 <doc>/unified 与 <doc>/merged）")
     ap.add_argument("--out", default=os.path.join(HERE, "fingerprints.jsonl"))
+    ap.add_argument("--clusters", default=os.path.join(HERE, "clusters.json"))
     args = ap.parse_args()
-    docs = sorted(n for n in os.listdir(OUT) if n.isdigit() and os.path.isdir(os.path.join(OUT, n)))
+    configure(args.root)
+    docs = sorted(n for n in os.listdir(ROOT) if n.isdigit() and os.path.isdir(os.path.join(ROOT, n)))
     records = []
     for i, doc in enumerate(docs, 1):
         try:
@@ -167,7 +178,7 @@ def main():
                 for i, (k, v) in enumerate(ordered)]
     summary = {"total": len(records), "clusters": len(clusters), "cluster_list": clusters,
                "anchors": {d: next((c["cluster_id"] for c in clusters if d in c["docs"]), None) for d in ANCHORS}}
-    with open(os.path.join(HERE, "clusters.json"), "w", encoding="utf-8") as f:
+    with open(args.clusters, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(json.dumps({"total": len(records), "clusters": len(clusters), "head": [(c["cluster_id"], c["count"], c["key"]) for c in clusters[:12]], "anchors": summary["anchors"]}, ensure_ascii=False, indent=2))
 

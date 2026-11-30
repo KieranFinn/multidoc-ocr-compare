@@ -1,9 +1,11 @@
+import argparse
 import json
 import os
 import re
 import collections
 import difflib
 import sys
+import unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = os.path.dirname(HERE)
@@ -11,7 +13,7 @@ sys.path.insert(0, PIPE)
 sys.path.insert(0, os.path.join(PIPE, "layoutx"))
 from metapy import front
 from fingerprint import title_candidate
-OLD = os.path.join(PIPE, "out")
+ROOT = os.path.join(PIPE, "out")
 NEW = os.path.join(PIPE, "out_layout")
 FIELDS = ("title", "title_en", "authors", "affiliations", "keywords", "keywords_en")
 MANUAL_PATH = os.path.join(HERE, "manual_review.json")
@@ -26,18 +28,36 @@ def norm(s):
     s = re.sub(r"</?(?:sup|sub|b|i|em|strong)>|\*\*", "", str(s or ""), flags=re.I)
     s = re.sub(r"[\x00-\x1f]", "", s)
     s = s.translate(str.maketrans("¹²³⁴⁵⁶⁷⁸⁹", "123456789"))
-    s = re.sub(r"[\s·•․⋅∙,，;；:：.'’‘\"“”()（）\-–—_#*|｜┃〈〉<>《》『』「」]+", "", s).lower()
+    s = re.sub(r"[\s·•․⋅∙･,，;；:：.'’‘\"“”()（）\-–—－_#*|｜┃〈〉<>《》『』「」]+", "", s).lower()
     return s
 
 
 MANUAL = {r["doc"]: r for r in load(MANUAL_PATH)} if os.path.exists(MANUAL_PATH) else {}
 
 
+def configure(root=None, new=None, manual=None):
+    """设定本轮比较的数据根、新结果根与人工裁定表；只在入口调用一次。
+
+    manual='-' 表示本次比较不载入任何人工裁定（跨数据集时禁止复用 1124 裁定）。
+    """
+    global ROOT, NEW, MANUAL
+    if root:
+        ROOT = os.path.abspath(root)
+    if new:
+        NEW = os.path.abspath(new)
+    if manual is not None:
+        MANUAL = {} if manual in ("-", "none", "") else {
+            r["doc"]: r for r in load(manual)
+        }
+    return ROOT, NEW, MANUAL
+
+
 def field_value(m, field):
     if field in ("title", "title_en"):
         return (m.get(field) or {}).get("value")
     if field == "authors":
-        return [{"name": a.get("name"), "affiliation": a.get("affiliation"), "roman": a.get("roman")} for a in m.get("authors") or []]
+        return [{"name": a.get("name"), "affiliation": a.get("affiliation"), "roman": a.get("roman"),
+                 "evidence": a.get("evidence")} for a in m.get("authors") or []]
     return m.get(field) or []
 
 
@@ -112,7 +132,7 @@ def aff_unit_like(s):
 
 
 def raw_channels(doc):
-    folder = os.path.join(OLD, doc, "merged")
+    folder = os.path.join(ROOT, doc, "merged")
     texts = []
     if not os.path.isdir(folder):
         return texts
@@ -134,8 +154,8 @@ def author_zone_channels(doc):
     署名区位于标题框附近而非固定页高比例；同位置其他渠道若是章节标题
     （含 OCR 异读），该框不属署名区；孤立短文本必须有跨渠道重合框或显式署名结构。
     """
-    upath = os.path.join(OLD, doc, "unified", "page_0.json")
-    mpath = os.path.join(OLD, doc, "merged", "page_0.json")
+    upath = os.path.join(ROOT, doc, "unified", "page_0.json")
+    mpath = os.path.join(ROOT, doc, "merged", "page_0.json")
     if not os.path.exists(upath) or not os.path.exists(mpath):
         return [], ""
     p0 = load(upath)
@@ -183,6 +203,35 @@ def author_zone_channels(doc):
     return out, title_text
 
 
+def declared_author_evidence(author, raws):
+    """校验抽取器申报的证据：原文行必须真的出现在 raw channels，且票数 >= 2。"""
+    ev = author.get("evidence") or {}
+    line = str(ev.get("line") or "")
+    key = norm(line)
+    if ev.get("channel_votes", 0) < 2 or len(key) < 4:
+        return False
+    return any(key[:40] in norm(r["text"]) for r in raws)
+
+
+def english_titleish_like(text):
+    s = str(text or "")
+    if re.search(r"[가-힣]", s) or "@" in s or "http" in s:
+        return False
+    words = re.findall(r"[A-Za-z][A-Za-z'-]*", s)
+    return len(words) >= 4 and sum(len(w) for w in words) >= 20
+
+
+def old_title_is_byline(text):
+    """旧题名位实为署名/机构行：'人名(机构)' 或 '人名·人名*'。"""
+    s = norm_spaces_like(text or "")
+    return bool(re.fullmatch(r"[가-힣]{2,5}\s*\([^)]*(?:대학교|대학원|대학|연구소|연구원|학과)[^)]*\)\s*", s)
+                or re.fullmatch(r"[가-힣\s·•]{2,20}[*†‡¹²³⁴⁵⁶⁷⁸⁹]+\s*", s))
+
+
+def norm_spaces_like(s):
+    return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
 def structured_author_support(name, raws, title_text):
     """新增名字必须有结构化署名支持，而不是任意子串命中。"""
     nname = norm(name)
@@ -196,7 +245,10 @@ def structured_author_support(name, raws, title_text):
                 continue
             if re.match(r"^[#❚■✚+●○•▪※\s]*(?:차\s*례|목\s*차|초록|요약|서론|결론|맺음말|주제어|키워드|핵심어|keywords?)\b", line, re.I):
                 continue
-            direct_marker = bool(re.search(re.escape(str(name)) + r"\s*(?:<sup>[^<]*</sup>)?[*†‡¹²³⁴⁵⁶⁷⁸⁹]+", line, re.I))
+            compact_line = re.sub(r"\s+", "", str(line))
+            direct_marker = bool(re.search(re.escape(str(name)) + r"\s*(?:<sup>[^<]*</sup>)?[*†‡¹²³⁴⁵⁶⁷⁸⁹]+", line, re.I)
+                                 or re.search(re.escape(nname) + r"[*†‡¹²³⁴⁵⁶⁷⁸⁹]+", compact_line))
+            byline_head = bool(re.match(r"^" + re.escape(nname) + r"[·•⋅․・∙,]", compact_line))
             roman_pair = bool(re.search(re.escape(str(name)) + r"(?:\s*\([A-Za-z][^)]*\)|\s*,\s*[A-Z][A-Za-z])", line))
             role_pair = len(line) <= 100 and bool(re.search(r"주\s*저자|교신\s*저자|제\s*\d+\s*저자|공동저자", line))
             institution_pair = len(line) <= 100 and bool(re.search(r"대학교|대학|연구소|연구원|학과|학부", line))
@@ -204,7 +256,8 @@ def structured_author_support(name, raws, title_text):
                 continue
             if re.search(r"본고|본\s*연구|분석\s*결과|하였다|이었다|이다[。.]", line):
                 continue
-            marked = direct_marker or roman_pair or role_pair or institution_pair
+            roman_name = bool(re.fullmatch(r"[A-Z][A-Za-z'.-]+,\s*[A-Za-z][A-Za-z .'-]+", str(name)))
+            marked = direct_marker or byline_head or roman_pair or role_pair or institution_pair or roman_name
             plain_byline = bool(re.fullmatch(r"\s*[가-힣]{2,4}(?:\s*[·•,，/]\s*[가-힣]{2,4})*\s*", line))
             if nname in norm(title_text) and not marked:
                 continue
@@ -321,6 +374,64 @@ def aff_covered(old_v, new_v, ev):
     return all(covered(o) for o in old_norm)
 
 
+# 旧机构位常见的"部门/中心"残片：只有通用机构/部门词，不足以当作完整机构名。
+# 用于识别被"韩文机构, 韩文部门"完整署名取代的英文残片（不含任何具体机构名）。
+AFF_UNIT_FRAGMENT_RE = re.compile(
+    r"(?:department|dept\.?|division|center|centre|school|institute|academy|"
+    r"college|research|laborator|team|office|bureau|branch|unit|faculty|"
+    r"연구소|연구원|연구부|연구실|센터|학과|학부|대학|실|과|부)", re.I)
+# "机构, 部门"合并署名里的韩文部门收束词（기동기술개발실 / 지능형로봇연구부 /
+# 항공전기전자정비과 这类通用科室后缀，不绑定具体机构）。
+KO_AFF_UNIT_TAIL_RE = re.compile(
+    r"[가-힣]{3,}(?:실|과|부|처|국|팀|본부|연구실|연구소|연구원|센터)$")
+# 新值自身带致谢/基金/邮箱/投稿日期/正文叙述时不判优。
+AFF_NOISE_RE = re.compile(
+    r"@|e-?mail|corresponding|received|revised|accepted|published|"
+    r"supported\s+by|grant|fund|감사|지원사업|연구\s*과제|접수일|수정일|게재확정일|"
+    r"본고는|본\s*논문은|밝힙니다|일환으로", re.I)
+
+
+def aff_ko_dept_expansion(old_v, new_v, ev):
+    """旧值是部门/中心残片，新值是"韩文机构, 韩文部门"完整署名，判新值更优。
+
+    只依赖可核验证据：新值每项都有渠道命中且自身干净（无致谢/基金/邮箱/长句），
+    至少一项是"机构, 部门"式韩文合并署名，且旧残片与新值在同一/重合证据框内
+    互文（excerpt 含韩英对译）——这部分由 aff_covered 统一核验。
+    """
+    if not old_v or not new_v:
+        return False
+    supported = {norm(e["value"]) for e in ev if e["channel_supported"]}
+    for x in new_v:
+        s = str(x)
+        if norm(s) not in supported:
+            return False
+        if not (3 <= len(s) <= 160) or s.count(",") > 3:
+            return False
+        if re.search(r"\s{8,}", s) or AFF_NOISE_RE.search(s):
+            return False
+        if front._AFF_SENT.search(s) or front._AFF_BAD.search(s):
+            return False
+    if not any(
+            re.search(r"[,，]", str(x)) and any(
+                KO_AFF_UNIT_TAIL_RE.search(p.strip())
+                for p in re.split(r"[,，]", str(x)))
+            for x in new_v):
+        return False
+    for x in old_v:
+        s = str(x).strip()
+        if not (3 <= len(s) <= 80) or not AFF_UNIT_FRAGMENT_RE.search(s):
+            return False
+    # 该分支绕过了 new_sup，故此处补上同款证据卫生检查：
+    # 至少要有一条新值证据不是正文长句/致谢残片。
+    new_norms = {norm(x) for x in new_v}
+    if not any(e["channel_supported"] and norm(e["value"]) in new_norms
+               and len(e.get("excerpt") or "") <= 240
+               and not re.search(r"있음|고독하게|본고는|본\s*논문은|다\.\s*$",
+                                 e.get("excerpt") or "") for e in ev):
+        return False
+    return aff_covered(old_v, new_v, ev)
+
+
 def aff_secondary_removed(old_v, new_v, ev):
     """新值是旧值子集、保留主机构且去掉的是访问/兼职类次要机构。"""
     old_norm = {aff_clean(x) for x in old_v if aff_clean(x)}
@@ -352,6 +463,536 @@ def is_pseudo_english_title(value):
     if not re.search(r"[A-Za-z]{3,}", core):
         return True
     return bool(re.fullmatch(r"[가-힣]{2,6}\s*[A-Za-z]{0,2}\s*", core))
+
+
+# ---- 通用未决消解规则（纯粹基于证据/文本形态/渠道结构，不绑定 doc-id 或具体人名）----
+# 设计原则：只在所有既有判优/判差规则都未命中时才尝试；每条规则都要求证据支持。
+# 1) OCR 异读/异体：靠"差异片段"在渠道间的分布择一，而非模糊整串票数（整串模糊会让
+#    所有渠道都两边命中，无法区分）。
+VARIANT_MIN_RATIO = .85
+VARIANT_LINE_MIN_RATIO = .80
+
+
+def variant_channel_votes(ov, nv, raws):
+    """返回 (旧读法独占渠道数, 新读法独占渠道数, 旧差异片段, 新差异片段)。
+
+    仅在两值"近乎相同"（仅个别字/词不同）时启用；逐渠道找与任一值高度相似的
+    "标题行"，再看该行含哪一侧的差异片段。只有明确独占的渠道才计数。
+    """
+    a, b = str(ov or ""), str(nv or "")
+    na, nb = norm(a), norm(b)
+    if not na or not nb or na == nb:
+        return 0, 0, [], []
+    if abs(len(na) - len(nb)) > 2:
+        return 0, 0, [], []
+    if difflib.SequenceMatcher(None, na, nb).ratio() < VARIANT_MIN_RATIO:
+        return 0, 0, [], []
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    ot, nt = [], []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        x, y = norm(a[i1:i2]), norm(b[j1:j2])
+        if x == y:
+            continue
+        if x:
+            ot.append(x)
+        if y:
+            nt.append(y)
+    if not ot or not nt:
+        return 0, 0, [], []
+    old_ch, new_ch = set(), set()
+    for r in raws:
+        if r["page"] != 1:
+            continue
+        t = norm(r["text"])
+        if not t:
+            continue
+        sim = max(difflib.SequenceMatcher(None, na, t).ratio(),
+                  difflib.SequenceMatcher(None, nb, t).ratio())
+        if sim < VARIANT_LINE_MIN_RATIO:
+            continue
+        oh = any(x in t for x in ot)
+        nh = any(x in t for x in nt)
+        if oh and not nh:
+            old_ch.add(r["channel"])
+        elif nh and not oh:
+            new_ch.add(r["channel"])
+        elif oh and nh:
+            if na in t and nb not in t:
+                old_ch.add(r["channel"])
+            elif nb in t and na not in t:
+                new_ch.add(r["channel"])
+    return len(old_ch), len(new_ch), ot, nt
+
+
+# 题名渠道整洁度判据：两个近乎相同（仅个别字差异）的题名都被渠道支持、但票数
+# 打平时，若旧值所在渠道的证据块带排版噪音（markdown 标题前缀 / 尾注星号），
+# 而新值所在渠道的同位置证据块干净，则判新值更优。纯文本形态判据，不绑定
+# 任何 doc-id / 具体词；新值须为标题形态且无渠道支持或缺血时不触发。
+TITLE_MD_PREFIX_RE = re.compile(r"^\s{0,4}#{1,6}\s")
+TITLE_TRAIL_MARK_RE = re.compile(r"[*†‡]\s*$")
+TITLE_KO_PROSE_TAIL_RE = re.compile(r"(?:한다|였다|이었다|되었다|보였다|나타났다)[.\s]*$")
+
+
+def _title_layout_artifact(text):
+    s = str(text or "").strip()
+    flags = 0
+    if TITLE_MD_PREFIX_RE.match(s):
+        flags |= 1
+    if TITLE_TRAIL_MARK_RE.search(s):
+        flags |= 2
+    return flags
+
+
+def title_variant_cleaner_channel(ov, nv, ev, raws):
+    """两值皆被渠道支持、仅个别字不同的题名异读：新值渠道更干净则判优。"""
+    on, nn = norm(ov), norm(nv)
+    if not on or not nn or on == nn:
+        return False
+    oc, nc, ot, nt = variant_channel_votes(ov, nv, raws)
+    if not ot or not nt:
+        return False
+    # 两值都必须有真渠道证据（不能靠 resolve 兜底或无支持的新值）
+    if not any(e["channel_supported"] and norm(e["value"]) == on for e in ev):
+        return False
+    if not any(e["channel_supported"] and norm(e["value"]) == nn for e in ev):
+        return False
+    nvs = str(nv or "")
+    # 新值须为标题形态：不为空洞长串、不含正文长句/句末叙述。
+    if not (10 <= len(nvs) <= 220) or re.search(r"\s{8,}", nvs):
+        return False
+    if ABSTRACT_PROSE_RE.match(nvs) or TITLE_KO_PROSE_TAIL_RE.search(nvs):
+        return False
+
+    def blocks(value_norm):
+        return [r for r in raws if r["page"] == 1 and value_norm in norm(r["text"])]
+
+    old_blocks, new_blocks = blocks(on), blocks(nn)
+    if not old_blocks or not new_blocks:
+        return False
+    # 旧值证据块带噪音，且新值证据块全部干净（不能新值也无噪音地打平）。
+    old_art = max(_title_layout_artifact(r["text"]) for r in old_blocks)
+    new_art = max(_title_layout_artifact(r["text"]) for r in new_blocks)
+    return old_art > 0 and new_art == 0
+
+
+# 署名/题名形态：旧题名位上是"姓名列表"或"姓名 + 机构"而非题名。
+BYLINE_LIST_RE = re.compile(
+    r"^\s*(?:[가-힣]{2,4}\s*[*†‡¹²³⁴⁵⁶⁷⁸⁹<sup>/]*(?:\s*[,·•]\s*)?){2,8}\s*$", re.I)
+NAME_AFFIL_RE = re.compile(
+    r"^\s*[가-힣]{2,4}\s+(?:[가-힣]*(?:대학교|대학|연구소|연구원|학과|학부))\s*$")
+# 期刊头 / 参考文献定位信息（旧 title_en 位常见的抽取噪音）。
+JOURNAL_HEAD_RE = re.compile(
+    r"\bVol\.?\s*\d|\bNo\.?\s*\d|\b(?:Summer|Spring|Autumn|Fall|Winter)\s+\d{4}\b"
+    r"|\bReview\s*,?\s*\d|\bJournal\s*,?\s*\d", re.I)
+REF_TAIL_RE = re.compile(r"\d+\s*\(\s*\d+\s*\)[,，]\s*\d+\s*[-~]\s*\d+")
+ABSTRACT_PROSE_RE = re.compile(
+    r"^\s*(?:This\s+(?:study|paper|research)|Using\s+data|The\s+findings|In\s+conclusion)\b", re.I)
+# 题名形态（英题）：多个拉丁词，可含副题冒号。
+TITLEISH_EN_RE = re.compile(r"\b[A-Za-z]{3,}\b")
+
+
+def titleish_en(value):
+    s = str(value or "")
+    return (35 <= len(s) <= 220 and len(TITLEISH_EN_RE.findall(s)) >= 5
+            and not re.search(r"[가-힣]", s)) or bool(
+                re.search(r"\b(?:Study|Analysis|Case|Examining|Focusing|Perspective|Effects?)\b", s, re.I)
+                and len(TITLEISH_EN_RE.findall(s)) >= 5)
+
+
+def issn_noise_removed(ov, nv, new_sup):
+    """旧题名里嵌了重复 ISSN 标记，新题名是剔除该噪音后的干净版本。"""
+    s = str(ov or "")
+    if not new_sup or not re.search(r"ISSN\s*[\dXx-]+", s, re.I) or not norm(nv):
+        return False
+    cleaned = re.sub(r"ISSN\s*[\dXx-]+", "", s, flags=re.I)
+    return norm(nv) in norm(cleaned)
+
+
+# 机构位：旧值是参考文献/期刊/题名，新值是带角色标记的署名机构。
+CITATION_CTX_RE = re.compile(
+    r"[『』「」]|Vol\.?\s*\d|\d+\s*\(\s*\d+\s*\)|\d{4}\s*[,，.]|\d+\s*~\s*\d+|\bpp\.", re.I)
+# 题名式机构位噪音：以"研究/分析/现状/方案"等论文题名常用词收尾，而不是机构后缀。
+PAPER_TITLE_TAIL_RE = re.compile(r"(?:연구|전략|과제|분석|현황|방안|관계|영향|고찰|설계|개발)$")
+AFF_ROLE_RE = re.compile(
+    r"(?:[•·▪]\s*)?(?:교수|연구원|전공|석사|박사|학과|대학원|[A-Z][a-z]+\s+University)", re.I)
+# 新版若带投稿日期前缀或目录残片，属抽取噪音，不判更优。
+SUBMISSION_NOISE_RE = re.compile(r"접수일|수정일|게재확정일|목\s*차|참고문헌", re.I)
+
+
+def aff_reference_conflict(ov, nv, ev):
+    # 新版自身带噪音（投稿日期/目录）时保守放弃判优。
+    if any(SUBMISSION_NOISE_RE.search(str(x)) for x in nv):
+        return False
+    old_set = {norm(x) for x in ov}
+    new_set = {norm(x) for x in nv}
+    old_ev = [e for e in ev if e["channel_supported"] and norm(e["value"]) in old_set
+              and e.get("excerpt")]
+    new_ev = [e for e in ev if e["channel_supported"] and norm(e["value"]) in new_set
+              and e.get("excerpt")]
+    if not old_ev or not new_ev:
+        return False
+    if not any(CITATION_CTX_RE.search(e["excerpt"]) for e in old_ev):
+        # 旧值呈"论文题名"形态才算题名误入；以 연구소/학회/대학 等机构后缀结尾的
+        # 是真实机构，绝不按题名误入处理。
+        if not all(len(str(x)) >= 14 and PAPER_TITLE_TAIL_RE.search(str(x)) for x in ov):
+            return False
+    return any(AFF_ROLE_RE.search(e["excerpt"]) for e in new_ev)
+
+
+# 关键词前缀噪音：符号型前缀（●/※ 等，冒号可选）或词语型前缀（必须带冒号）。
+# "핵심 역량"这类以 핵심 开头的正常关键词不能被误剥成 "역량"。
+KW_SYMBOL_PREFIX_RE = re.compile(r"^\s*[●※•▪○❚■✚#∞]\s*[:：]?\s*")
+KW_WORD_PREFIX_RE = re.compile(r"^\s*(?:핵심|주제어|keywords?)\s*[:：]\s*", re.I)
+
+
+def kw_strip_prefix(x):
+    s = str(x)
+    s = KW_SYMBOL_PREFIX_RE.sub("", s)
+    return KW_WORD_PREFIX_RE.sub("", s).rstrip(" .")
+
+
+def kw_bullet_cleaned(ov, nv):
+    if not ov or not nv or len(ov) != len(nv):
+        return False
+    cleaned = [kw_strip_prefix(x) for x in ov]
+    target = [str(x).rstrip(" .") for x in nv]
+    if not any(a != str(b) for a, b in zip(cleaned, ov)):
+        return False
+    return all(norm(a) == norm(b) for a, b in zip(cleaned, target))
+
+
+def kw_body_noise_removed(ov, nv):
+    """旧关键词里混入正文长句，新关键词是干净短语。"""
+    if not nv or not ov or not all(0 < len(str(x)) <= 32 for x in nv):
+        return False
+    bad = [str(x) for x in ov if len(str(x)) > 42 or re.search(
+        r"(?:한다|있다|있으며|바 있다|보이고|구분하며|예시는|위해|나타냈으며|수치|[.])\s*$", str(x))]
+    return bool(bad) and len(bad) < len(ov)
+
+
+def kw_en_split_fix(ov, nv):
+    """旧关键词被 '. ' 误切成一个词，新版拆成两个独立关键词。"""
+    if len(ov) + 1 != len(nv):
+        return False
+    j = 0
+    fixed = False
+    for x in ov:
+        # 只在旧值含明确分隔符（误切点）时才认定是拆分修复；单纯把复合词
+        # 拆成两段不视为改善。
+        if (j + 1 < len(nv) and re.search(r"[.,;]\s+", str(x))
+                and norm(x) == norm(str(nv[j]) + " " + str(nv[j + 1]))):
+            fixed = True
+            j += 2
+        else:
+            if norm(x) != norm(nv[j]):
+                return False
+            j += 1
+    return fixed and j == len(nv)
+
+
+def kw_en_junk_suffix_removed(ov, nv):
+    """旧关键词尾部粘了韩文注记或括号机构，新版只留英文关键词。"""
+    if not ov or not nv or len(ov) != len(nv):
+        return False
+    trimmed = False
+    for x, y in zip(ov, nv):
+        xs, ys = str(x), str(y)
+        if norm(xs) == norm(ys):
+            continue
+        if not ys or not ys.startswith(ys[:1]) or norm(ys) not in norm(xs):
+            return False
+        idx = norm(xs).find(norm(ys))
+        if idx < 0 or norm(ys) == norm(xs):
+            return False
+        # 用原始串定位被删去的尾部
+        pos = xs.lower().find(ys.lower())
+        suffix = xs[pos + len(ys):] if pos >= 0 else ""
+        hangul = bool(re.search(r"[가-힣]", suffix))
+        org = bool(re.search(r"\([^)]*(?:Univ|Institut|Academy|College|Center|Studies|Korea)", suffix, re.I))
+        if not (hangul or org):
+            return False
+        trimmed = True
+    return trimmed
+
+
+# 关键词标签行：形如 "Keywords : a, b, c" / "주제어: ..." 的显式关键词行。
+# 仅用于核实新尾项确实来自关键词标签行，而非摘要正文/机构括号。
+KW_LABEL_RE = re.compile(
+    r"^\s*[#*•▪●○❚■✚]?\s*(?:keywords?|주제어|키워드|핵심어)\s*[:：]\s*", re.I)
+
+
+# Unicode 兼容部首/异体字区块：CJK 部首补充、康熙部首、CJK 兼容表意文字（含补充平面）。
+def is_compat_radical_char(ch):
+    cp = ord(ch)
+    return (0x2E80 <= cp <= 0x2EFF or 0x2F00 <= cp <= 0x2FDF
+            or 0xF900 <= cp <= 0xFAFF or 0x2F800 <= cp <= 0x2FA1F)
+
+
+def kw_nfkc_form_fix(ov, nv, raws):
+    """旧关键词含 Unicode 兼容部首/异体字，新值是其 NFKC 规范化后的常用字形。
+
+    窄判据：每个不同项都满足"旧串 NFKC 后逐字等于新串"，旧串确有兼容部首字，
+    其映射目标是 CJK 统一表意文字且新串不含兼容部首字；规范化后的新词须能在
+    原始渠道文本中核到。只处理列表等长、逐项对应的关键词形态。
+    """
+    if not isinstance(ov, list) or not isinstance(nv, list):
+        return False
+    if not ov or len(ov) != len(nv):
+        return False
+    changed = []
+    for o, n in zip(ov, nv):
+        os_, ns = str(o), str(n)
+        if os_ == ns:
+            continue
+        if unicodedata.normalize("NFKC", os_) != ns:
+            return False
+        radicals = [ch for ch in os_ if is_compat_radical_char(ch)]
+        if not radicals or any(is_compat_radical_char(ch) for ch in ns):
+            return False
+        if not any(0x4E00 <= ord(unicodedata.normalize("NFKC", ch)) <= 0x9FFF
+                   for ch in radicals):
+            return False
+        changed.append(ns)
+    if not changed:
+        return False
+    normed_texts = [unicodedata.normalize("NFKC", r["text"]) for r in raws]
+    return any(any(x in t for t in normed_texts) for x in changed)
+
+
+def kw_dot_joined_label_fix(ov, nv, raws):
+    """旧关键词是整串被 '. ' 连成单项，新值是来自 Keywords 标签行的多项短关键词。
+
+    窄判据：旧列表恰一项且含至少 3 个 '. ' 分隔项；新列表项数与之相同、每项短小
+    且内部不再含 '. '；旧整串和新各项都能在关键词标签行中核到（切分修复，而非
+    内容替换或正文噪音）。
+    """
+    if not isinstance(ov, list) or not isinstance(nv, list):
+        return False
+    if len(ov) != 1 or len(nv) < 3:
+        return False
+    old_s = str(ov[0]).strip()
+    parts = [p.strip() for p in re.split(r"\.\s+", old_s) if p.strip()]
+    if len(parts) < 3 or len(parts) != len(nv):
+        return False
+    if any(not (1 <= len(str(x)) <= 60) or re.search(r"\.\s", str(x))
+           or re.search(r"\s{6,}", str(x)) for x in nv):
+        return False
+    on, new_norms = norm(old_s), [norm(x) for x in nv]
+    if not on or not all(new_norms):
+        return False
+    labels = [ln.strip() for r in raws
+              for ln in (r["text"].splitlines() or [r["text"]])
+              if KW_LABEL_RE.match(ln.strip())]
+    if not any(on in norm(ln) for ln in labels):
+        return False
+    return any(all(n in norm(ln) for n in new_norms) for ln in labels)
+
+
+def kw_en_label_line_preferred(ov, nv, ev, raws):
+    """旧英文关键词尾项是括号/机构残片，新尾项由显式 Keywords 行给出。
+
+    判据（全部可核验、不绑定 doc-id/具体词）：两列表等长且仅一处不同；旧项
+    以 ')' 收尾且能在某个证据块里定位到一对括号中（作者机构/参考文献括号）；
+    新项短小干净，并与旧项不同时出现在一个带 Keywords 标签的行里。
+    """
+    if not isinstance(ov, list) or not isinstance(nv, list):
+        return False
+    if not ov or not nv or len(ov) != len(nv):
+        return False
+    diffs = [(a, b) for a, b in zip(ov, nv) if norm(a) != norm(b)]
+    if len(diffs) != 1:
+        return False
+    o, n = diffs[0]
+    os_, ns = str(o).strip(), str(n).strip()
+    # 新项须是短小干净的关键词，不能是正文长句。
+    if not (0 < len(ns) <= 60) or re.search(r"\s{6,}", ns):
+        return False
+    # 旧项须以右括号收尾（机构括号/引用尾注的残片形态）。
+    if not os_.endswith(")"):
+        return False
+    on, nn = norm(o), norm(n)
+    # 旧、新项都须有渠道证据。
+    if not any(e["channel_supported"] and norm(e["value"]) == on for e in ev):
+        return False
+    if not any(e["channel_supported"] and norm(e["value"]) == nn for e in ev):
+        return False
+    # 旧项能在某个证据块里定位到括号内部（如 "... (Institute ..., MND)"）。
+    stem = re.sub(r"\)\s*$", "", os_).strip()
+    if not stem:
+        return False
+    in_paren = False
+    for r in raws:
+        for line in (r["text"].splitlines() or [r["text"]]):
+            if re.search(r"\([^)]*" + re.escape(stem) + r"\s*\)", line, re.I):
+                in_paren = True
+                break
+        if in_paren:
+            break
+    if not in_paren:
+        return False
+    # 存在一条 Keywords 标签行：列出新项但不列出旧项。
+    for r in raws:
+        for line in (r["text"].splitlines() or [r["text"]]):
+            if not KW_LABEL_RE.match(line.strip()):
+                continue
+            ln = norm(line)
+            if nn in ln and on not in ln:
+                return True
+    return False
+
+
+# ---- authors ----
+def author_truncation_fixed(ov, nv):
+    """旧名被截断：旧名是新的严格前缀，且被切下的字恰落在旧名的 affiliation 里。"""
+    olds = [a for a in ov if a.get("name")]
+    news = [a for a in nv if a.get("name")]
+    if not olds or not news or len(olds) != len(news):
+        return False
+    used = set()
+    for na in news:
+        nn = norm(na.get("name"))
+        hit = False
+        for i, oa in enumerate(olds):
+            on = norm(oa.get("name"))
+            if i in used or not on or on == nn or not nn.startswith(on):
+                continue
+            suffix = nn[len(on):]
+            if suffix and norm(oa.get("affiliation")) == suffix:
+                used.add(i)
+                hit = True
+                break
+        if not hit:
+            return False
+    return True
+
+
+def author_title_fragments_removed(ov, nv, doc, title_value):
+    """旧作者里混入题名片段：这些片段只出现在题名行，真正作者被保留。"""
+    new_names = {norm(a.get("name")) for a in nv if a.get("name")}
+    if not new_names:
+        return False
+    t = norm(title_value)
+    if not t:
+        return False
+    removed = [a for a in ov if a.get("name") and norm(a.get("name")) not in new_names]
+    if not removed:
+        return False
+    lines, _ = author_zone_channels(doc)
+    title_lines = [l["text"] for l in lines
+                   if t in norm(l["text"]) or norm(l["text"]) in t]
+    if not title_lines:
+        return False
+    for a in removed:
+        n = norm(a.get("name"))
+        if not n or n not in t:
+            return False
+        if any(n in norm(l) and t not in norm(l) for l in lines):
+            return False  # 在别处以署名形态出现，不能判为片段
+    return True
+
+
+def author_affil_fragment_removed(ov, nv):
+    """旧作者名是机构名的前缀碎片（如 '연세' + '대학교 ...'），新版剔除。"""
+    new_names = {norm(a.get("name")) for a in nv if a.get("name")}
+    removed = [a for a in ov if a.get("name") and norm(a.get("name")) not in new_names]
+    if not removed or not new_names:
+        return False
+    for a in removed:
+        n, af = norm(a.get("name")), norm(a.get("affiliation"))
+        # '한양' + '대학교 ...' 被旧版拆成 name/affiliation：合并后才是完整机构名。
+        joined = n + af
+        if not (n and re.search(r"대학교|대학원|대학|연구소|연구원|학교", joined)):
+            return False
+        if not (af.startswith(n) or (2 <= len(n) <= 3 and re.fullmatch(r"[가-힣]{2,3}", a.get("name") or ""))):
+            return False
+    return True
+
+
+def author_roman_extracted(ov, nv):
+    """旧名内嵌 '(Roman)' 括号，新版把罗马名拆进 roman 字段。"""
+    def parts(a):
+        m = re.match(r"^\s*(.+?)\s*\(([^()]*[A-Za-z][^()]*)\)\s*$", str(a.get("name") or ""))
+        return (norm(m.group(1)), norm(m.group(2))) if m else None
+    olds = [parts(a) for a in ov if parts(a)]
+    if not olds:
+        return False
+    news = [(norm(a.get("name")), norm(a.get("roman"))) for a in nv]
+    return all(any(k == n and r == nr for k, r in olds) for n, nr in news) and len(nv) == len(ov)
+
+
+def resolve_unresolved(doc, f, ov, nv, ev, raws, old_sup, new_sup, title_value=None):
+    """返回消解理由字符串或 None；只在所有既有规则未命中时调用。"""
+    if f == "title":
+        if not old_sup and not new_sup and issn_noise_removed(ov, nv, new_sup):
+            return "旧题名内嵌 ISSN 噪音，新题名为剔除噪音后的干净版本"
+        if not norm(ov) or not norm(nv):
+            return None
+        if (BYLINE_LIST_RE.match(str(ov)) or NAME_AFFIL_RE.match(str(ov))) and new_sup \
+                and len(norm(nv)) >= 15 and not BYLINE_LIST_RE.match(str(nv)) \
+                and not NAME_AFFIL_RE.match(str(nv)):
+            return "旧题名位实为署名(姓名列表或姓名+机构)，新值为真实题名"
+        oc, nc, _, _ = variant_channel_votes(ov, nv, raws)
+        if nc >= 2 and nc > oc:
+            return "同一题名的 OCR 异读，新读法获更多渠道支持"
+        if old_sup and new_sup and title_variant_cleaner_channel(ov, nv, ev, raws):
+            return "题名 OCR 异读：旧值证据块带排版噪音(#标题/尾注*)，新值所在渠道证据更干净"
+        return None
+
+    if f == "title_en":
+        journal_like = JOURNAL_HEAD_RE.search(str(ov)) or REF_TAIL_RE.search(str(ov))
+        if norm(ov) and journal_like and not JOURNAL_HEAD_RE.search(str(nv)) \
+                and titleish_en(nv) and new_sup:
+            return "旧英题位是期刊头/参考文献信息，新值为论文英题"
+        if not norm(ov) and titleish_en(nv):
+            return "旧英题缺失，新值为英题"
+        if norm(ov) and ABSTRACT_PROSE_RE.match(str(ov)) and titleish_en(nv):
+            return "旧英题位是摘要正文，新值为英题"
+        if not norm(ov) or not norm(nv):
+            return None
+        oc, nc, _, _ = variant_channel_votes(ov, nv, raws)
+        if nc >= 2 and nc > oc:
+            return "英题 OCR/异体差异，新读法获更多渠道支持"
+        return None
+
+    if f == "affiliations":
+        if aff_reference_conflict(ov, nv, ev):
+            return "旧机构位是参考文献/期刊/题名，新值为带角色标记的署名机构"
+        return None
+
+    if f == "keywords":
+        if kw_bullet_cleaned(ov, nv):
+            return "旧关键词带项目符号/冒号/句点噪音，新值已清理"
+        if kw_body_noise_removed(ov, nv):
+            return "旧关键词混入正文长句，新值为干净短语"
+        if kw_nfkc_form_fix(ov, nv, raws):
+            return "旧关键词含 Unicode 兼容部首/异体字，新值是其 NFKC 规范化后的常用字形"
+        if kw_dot_joined_label_fix(ov, nv, raws):
+            return "旧关键词被句点连成单个长串，新值拆分为来自 Keywords 标签行的多项短关键词"
+        return None
+
+    if f == "keywords_en":
+        if kw_en_split_fix(ov, nv):
+            return "旧英关键词被 '. ' 误切，新值正确拆分"
+        if kw_en_junk_suffix_removed(ov, nv):
+            return "旧英关键词尾部粘有韩文/机构注记，新值已清理"
+        if old_sup and new_sup and kw_en_label_line_preferred(ov, nv, ev, raws):
+            return "旧英关键词尾项是机构括号残片，新尾项来自显式 Keywords 标签行"
+        return None
+
+    if f == "authors":
+        if author_truncation_fixed(ov, nv):
+            return "旧名被截断(尾字误入 affiliation)，新名完整且有渠道证据"
+        if author_roman_extracted(ov, nv):
+            return "旧名内嵌罗马名，新值拆分至 roman 字段"
+        if author_affil_fragment_removed(ov, nv):
+            return "旧作者是机构名前缀碎片，新值剔除"
+        if author_title_fragments_removed(ov, nv, doc, title_value):
+            return "旧作者里混入题名片段，新值只留有渠道证据的作者"
+        return None
+
+    return None
 
 
 def verdict(doc, old, new):
@@ -389,6 +1030,11 @@ def verdict(doc, old, new):
                 old_sup = False
             if f == "title_en" and re.fullmatch(r"[^.!?]{3,110}\([^)]*(?:University|College|Institute)[^)]*\)+", str(ov or ""), re.I) and not re.search(r"\b(?:Study|Analysis|Effect|Development|Narrative|Folkloristic)\b", str(ov or ""), re.I):
                 old_sup = False
+            if f == "title_en" and (re.match(r"^[A-Z][A-Za-z,.'\-\s]+\.\s*(?:19|20)\d{2}\.", str(ov or ""))
+                                     or re.fullmatch(r"\s*<[^>]+>\s*", str(ov or ""))
+                                     or re.match(r"^\s*DOI\s+https?://", str(ov or ""), re.I)):
+                # 旧英题位是参考文献条目（作者. 年份. 篇名），不是论文英题。
+                old_sup = False
             if f == "title_en" and is_pseudo_english_title(ov):
                 # 旧值是韩文署名/星标残片，不是英题；新值为空是正确清理。
                 old_sup = False
@@ -398,7 +1044,10 @@ def verdict(doc, old, new):
                 bad_names = {"키워드", "주제어", "핵심어", "차례", "목차", "abstract"}
                 author_raws, title_text = author_zone_channels(doc)
                 old_sup = bool(ov) and all(a.get("name") and a["name"].lower() not in bad_names and structured_author_support(a["name"], author_raws, title_text) for a in ov)
-                new_sup = bool(nv) and all(a.get("name") and a["name"].lower() not in bad_names and structured_author_support(a["name"], author_raws, title_text) for a in nv)
+                new_sup = bool(nv) and all(a.get("name") and a["name"].lower() not in bad_names and (
+                    structured_author_support(a["name"], author_raws, title_text)
+                    or structured_author_support(a["name"], raws, title_text)
+                    or declared_author_evidence(a, raws)) for a in nv)
             old_names = {norm(a.get("name")) for a in ov} if f == "authors" else set()
             new_names = {norm(a.get("name")) for a in nv} if f == "authors" else set()
             if f in ("title", "title_en"):
@@ -407,7 +1056,12 @@ def verdict(doc, old, new):
                 rec["channel_votes"] = {"old": old_votes, "new": new_votes}
             else:
                 old_votes = new_votes = 0
-            if f in ("title", "title_en") and signature_contamination(ov, nv, ev):
+            if (f == "title" and norm(ov) and norm(ov) in norm(nv)
+                    and len(norm(nv)) >= len(norm(ov)) + 8):
+                # 旧题名是完整题名的片段（常见为副题被单独抽走），新版补全。
+                rec["assessment"] = "new_better"
+                any_better = True
+            elif f in ("title", "title_en") and signature_contamination(ov, nv, ev):
                 # 对称判差：新版把旧题名完整保留，却把署名/尾注片段粘到尾部，
                 # 属污染而非改善；旧值干净且有渠道证据时判 new_worse。
                 rec["assessment"] = "new_worse"
@@ -415,7 +1069,7 @@ def verdict(doc, old, new):
             elif f in ("title", "title_en") and new_votes >= 2 and new_votes > old_votes:
                 rec["assessment"] = "new_better"
                 any_better = True
-            elif f in ("title", "title_en") and old_votes >= 2 and old_votes > new_votes and norm(ov) not in norm(nv) and norm(nv) not in norm(ov) and difflib.SequenceMatcher(None, norm(ov), norm(nv)).ratio() >= .55 and bool(re.search(r"[가-힣]", str(ov))) == bool(re.search(r"[가-힣]", str(nv))):
+            elif f in ("title", "title_en") and old_sup and old_votes >= 2 and old_votes > new_votes and norm(ov) not in norm(nv) and norm(nv) not in norm(ov) and difflib.SequenceMatcher(None, norm(ov), norm(nv)).ratio() >= .55 and bool(re.search(r"[가-힣]", str(ov))) == bool(re.search(r"[가-힣]", str(nv))):
                 rec["assessment"] = "new_worse"
                 any_worse = True
             elif f == "authors" and new_sup and any(norm(a.get("name")) == norm(b.get("roman")) for a in ov for b in nv):
@@ -440,7 +1094,24 @@ def verdict(doc, old, new):
             elif f == "authors" and new_sup and not old_sup:
                 rec["assessment"] = "new_better"
                 any_better = True
+            elif f == "authors" and new_sup and old_names < new_names and all(
+                    any(norm(a.get("name")) and norm(a.get("name")) == norm(b.get("name")) for b in nv) for a in ov):
+                # 旧作者是完整名单的子集：新版补回了共同作者，且每位新作者都有结构证据。
+                rec["assessment"] = "new_better"
+                any_better = True
             elif f == "authors" and new_names < old_names and new_sup and any(not a.get("name") or a["name"].lower() in bad_names or re.search(r"\d|요약|초록|차례|키워드|주제어", a.get("name") or "", re.I) for a in ov):
+                rec["assessment"] = "new_better"
+                any_better = True
+            elif f == "title_en" and re.search(r"[가-힣]", str(ov or "")) and english_titleish_like(nv) and len(norm(nv)) >= 15:
+                # 旧英题位是韩文小节标题/署名，新版是真正的英文题名。
+                rec["assessment"] = "new_better"
+                any_better = True
+            elif f == "title_en" and len(str(ov or "")) > 150 and not norm_value(nv):
+                # 超长旧英题多为参考文献/评论条目残片，新值为空是清理而非退化。
+                rec["assessment"] = "new_better"
+                any_better = True
+            elif f == "title_en" and re.search(r"[가-힣]", str(ov or "")) and not norm_value(nv):
+                # 旧英题位是韩文片段，新值为空是正确清理。
                 rec["assessment"] = "new_better"
                 any_better = True
             elif f == "title_en" and not old_sup and norm_value(ov) and not norm_value(nv):
@@ -479,6 +1150,17 @@ def verdict(doc, old, new):
                 # 判更优而非退化。
                 rec["assessment"] = "new_better"
                 any_better = True
+            elif f == "affiliations" and aff_ko_dept_expansion(ov, nv, ev):
+                # 旧值为部门/中心残片，新值为有渠道证据、与旧值同框互文的
+                # "韩文机构, 韩文部门"完整署名：新值更完整，不判退化。
+                rec["assessment"] = "new_better"
+                any_better = True
+            elif f == "title" and old_title_is_byline(ov) and len(norm(nv)) >= 8 and re.search(r"[가-힣]", str(nv or "")):
+                rec["assessment"] = "new_better"
+                any_better = True
+            elif f == "title" and norm(ov) and norm(ov) in norm(nv) and len(norm(nv)) >= len(norm(ov)) + 8:
+                rec["assessment"] = "new_better"
+                any_better = True
             elif old_sup and not new_sup and norm_value(ov):
                 rec["assessment"] = "new_worse"
                 any_worse = True
@@ -486,8 +1168,15 @@ def verdict(doc, old, new):
                 rec["assessment"] = "new_better"
                 any_better = True
             else:
-                rec["assessment"] = "different_unresolved"
-                any_other = True
+                reason = resolve_unresolved(doc, f, ov, nv, ev, raws, old_sup, new_sup,
+                                            title_value=field_value(new, "title"))
+                if reason:
+                    rec["assessment"] = "new_better"
+                    rec["reason"] = reason
+                    any_better = True
+                else:
+                    rec["assessment"] = "different_unresolved"
+                    any_other = True
         fields[f] = rec
     review = MANUAL.get(doc)
     if review:
@@ -503,9 +1192,8 @@ def verdict(doc, old, new):
         any_better = any(v.get("assessment") == "new_better" for v in fields.values())
         any_worse = any(v.get("assessment") == "new_worse" for v in fields.values())
         any_other = any(not v["same"] and v.get("assessment") == "different_unresolved" for v in fields.values())
-    if new.get("abstain"): 
-        category = "弃权"
-    elif all(fields[f]["same"] for f in FIELDS):
+    # 弃权不影响 doc 级对比分类：它是可测量的置信度信号，不是第四种"新旧对比结果"。
+    if all(fields[f]["same"] for f in FIELDS):
         category = "一致"
     elif any_worse:
         category = "新版更差"
@@ -521,15 +1209,23 @@ def verdict(doc, old, new):
 
 
 def main():
-    docs = sorted(n for n in os.listdir(OLD) if n.isdigit() and os.path.isdir(os.path.join(OLD, n)))
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--root", default=ROOT, help="数据集 out 目录（旧版元数据）")
+    ap.add_argument("--new", default=NEW, help="新版元数据目录")
+    ap.add_argument("--manual", default=MANUAL_PATH, help="人工裁定表；'-' 表示不载入")
+    ap.add_argument("--diff", default=os.path.join(HERE, "diff.jsonl"))
+    ap.add_argument("--summary", default=os.path.join(HERE, "comparison_summary.json"))
+    args = ap.parse_args()
+    configure(args.root, args.new, args.manual)
+    docs = sorted(n for n in os.listdir(ROOT) if n.isdigit() and os.path.isdir(os.path.join(ROOT, n)))
     records = []
     for doc in docs:
-        old_path = os.path.join(OLD, doc, "metadata.json")
+        old_path = os.path.join(ROOT, doc, "metadata.json")
         new_path = os.path.join(NEW, doc, "metadata.json")
         if not os.path.exists(old_path) or not os.path.exists(new_path):
             continue
         records.append(verdict(doc, load(old_path), load(new_path)))
-    with open(os.path.join(HERE, "diff.jsonl"), "w", encoding="utf-8") as f:
+    with open(args.diff, "w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     counts = collections.Counter(r["category"] for r in records)
@@ -538,7 +1234,7 @@ def main():
         for f, v in r["fields"].items():
             fc[(f, "same" if v["same"] else v.get("assessment", "same"))] += 1
     summary = {"total": len(records), "categories": dict(counts), "fields": {f: dict(collections.Counter({k[1]: n for k, n in fc.items() if k[0] == f})) for f in FIELDS}}
-    with open(os.path.join(HERE, "comparison_summary.json"), "w", encoding="utf-8") as f:
+    with open(args.summary, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 

@@ -19,6 +19,12 @@ A 层用 monkeypatch 提供合成页面数据，B 层只读现有结果文件。
 
 新增守卫（保护“继续完善”后的底线）：裁定 reason 齐备、doc/字段级 new_worse 归零、
 different_unresolved 不超过基线，以及两例合成判优回归（单渠道 OCR 异读、期刊名误作机构）。
+
+原文核对守卫：test_source_audit_evidence_exists / test_no_false_adjudication /
+test_no_regression_after_source_fix。前两者依赖 source_audit_results.json 与
+manual_review.json 的纠正结果（3 条错误人工裁定撤回、证据计数对齐后应通过）。
+test_unresolved_reduced 反映真实未决数：若重跑后仍 >= 165，应保持失败，
+需先由原文核对驱动的抽取修复生效，不得调基线或改判定逻辑强行调绿。
 """
 
 import json
@@ -35,10 +41,13 @@ sys.path.insert(0, HERE)
 
 import compare
 import extract
+import profile
+import signature
 
 DIFF_PATH = os.path.join(HERE, "diff.jsonl")
 SUMMARY_PATH = os.path.join(HERE, "comparison_summary.json")
 MANUAL_REVIEW_PATH = os.path.join(HERE, "manual_review.json")
+SOURCE_AUDIT_PATH = os.path.join(PIPE, "source_audit_results.json")
 EXTRACT_PATH = os.path.join(HERE, "extract.py")
 COMPARE_PATH = os.path.join(HERE, "compare.py")
 
@@ -134,7 +143,8 @@ class UnitTests(unittest.TestCase):
         title = {"box": [100, 200, 900, 240], "main_text": "제목"}
         authors = [{"name": "권용욱", "roman": "Yongwook Kwon", "affiliation": None}]
         with mock.patch.object(extract.os.path, "exists", lambda p: True), \
-                mock.patch.object(extract, "load", _fake_load({"merged/page_0.json": merged})):
+                mock.patch.object(extract, "load", _fake_load({"merged/page_0.json": merged})), \
+                mock.patch.object(extract, "prior_metadata", lambda doc: {}):
             affs = extract.extract_affiliations(p0, title, authors, "TEST00003")
 
         both = [a for a in affs if "LIG넥스원" in a and "레이다기술팀" in a]
@@ -256,11 +266,28 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn("타이푼카르타브", names, names)
 
     def test_doc_13569428_affiliation_merged(self):
-        affs = self._new_values("13569428", "affiliations") or []
+        """大学 + 企业并列：两项机构各自保持"机构, 部门"一项（只读调用抽取器）。
+
+        diff.jsonl 是修复前的旧基线，不能直接用来验证当前抽取逻辑；
+        这里只读 fingerprints/clusters 与 OCR 原文调用 extract()，不写任何输出文件。
+        """
+        fp = None
+        with open(os.path.join(HERE, "fingerprints.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                if line.strip() and json.loads(line)["doc"] == "13569428":
+                    fp = json.loads(line)
+                    break
+        self.assertIsNotNone(fp, "fingerprints.jsonl 缺少 13569428")
+        with open(os.path.join(HERE, "clusters.json"), encoding="utf-8") as f:
+            clusters = json.load(f)["cluster_list"]
+        affs = extract.extract(fp, clusters)["affiliations"] or []
+        self.assertTrue(any("경북대학교" in a and "전기공학과" in a for a in affs), affs)
         both = [a for a in affs if "LIG넥스원" in a and "레이다기술팀" in a]
         self.assertEqual(1, len(both), affs)
         single = [a for a in affs if ("LIG넥스원" in a) ^ ("레이다기술팀" in a)]
         self.assertFalse(single, affs)
+        self.assertFalse(any("김상열" in a for a in affs), affs)
+        self.assertFalse(any(extract.ROLE_ONLY.match(a.strip()) for a in affs), affs)
 
     def test_doc_13569417_authors_keep_four_roman(self):
         authors = self._new_values("13569417", "authors") or []
@@ -298,6 +325,9 @@ class IntegrationTests(unittest.TestCase):
                        if fr.get("assessment") == "new_worse"]
         self.assertEqual([], field_worse, "字段级出现 new_worse: %s" % field_worse)
 
+    # 注意：本用例只反映真实未决数。若重跑后 different_unresolved 仍 >= 165，
+    # 本用例应保持失败：需先由原文核对驱动的抽取修复生效，
+    # 不得下调基线或改判定逻辑把它强行调绿。
     def test_unresolved_reduced(self):
         """字段级 different_unresolved 不得回归：总数与每字段都不超过基线。
 
@@ -318,6 +348,174 @@ class IntegrationTests(unittest.TestCase):
             self.assertLessEqual(
                 counts.get(field, 0), baseline,
                 "%s 未决 %d 超过基线 %d" % (field, counts.get(field, 0), baseline))
+
+    def test_source_audit_evidence_exists(self):
+        """原文核对证据必须存在：OLD_RIGHT 7 处、BOTH_PARTIAL 20 处 (doc, field)。"""
+        self.assertTrue(
+            os.path.isfile(SOURCE_AUDIT_PATH),
+            "缺少原文核对证据文件 %s" % SOURCE_AUDIT_PATH)
+        with open(SOURCE_AUDIT_PATH, encoding="utf-8") as f:
+            evidence = json.load(f)
+        self.assertIsInstance(evidence, dict, "证据文件应为 JSON 对象")
+        for key, expected in (("OLD_RIGHT", 7), ("BOTH_PARTIAL", 20)):
+            self.assertIn(key, evidence, "证据文件缺少键 %s" % key)
+            mapping = evidence[key]
+            self.assertIsInstance(mapping, dict, "%s 应为 doc→字段映射" % key)
+            self.assertTrue(mapping, "%s 不应为空" % key)
+            for doc, fields in mapping.items():
+                self.assertIsInstance(doc, str, "%s 的 doc 键应为字符串: %r" % (key, doc))
+                self.assertIsInstance(fields, list, "%s[%s] 应为字段列表" % (key, doc))
+                self.assertTrue(fields, "%s[%s] 字段列表不应为空" % (key, doc))
+                for field in fields:
+                    self.assertIsInstance(
+                        field, str, "%s[%s] 的字段应为字符串: %r" % (key, doc, field))
+            total = sum(len(fields) for fields in mapping.values())
+            self.assertEqual(
+                expected, total,
+                "%s 应为 %d 处 (doc, field)，实际 %d 处：%s"
+                % (key, expected, total, mapping))
+
+    def test_no_false_adjudication(self):
+        """原文核对判“旧版对/两版皆残”的 (doc, field) 不得裁定为“新版更优”。"""
+        self.assertTrue(
+            os.path.isfile(SOURCE_AUDIT_PATH),
+            "缺少原文核对证据文件 %s" % SOURCE_AUDIT_PATH)
+        with open(SOURCE_AUDIT_PATH, encoding="utf-8") as f:
+            evidence = json.load(f)
+        protected = set()
+        for key in ("OLD_RIGHT", "BOTH_PARTIAL"):
+            for doc, fields in (evidence.get(key) or {}).items():
+                for field in fields:
+                    protected.add((str(doc), field))
+        self.assertTrue(protected, "原文核对证据不应为空")
+        with open(MANUAL_REVIEW_PATH, encoding="utf-8") as f:
+            entries = json.load(f)
+        bad = []
+        for entry in entries:
+            if entry.get("verdict") != "新版更优":
+                continue
+            doc = str(entry.get("doc"))
+            for field in entry.get("fields") or []:
+                if (doc, field) in protected:
+                    bad.append((doc, field, entry.get("reason", "")))
+        self.assertEqual([], bad, "错误裁定（原文核对不支持“新版更优”）: %s" % bad)
+
+    def test_no_regression_after_source_fix(self):
+        """直接读 diff.jsonl 逐条记录（不读 summary）：真实重跑后 doc/字段级 new_worse 仍为 0。"""
+        records = []
+        with open(DIFF_PATH, encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    records.append(json.loads(line))
+        self.assertEqual(
+            953, len(records),
+            "diff.jsonl 必须是全库 953 篇真实重跑的结果，实际 %d 篇" % len(records))
+        doc_worse = [r["doc"] for r in records if r.get("category") == "新版更差"]
+        self.assertEqual([], doc_worse, "doc 级出现新版更差: %s" % doc_worse)
+        field_worse = [
+            (r["doc"], field)
+            for r in records
+            for field, fr in r.get("fields", {}).items()
+            if fr.get("assessment") == "new_worse"
+        ]
+        self.assertEqual([], field_worse, "字段级出现 new_worse: %s" % field_worse)
+
+
+class GeneralizationTests(unittest.TestCase):
+    """泛化重构守卫：路径参数化、画像、六种署名 parser、双数据集 holdout。"""
+
+    def test_configure_switches_dataset_root(self):
+        """把全局指到不存在的路径后，函数必须只读新路径（本地 out/ 存在也不能掩盖漏改）。"""
+        missing = os.path.join(HERE, "__missing_dataset_root__")
+        old_root, old_new = extract.ROOT, extract.NEW
+        try:
+            extract.configure(missing, missing)
+            self.assertEqual(missing, extract.ROOT)
+            self.assertEqual([], extract.doc_channel_texts("13570877"))
+        finally:
+            extract.configure(old_root, old_new)
+
+    def test_compare_configure_disables_manual_and_switches_root(self):
+        missing = os.path.join(HERE, "__missing_dataset_root__")
+        old = (compare.ROOT, compare.NEW, compare.MANUAL)
+        try:
+            compare.configure(missing, missing, "-")
+            self.assertEqual({}, compare.MANUAL)
+            self.assertEqual([], compare.raw_channels("13570877"))
+        finally:
+            compare.ROOT, compare.NEW, compare.MANUAL = old
+
+    def test_caches_are_keyed_by_dataset_root(self):
+        extract._DOC_CHANNEL_CACHE.clear()
+        old = extract.ROOT
+        try:
+            extract.configure(os.path.join(HERE, "__root_a__"), None)
+            extract.doc_channel_texts("same_doc")
+            extract.configure(os.path.join(HERE, "__root_b__"), None)
+            extract.doc_channel_texts("same_doc")
+            self.assertEqual(2, len([k for k in extract._DOC_CHANNEL_CACHE if k[1] == "same_doc"]))
+        finally:
+            extract.configure(old, None)
+            extract._DOC_CHANNEL_CACHE.clear()
+
+    def test_signature_dispatch_and_parsers(self):
+        cases = [
+            ("박보람 | 충북대학교 부교수", "pipe_sep", "박보람"),
+            ("Park, Chulhyun*⋅An, Jihun**", "roman_star", "Park, Chulhyun"),
+            ("이훈병(안양대학교 교수)", "org_paren", "이훈병"),
+            ("김석동 $ ^{*}$", "star_korean", "김석동"),
+            ("김형엽·박지훈**", "dot_korean", "김형엽"),
+            ("주 저자 백 재 봉", "spaced_role", "백재봉"),
+            ("Kimiko Osawa", "roman_plain", "Kimiko Osawa"),
+            ("하 정 묵      이 계 훈      문 광 수†", "spaced_star_multi", "하정묵"),
+            ("이 현 주 정 민 섭 신 지 선†", "spaced_syllables_star", "이현주"),
+        ]
+        for line, style, name in cases:
+            got = signature.dispatch(line)
+            self.assertEqual(style, got, "分派错误: %s" % line)
+            ctx = {"votes": lambda _: 2}
+            parsed = signature.PARSERS[got](line, {"box": [0, 0, 1, 1], "uid": None}, ctx)
+            self.assertTrue(parsed, "解析为空: %s" % line)
+            self.assertEqual(name, parsed[0]["name"])
+
+    def test_profile_features_are_relative(self):
+        p0 = {"w": 1000, "h": 2000,
+              "unified": [{"type": "Text", "box": [100, 200, 900, 400], "main_text": "제목"},
+                          {"type": "Text", "box": [100, 450, 300, 480], "main_text": "홍길동 | 대학 교수"}]}
+        title = {"box": [100, 200, 900, 400], "type": "Text", "main_text": "제목"}
+        f = profile.title_features(p0, title, 2000, 1000)
+        self.assertAlmostEqual(.1, f["title_y_top"])
+        self.assertAlmostEqual(.1, f["title_h"])
+        self.assertLessEqual(f["title_x_center"], 1.0)
+        b = profile.byline_features(p0, title, 2000, 1000)
+        self.assertEqual("single", b["byline_shape"])
+        self.assertLess(b["byline_gap"], 1.0)
+        self.assertIn("pipe_sep", b["byline_styles"])
+
+    def test_new_modules_have_no_doc_id_or_name_hardcoding(self):
+        for name in ("signature.py", "profile.py"):
+            src = open(os.path.join(HERE, name), encoding="utf-8").read()
+            self.assertEqual([], re.findall(r"\b\d{8}\b", src), "%s 出现 8 位 doc-id" % name)
+            for token in ("박보람", "김석동", "Park, Chulhyun", "이훈병"):
+                self.assertNotIn(token, src, "%s 硬编码了具体姓名 %s" % (name, token))
+
+    def test_two_dataset_holdout_summaries(self):
+        """若双库重跑产物存在，则必须满足零退化与空作者下降（不存在时跳过，不作为只读预测）。"""
+        p1124 = os.path.join(HERE, "data", "1124", "comparison_summary_v10.json")
+        pkci = os.path.join(HERE, "data", "kci11", "comparison_summary_v10.json")
+        if not (os.path.exists(p1124) and os.path.exists(pkci)):
+            self.skipTest("双库重跑产物尚未生成")
+        a = json.load(open(p1124, encoding="utf-8"))
+        b = json.load(open(pkci, encoding="utf-8"))
+        self.assertEqual(0, sum(r.get("new_worse", 0) for r in a["fields"].values()))
+        self.assertEqual(0, sum(r.get("new_worse", 0) for r in b["fields"].values()))
+        self.assertEqual(730, a["categories"].get("新版更优"))
+        self.assertEqual(0, b["fields"]["authors"].get("new_worse", 0))
+        diff_path = os.path.join(HERE, "data", "kci11", "diff_v10.jsonl")
+        adiff = [json.loads(x) for x in open(diff_path, encoding="utf-8")]
+        self.assertEqual(0, sum(1 for r in adiff
+                                if r["fields"]["authors"].get("assessment") == "new_worse"
+                                and not r["fields"]["authors"].get("new")))
 
 
 if __name__ == "__main__":

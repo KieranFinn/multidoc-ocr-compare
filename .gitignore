@@ -71,5 +71,8 @@ layoutx/fingerprints.jsonl
 layoutx/diff.jsonl
 # 版面原型跑出来的 953 篇产物(与 out/ 同性质)
 out_layout/
+# 泛化重构多版本重跑产物（可按命令复现）
+out_layout_*/
+layoutx/data/
 # 一次性扫描脚本: 量误杀面用, 跑完即弃
 _scan_guard.py
