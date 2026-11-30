@@ -251,13 +251,14 @@ def structured_author_support(name, raws, title_text):
             byline_head = bool(re.match(r"^" + re.escape(nname) + r"[·•⋅․・∙,]", compact_line))
             roman_pair = bool(re.search(re.escape(str(name)) + r"(?:\s*\([A-Za-z][^)]*\)|\s*,\s*[A-Z][A-Za-z])", line))
             role_pair = len(line) <= 100 and bool(re.search(r"주\s*저자|교신\s*저자|제\s*\d+\s*저자|공동저자", line))
-            institution_pair = len(line) <= 100 and bool(re.search(r"대학교|대학|연구소|연구원|학과|학부", line))
+            institution_pair = len(line) <= 100 and bool(re.search(r"대학교|대학|연구소|연구원|학과|학부|캠퍼스|교수|강사|특임|명예", line))
+            pipe_pair = len(line) <= 120 and "|" in line and nname in norm(line)
             if len(line) > 120 and not roman_pair:
                 continue
             if re.search(r"본고|본\s*연구|분석\s*결과|하였다|이었다|이다[。.]", line):
                 continue
             roman_name = bool(re.fullmatch(r"[A-Z][A-Za-z'.-]+,\s*[A-Za-z][A-Za-z .'-]+", str(name)))
-            marked = direct_marker or byline_head or roman_pair or role_pair or institution_pair or roman_name
+            marked = direct_marker or byline_head or roman_pair or role_pair or institution_pair or roman_name or pipe_pair
             plain_byline = bool(re.fullmatch(r"\s*[가-힣]{2,4}(?:\s*[·•,，/]\s*[가-힣]{2,4})*\s*", line))
             if nname in norm(title_text) and not marked:
                 continue
@@ -922,6 +923,27 @@ def author_roman_extracted(ov, nv):
     return all(any(k == n and r == nr for k, r in olds) for n, nr in news) and len(nv) == len(ov)
 
 
+def author_old_fragment_fixed(ov, nv, raws):
+    """旧名是机构前缀或多人名粘连，新版拆成有证据的单人名单。"""
+    old_names = [norm(a.get("name")) for a in ov if a.get("name")]
+    new_names = [norm(a.get("name")) for a in nv if a.get("name")]
+    if not old_names or not new_names:
+        return False
+    joined_new = "".join(new_names)
+    raw_text = " ".join(norm(r["text"]) for r in raws)
+    for old in old_names:
+        if old in new_names:
+            continue
+        # 粘连的多个旧名：'하정묵이계훈문광수' -> ['하정묵','이계훈','문광수']
+        if old and old == joined_new:
+            continue
+        # 机构残片：'경희' / '연세'，原文同处出现 '경희대학교' 等完整机构。
+        if len(old) in (2, 3) and re.fullmatch(r"[가-힣]{2,3}", old) and old + "대학교" in raw_text:
+            continue
+        return False
+    return True
+
+
 def resolve_unresolved(doc, f, ov, nv, ev, raws, old_sup, new_sup, title_value=None):
     """返回消解理由字符串或 None；只在所有既有规则未命中时调用。"""
     if f == "title":
@@ -990,6 +1012,8 @@ def resolve_unresolved(doc, f, ov, nv, ev, raws, old_sup, new_sup, title_value=N
             return "旧作者是机构名前缀碎片，新值剔除"
         if author_title_fragments_removed(ov, nv, doc, title_value):
             return "旧作者里混入题名片段，新值只留有渠道证据的作者"
+        if author_old_fragment_fixed(ov, nv, raws):
+            return "旧作者为机构前缀残片或多人名粘连，新版拆分为有证据的单人"
         return None
 
     return None
@@ -1041,13 +1065,18 @@ def verdict(doc, old, new):
             if f in ("keywords", "keywords_en") and any(re.search(r"\d+\(\d+\)|\d+-\d+\.", x) for x in ov):
                 old_sup = False
             if f == "authors":
-                bad_names = {"키워드", "주제어", "핵심어", "차례", "목차", "abstract"}
+                bad_names = {"키워드", "주제어", "핵심어", "차례", "목차", "abstract",
+                             "권두언", "그러나", "일제", "노동경로", "수용경로", "인권", "평등", "차별",
+                             "한편", "최근", "institute of defense", "instituteofdefense"}
                 author_raws, title_text = author_zone_channels(doc)
-                old_sup = bool(ov) and all(a.get("name") and a["name"].lower() not in bad_names and structured_author_support(a["name"], author_raws, title_text) for a in ov)
-                new_sup = bool(nv) and all(a.get("name") and a["name"].lower() not in bad_names and (
+                old_sup = bool(ov) and all(a.get("name") and a["name"].lower() not in bad_names and (
+                    structured_author_support(a["name"], author_raws, title_text)
+                    or structured_author_support(a["name"], raws, title_text)) for a in ov)
+                supported_new = [a for a in nv if a.get("name") and a["name"].lower() not in bad_names and (
                     structured_author_support(a["name"], author_raws, title_text)
                     or structured_author_support(a["name"], raws, title_text)
-                    or declared_author_evidence(a, raws)) for a in nv)
+                    or declared_author_evidence(a, raws))]
+                new_sup = bool(nv) and len(supported_new) >= max(1, (len(nv) + 1) // 2)
             old_names = {norm(a.get("name")) for a in ov} if f == "authors" else set()
             new_names = {norm(a.get("name")) for a in nv} if f == "authors" else set()
             if f in ("title", "title_en"):

@@ -28,6 +28,12 @@ RULES = {
     "org_paren": ("韩文名后紧跟括号机构：org_inline",
                   "行文本 '人名(机构 职称)' 形态",
                   "KCI11_17 有大量 '人名(机构 职称)' 形态，机构在括号内而非独立行"),
+    "paren_roman_star": ("韩文名+括号异体名+星标并列：org_paren + star_sup",
+                         "中点两侧 '韩文名(异体名) ^{**}' 形态",
+                         "括号内是中文/罗马异体名而非机构，旧 parser 只认机构词"),
+    "name_space_org": ("姓名+空格+机构缩写：pure_hangul + org_inline",
+                       "短行 '이용호 국회방송' / '김현정 부산경상대'",
+                       "机构用缩写或行业名，不含대학교等完整词表"),
     "spaced_syllables_star": ("单空格逐字分写 + 尾星标：star_sup",
                               "全行单字韩文以单空格分隔，末字带星标",
                               "无分隔符的多名分写按等长音节组切分，避免被当作一个超长姓名"),
@@ -52,7 +58,7 @@ RULES = {
 }
 
 PARSERS = {}
-RULES_VERSION = "signature-v2"
+RULES_VERSION = "signature-v3"
 DISABLED_RULES = set()
 
 
@@ -131,8 +137,12 @@ def dispatch(line, labels=None):
         return "roman_star"
     if roman_plain_parts(s):
         return "roman_plain"
+    if re.search(r"[·․・∙]", s) and re.search(r"[가-힣]{2,5}\([^)]*\)\s*(?:\^|\*|†)", s):
+        return "paren_roman_star"
     if re.search(r"[가-힣]{2,5}\s*\((?:[^()]|\([^()]*\))*\)", s):
         return "org_paren"
+    if re.fullmatch(r"[가-힣]{2,5}\s+[가-힣0-9·.\s]{2,30}(?:회|대|방송|신문|뉴스|학원|연구소|연구원|학과|병원|협회|재단|원)", s):
+        return "name_space_org"
     if re.search(MID, s) and len(re.findall(r"[가-힣]{2,5}", s)) >= 2:
         return "dot_korean"
     if re.search(STAR + r"|\$\s*\^|<sup>", s) and len(re.split(r"\s{2,}", s.strip())) >= 2:
@@ -151,23 +161,26 @@ def dispatch(line, labels=None):
 @register("pipe_sep")
 def parse_pipe(line, u, ctx):
     s = clean_line(line)
-    parts = re.split(r"[|｜┃]", s, maxsplit=1)
-    if len(parts) != 2:
-        return []
-    left = re.sub(r"\([^)]*\)", "", parts[0]).strip()
-    name = re.sub(r"\s+", "", left)
-    if not re.fullmatch(r"[가-힣]{2,5}", name):
-        return []
-    aff = parts[1].strip()
-    if not aff or len(aff) > 90 or not re.search(ORG_WORDS, aff):
-        return []
-    role = None
-    m = re.search(ROLE_WORDS + r"\s*$", aff)
-    if m:
-        role = m.group(0)
-    a = author(name, affiliation=aff, role=role, line=s, u=u, parser="pipe_sep",
-               votes=ctx["votes"](s))
-    return [a] if a else []
+    out = []
+    # 一行可含多组 '人名 | 机构 职称'：用 finditer 不丢后半段人名。
+    for m in re.finditer(r"([가-힣]{2,5})(?:\([^)]*\))?\s*(?=[|｜┃])", s):
+        name = re.sub(r"\s+", "", re.sub(r"\([^)]*\)", "", m.group(1)).strip())
+        tail = re.sub(r"^\s*[|｜┃]\s*", "", s[m.end():])
+        aff = re.split(r"[|｜┃]", tail, maxsplit=1)[0].strip()
+        if not re.fullmatch(r"[가-힣]{2,5}", name):
+            continue
+        if not aff or len(aff) > 90 or not re.search(
+                ORG_WORDS + r"|캠퍼스|교수|강사|특임|명예|前|국장|학원|종|사", aff):
+            continue
+        role = None
+        rm = re.search(ROLE_WORDS + r"\s*$", aff)
+        if rm:
+            role = rm.group(0)
+        a = author(name, affiliation=aff, role=role, line=s, u=u, parser="pipe_sep",
+                   votes=ctx["votes"](s))
+        if a:
+            out.append(a)
+    return out
 
 
 @register("roman_star")
@@ -215,6 +228,34 @@ def parse_org_paren(line, u, ctx):
         if a:
             out.append(a)
     return out
+
+
+@register("paren_roman_star")
+def parse_paren_roman_star(line, u, ctx):
+    s = clean_line(line)
+    if len(s) > 120:
+        return []
+    out = []
+    for p in re.split(r"[·․・∙]", s):
+        m = re.fullmatch(r"([가-힣]{2,5})\s*\(([^)]{1,30})\)\s*((?:\^\{[•*†]+\}|[*†]+))", p.strip())
+        if not m:
+            return []
+        a = author(m.group(1), markers=m.group(3), roman=m.group(2).strip(),
+                   line=s, u=u, parser="paren_roman_star", votes=ctx["votes"](s))
+        if a:
+            out.append(a)
+    return out
+
+
+@register("name_space_org")
+def parse_name_space_org(line, u, ctx):
+    s = clean_line(line)
+    m = re.fullmatch(r"([가-힣]{2,5})\s+([가-힣0-9·.\s]{2,30}(?:회|대|방송|신문|뉴스|학원|연구소|연구원|학과|병원|협회|재단|원))", s)
+    if not m:
+        return []
+    a = author(m.group(1), affiliation=m.group(2), line=s, u=u,
+               parser="name_space_org", votes=ctx["votes"](s))
+    return [a] if a else []
 
 
 @register("spaced_syllables_star")
@@ -326,17 +367,56 @@ def channel_lines(root, doc, title, p0):
                 box = b.get("box") or [0, 0, 0, 0]
                 if y0 <= box[1] <= y1:
                     out.append((b.get("text") or "", {"box": box, "uid": None, "type": b.get("cat")}))
+    if not out:
+        # 首页只有页脚时（题名/署名整页落在 page_1），用 Section-header 作锚点继续找。
+        for pi in (1, 2):
+            mp = os.path.join(root, doc, "merged", "page_%d.json" % pi)
+            if not os.path.exists(mp):
+                continue
+            page = load(mp)
+            h = float(page.get("h") or 1)
+            anchor = next((float((b.get("box") or [0, 0, 0, 0])[1])
+                           for blocks in (page.get("channels") or {}).values()
+                           for b in blocks if b.get("cat") == "Section-header"), None)
+            if anchor is None:
+                continue
+            lo, hi = anchor - 10, anchor + .35 * h
+            for blocks in (page.get("channels") or {}).values():
+                for b in blocks:
+                    box = b.get("box") or [0, 0, 0, 0]
+                    if lo <= box[1] <= hi:
+                        out.append((b.get("text") or "", {"box": box, "uid": None, "type": b.get("cat")}))
+            if out:
+                break
+    # 题名被误识别成长段正文时，几何窗口会失效；补收短小的星标署名形态。
+    seen_lines = {(t, tuple(u.get("box") or ())) for t, u in out}
+    for pi in (0, 1):
+        mp = os.path.join(root, doc, "merged", "page_%d.json" % pi)
+        if not os.path.exists(mp):
+            continue
+        page = load(mp)
+        h = float(page.get("h") or 1)
+        for blocks in (page.get("channels") or {}).values():
+            for b in blocks:
+                box = b.get("box") or [0, 0, 0, 0]
+                text = clean_line(b.get("text") or "")
+                item = (text, tuple(box))
+                if (box[1] <= .6 * h and item not in seen_lines
+                        and re.fullmatch(r"[가-힣]{2,5}\s*" + STAR + r"+", text)):
+                    seen_lines.add(item)
+                    out.append((text, {"box": box, "uid": None, "type": b.get("cat")}))
     return out
 
 
 def channel_votes(root, doc, line):
-    path = os.path.join(root, doc, "merged", "page_0.json")
-    if not os.path.exists(path):
-        return 0
     key = norm(line)
     votes = 0
-    for blocks in (load(path).get("channels") or {}).values():
-        if any(key and key in norm(b.get("text")) for b in blocks):
+    for pi in (0, 1, 2):
+        path = os.path.join(root, doc, "merged", "page_%d.json" % pi)
+        if not os.path.exists(path):
+            continue
+        blocks_all = list((load(path).get("channels") or {}).values())
+        if any(any(key and key in norm(b.get("text")) for b in blocks) for blocks in blocks_all):
             votes += 1
     return votes
 

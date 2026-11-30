@@ -41,6 +41,7 @@ sys.path.insert(0, HERE)
 
 import compare
 import extract
+import coverage_audit
 import profile
 import signature
 
@@ -469,6 +470,10 @@ class GeneralizationTests(unittest.TestCase):
             ("Kimiko Osawa", "roman_plain", "Kimiko Osawa"),
             ("하 정 묵      이 계 훈      문 광 수†", "spaced_star_multi", "하정묵"),
             ("이 현 주 정 민 섭 신 지 선†", "spaced_syllables_star", "이현주"),
+            ("오현희 | 한국외대 글로벌캠퍼스 강사", "pipe_sep", "오현희"),
+            ("김광식 | 前 동국대 특임교수", "pipe_sep", "김광식"),
+            ("곽령(郭玲)  ^{••}  · 장석(張碩)  ^{•••}", "paren_roman_star", "곽령"),
+            ("이용호 국회방송", "name_space_org", "이용호"),
         ]
         for line, style, name in cases:
             got = signature.dispatch(line)
@@ -499,10 +504,21 @@ class GeneralizationTests(unittest.TestCase):
             for token in ("박보람", "김석동", "Park, Chulhyun", "이훈병"):
                 self.assertNotIn(token, src, "%s 硬编码了具体姓名 %s" % (name, token))
 
+    def test_author_regression_coverage(self):
+        """已知原文证据可核的 19 篇漏抽必须被正确覆盖（11 篇不确定样本不计分）。"""
+        truth = os.path.join(HERE, "truth", "authors_regression_v1.jsonl")
+        pairs = (("1124", os.path.join(HERE, "..", "out_layout_v13")),
+                 ("kci11", os.path.join(HERE, "..", "out_layout_kci11_v13")))
+        for dataset, out in pairs:
+            if not os.path.isdir(out):
+                self.skipTest("最终重跑产物尚未生成")
+            r = coverage_audit.audit(truth, out, dataset=dataset)
+            self.assertEqual(1.0, r["coverage"], "%s 覆盖率: %s" % (dataset, r))
+
     def test_two_dataset_holdout_summaries(self):
         """若双库重跑产物存在，则必须满足零退化与空作者下降（不存在时跳过，不作为只读预测）。"""
-        p1124 = os.path.join(HERE, "data", "1124", "comparison_summary_v10.json")
-        pkci = os.path.join(HERE, "data", "kci11", "comparison_summary_v10.json")
+        p1124 = os.path.join(HERE, "data", "1124", "comparison_summary_v13.json")
+        pkci = os.path.join(HERE, "data", "kci11", "comparison_summary_v13.json")
         if not (os.path.exists(p1124) and os.path.exists(pkci)):
             self.skipTest("双库重跑产物尚未生成")
         a = json.load(open(p1124, encoding="utf-8"))
@@ -511,7 +527,7 @@ class GeneralizationTests(unittest.TestCase):
         self.assertEqual(0, sum(r.get("new_worse", 0) for r in b["fields"].values()))
         self.assertEqual(730, a["categories"].get("新版更优"))
         self.assertEqual(0, b["fields"]["authors"].get("new_worse", 0))
-        diff_path = os.path.join(HERE, "data", "kci11", "diff_v10.jsonl")
+        diff_path = os.path.join(HERE, "data", "kci11", "diff_v13.jsonl")
         adiff = [json.loads(x) for x in open(diff_path, encoding="utf-8")]
         self.assertEqual(0, sum(1 for r in adiff
                                 if r["fields"]["authors"].get("assessment") == "new_worse"

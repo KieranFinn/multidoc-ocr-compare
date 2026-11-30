@@ -1365,7 +1365,9 @@ def parse_authors(fp, template, profile=None):
         labels = (profile or {}).get("labels") or layout_profile.compute_profile(ROOT, doc)["labels"]
         rescued = signature.parse_by_profile(ROOT, doc, p0, title, labels)
         if weak_legacy:
-            rescued = [a for a in rescued if a.get("_confidence", 0) >= .9]
+            rescued = [a for a in rescued if a.get("_confidence", 0) >= .9
+                       or (a.get("_confidence", 0) >= .65
+                           and (a.get("affiliation") or a.get("markers") or a.get("roman")))]
             if not rescued:
                 return with_extra(out or raw)
         if rescued:
@@ -1374,6 +1376,8 @@ def parse_authors(fp, template, profile=None):
             rescued = dedup_authors(vote_author_names(doc, rescued))
             names = {fold(a["name"]) for a in rescued}
             for a in extra:
+                if weak_legacy and not (a.get("roman") or a.get("markers") or a.get("role") or a.get("affiliation")):
+                    continue  # 弱候选已被 rescue 取代，不再把无结构 extra 塞回去
                 if fold(a["name"]) not in names:
                     rescued.append(a)
                     names.add(fold(a["name"]))
@@ -1884,19 +1888,30 @@ def prefer_channel_keywords(primary, fallback, doc=None):
     return primary
 
 
+def template_for_fingerprint(key):
+    """Select a layout template by its actual fingerprint, never by dataset-local rank."""
+    template_dir = os.path.join(HERE, "templates")
+    for name in sorted(os.listdir(template_dir)):
+        if not re.fullmatch(r"C\d+\.json", name):
+            continue
+        with open(os.path.join(template_dir, name), encoding="utf-8") as f:
+            candidate = json.load(f)
+        if tuple(candidate.get("fingerprint_key") or ()) == tuple(key):
+            return candidate
+    return None
+
+
 def extract(fp, clusters):
     key = tuple(fp["cluster_key"])
-    cluster_id = next((c["cluster_id"] for c in clusters if tuple(c["key"]) == key), None)
-    base = {"doc": fp["doc"], "layout": {"cluster_id": cluster_id, "fingerprint": list(key)},
+    observed_cluster_id = next((c["cluster_id"] for c in clusters if tuple(c["key"]) == key), None)
+    template = template_for_fingerprint(key)
+    matched = template is not None
+    if not matched:
+        template = {"cluster_id": "C00", "author_grammar": "generic_byline", "channel_policy": "unified_best_reading", "min_confidence": 0.4}
+    base = {"doc": fp["doc"], "layout": {"cluster_id": observed_cluster_id, "fingerprint": list(key)},
             "title": value(None), "title_en": value(None), "authors": [], "affiliations": [],
             "keywords": [], "keywords_en": [], "abstain": True, "abstain_reason": "no_template"}
-    path = os.path.join(HERE, "templates", (cluster_id or "none") + ".json")
-    matched = cluster_id and os.path.exists(path)
-    if matched:
-        template = load(path)
-    else:
-        cluster_id = "C00"
-        template = {"cluster_id": "C00", "author_grammar": "generic_byline", "channel_policy": "unified_best_reading", "min_confidence": 0.4}
+    cluster_id = template["cluster_id"]
     p0 = load(os.path.join(ROOT, fp["doc"], "unified", "page_0.json"))
     folder = os.path.join(ROOT, fp["doc"], "unified")
     ps = [load(os.path.join(folder, n)) for n in sorted(os.listdir(folder)) if re.fullmatch(r"page_\d+\.json", n)]
@@ -1987,7 +2002,9 @@ def extract(fp, clusters):
                                   "parser": a.get("_parser", "legacy")})
     abstain = not authors
     abstain_reason = "no_author_evidence" if abstain else None
-    base.update({"layout": {"cluster_id": cluster_id, "observed_cluster_id": next((c["cluster_id"] for c in clusters if tuple(c["key"]) == key), None), "template": template, "confidence": 1.0 if matched else .45, "fingerprint": list(key), "title_channel": source,
+    base.update({"layout": {"cluster_id": observed_cluster_id, "observed_cluster_id": observed_cluster_id,
+                 "template_id": template["cluster_id"] if matched else None, "template": template,
+                 "confidence": 1.0 if matched else .45, "fingerprint": list(key), "title_channel": source,
                  "profile_rules": layout_profile.RULES_VERSION, "signature_rules": signature.RULES_VERSION},
                  "title": value(title, fp["title"]), "title_en": value(en, en_u, en_u.get("page", 1) if en_u else 1), "authors": authors,
                  "affiliations": extract_affiliations(p0, fp["title"], authors, fp["doc"]), "keywords": ko_kw, "keywords_en": en_kw,
