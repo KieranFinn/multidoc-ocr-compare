@@ -10,7 +10,7 @@
 
     红不红 / 缺什么   -> qc.qc_of()            唯一运行时权威, 其余一律不覆盖
     这个刊什么体例   -> journals.py 族表+注册表 结构化事实, 判据就在这里落地
-    字段值从哪来     -> metadata confidence / webfill  产物自带出处
+    字段值从哪来     -> metadata confidence          产物自带出处
     当初为什么这么判 -> reviewed_docs.json      冻结的历史档案, 只解释过去, 不判现在
     GUI 上显示的备注 -> gui_notes.json          工作区级展示文字, 可被回填脚本覆盖
     这条守卫为什么在 -> 代码注释实证            就近源码, 改守卫前读它
@@ -164,7 +164,7 @@ def show_doc(doc, root, ws_name):
     # 免卷口径已于 2026-11-25 统一: QC 无豁免, 族表只记历史体例, 不再存在三处漂移。
 
     # 权威 3: 字段来源
-    print("\n[3 权威·来源] metadata confidence / webfill")
+    print("\n[3 权威·来源] metadata confidence")
     for k in ("journal", "year", "volume", "issue", "pages", "title", "authors"):
         v = m.get(k)
         if not v:
@@ -174,10 +174,6 @@ def show_doc(doc, root, ws_name):
         if src:
             shown = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)[:50]
             print("   %-9s = %s  [source=%s]" % (k, shown[:50], src))
-    if m.get("webfill"):
-        print("   webfill 字段: %s" % ", ".join(m["webfill"] if isinstance(m["webfill"], list)
-                                            else m["webfill"].keys()))
-
     # 历史档案
     row = rev.get(doc)
     print("\n[4 历史档案] reviewed_docs.json (2026-11-17 冻结, 只解释过去)")

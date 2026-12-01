@@ -3,8 +3,7 @@
 
 做法: 对每个文档重跑 front/abs/issue 拿到"新本事视角的值", 但**只把当前为空的字段
 写上**; 已有值的字段一律恢复原值(含 confidence 证据)——阶段重跑可能已把它覆写,
-这里强制盖回。结构性豁免同样保留: 旧值 confidence.source 为 volume_only(原文不编
-期号)/ web_record(联网回填)时, 即使值为空也不填——那不是抽不出, 是不该有。
+这里强制盖回。
 
 安全标准(配合 meta_diff.py): 跑前 snapshot, 跑后 diff——所有变更必须是
 "空 → 有值"; 出现 "有值 → 变化" 即为工具 bug, 立即从快照还原。
@@ -28,9 +27,6 @@ from metapy.issue import issue_doc
 FIELDS = ("title", "title_en", "journal", "journal_en", "year", "volume", "issue",
           "pages", "abstract", "abstract_en", "keywords", "keywords_en",
           "authors", "affiliations")
-KEEP_SRC = ("volume_only", "web_record")
-
-
 def _empty(v):
     if isinstance(v, dict):
         v = v.get("value")
@@ -38,12 +34,8 @@ def _empty(v):
 
 
 def _keep_old(old_field):
-    """旧值该保留吗: 有值 → 保留; 空但来源是结构性豁免(volume_only/web_record) → 也保留。"""
-    if not _empty(old_field):
-        return True
-    if isinstance(old_field, dict):
-        return ((old_field.get("confidence") or {}).get("source")) in KEEP_SRC
-    return False
+    """旧值该保留吗: 有值 → 保留, 空 → 可填。"""
+    return not _empty(old_field)
 
 
 def refill_doc(doc, out_root):
@@ -75,10 +67,8 @@ def refill_doc(doc, out_root):
 
 
 def _selftest():
-    """合并纪律冒烟: 只填空/不盖旧/豁免源保留。不触网不碰真库。"""
+    """合并纪律冒烟: 只填空/不盖旧。不触网不碰真库。"""
     ok1 = (_keep_old({"value": "X", "confidence": {}})              # 有值保留
-           and _keep_old({"value": None, "confidence": {"source": "volume_only"}})
-           and _keep_old({"value": None, "confidence": {"source": "web_record"}})
            and not _keep_old({"value": None, "confidence": {"source": "regex"}})
            and not _keep_old({"value": ""})
            and not _keep_old(None)

@@ -1437,16 +1437,6 @@ def issue_doc(doc, out_root):
         kw_raw = kw_raw_en
         kw_loc = kw_loc_en
         audit["keywords_language_fallback"] = u"keywords[] 原语种空缺, 以 keywords_en 同值填充"
-    # 2026-11-25: 重跑不得冲掉外部回填值(webfill 的 web_record / volume_only)。
-    # 旧值来自联网著录、原文往往不印该字段, 重跑 extract 算出 None 会把著录值抹掉
-    # (13564373 实证: web_record 卷7期1 被冲成 None; 同批 5 篇 kjcss webfill 卷期亦如此)。
-    # 只保留"旧值有值 且 来源在白名单"的字段; 其余照常用新算结果, 幂等。
-    _KEEP_SRC = ("web_record", "volume_only")
-    for _f in ("journal", "journal_en", "year", "volume", "issue", "pages"):
-        _old = meta.get(_f) or {}
-        _src = (_old.get("confidence") or {}).get("source") if isinstance(_old, dict) else None
-        if _src in _KEEP_SRC and _old.get("value") is not None:
-            res[_f] = _old
     meta.update({
         "doc": doc,
         "generated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),

@@ -1,7 +1,23 @@
 {
   "cluster_id": "C06",
-  "zones": {"title": "first_section_header_y_0.10_0.19", "authors": "single_spaced_syllable_line", "abstract": "first_page", "keywords": "first_page"},
+  "zones": {
+    "title": "first_section_header_y_0.10_0.19",
+    "authors": "single_spaced_syllable_line",
+    "abstract": "first_page",
+    "keywords": "first_page"
+  },
   "author_grammar": "spaced_names_markers_split_not_rescue",
   "channel_policy": "unified_best_reading",
-  "min_confidence": 0.75
+  "min_confidence": 0.75,
+  "fingerprint_key": [
+    "header",
+    1,
+    "single",
+    "plain",
+    "spaced",
+    "first",
+    "first",
+    "noissn",
+    "1col"
+  ]
 }

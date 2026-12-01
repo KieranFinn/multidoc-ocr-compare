@@ -13,7 +13,7 @@ import json
 import os
 import re
 
-__all__ = ["QC_REQUIRED", "QC_ONE_OF", "qc_of", "body_ok", "language_of", "clear_cache"]
+__all__ = ["QC_REQUIRED", "QC_ONE_OF", "qc_of", "qc_cached", "body_ok", "language_of", "clear_cache"]
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(ROOT, "out")
@@ -26,13 +26,17 @@ QC_REQUIRED = [("title", "标题"), ("keywords", "关键词"), ("abstract", "摘
 QC_ONE_OF = (("citation_spans", "引文句"), ("footnote_refs", "脚注"))   # 二存一即可
 
 _BODY_CACHE = {}     # doc -> (summary_mtime, 正文是否达标, 正文主导语种)
+_QC_RESULT_CACHE = {}  # (out_dir, ner_root, doc) -> (输入指纹, qc_of 结果)
 
 
 def clear_cache(doc=None):
     if doc is None:
         _BODY_CACHE.clear()
+        _QC_RESULT_CACHE.clear()
     else:
         _BODY_CACHE.pop(doc, None)
+        for ck in [k for k in _QC_RESULT_CACHE if k[2] == doc]:
+            del _QC_RESULT_CACHE[ck]
 
 
 def body_text_chars(blocks):
@@ -165,7 +169,8 @@ def _non_regular_article(dd, m):
     if hit and hit[0] == key:
         return hit[1]
     result = _non_regular_article_impl(dd, m)
-    if len(_NONREG_CACHE) > 512:
+    # 同上：5014 篇工作区下 512 的上限会让正文判据缓存反复全清。
+    if len(_NONREG_CACHE) > 20000:
         _NONREG_CACHE.clear()
     _NONREG_CACHE[doc] = (key, result)
     return result
@@ -288,3 +293,47 @@ def qc_of(doc, out_dir=None, ner_root=None):
     head = "/".join(miss[:4]) + ("…" if len(miss) > 4 else "")
     return {"issues": miss, "level": "bad",
             "label": "\u2718 %d 项 %s" % (len(miss), head), "language": lang}
+
+
+_QC_FP_FILES = ("metadata.json", os.path.join("unified", "page_0.json"),
+                os.path.join("unified", "_unified_summary.json"), "merged.json")
+
+
+def _qc_input_key(doc, out_dir, ner_root):
+    """质检输入的 stat 指纹：只用 os.stat，不读文件体（全库千篇 < 0.1s）。"""
+    dd = os.path.join(out_dir, doc)
+    key = []
+    for rel in _QC_FP_FILES:
+        try:
+            st = os.stat(os.path.join(dd, rel))
+            key.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            key.append(None)
+    try:
+        st = os.stat(os.path.join(ner_root, "fds_extract", "ner_lite", doc, "ner_lite.json"))
+        key.append((st.st_mtime_ns, st.st_size))
+    except OSError:
+        key.append(None)
+    return tuple(key)
+
+
+def qc_cached(doc, out_dir=None, ner_root=None):
+    """带 mtime 指纹的质检入口：输入未变直接返回上次结果，跳过整篇 json.load。
+
+    工作台每次 refresh 都会重扫全库质检——实测 962 篇 `qc_of` 约 25s，绝大多数
+    是重复读未变的 metadata.json。指纹覆盖 metadata/正文产物/NER 产物，任一被
+    重建即自动重算；归档走 clear_cache(doc) 显式失效。
+    """
+    out_dir = out_dir or OUT
+    ner_root = ner_root or NER_ROOT
+    ck = (out_dir, ner_root, doc)
+    key = _qc_input_key(doc, out_dir, ner_root)
+    hit = _QC_RESULT_CACHE.get(ck)
+    if hit and hit[0] == key:
+        return hit[1]
+    result = qc_of(doc, out_dir=out_dir, ner_root=ner_root)
+    # 1124 工作区 5014 篇：旧上限 2048 会反复全清，缓存等于失效（每次全量重算质检）。
+    if len(_QC_RESULT_CACHE) > 50000:
+        _QC_RESULT_CACHE.clear()
+    _QC_RESULT_CACHE[ck] = (key, result)
+    return result

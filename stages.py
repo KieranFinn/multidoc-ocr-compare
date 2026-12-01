@@ -288,6 +288,63 @@ def _stage_missing(sid, dd, have, pdf=None):
 META_FN = {"m3": "m3_doc", "refs": "refs_doc", "frefs": "frefs_doc", "front": "front_doc",
            "abs": "abstract_doc", "issue": "issue_doc", "cspan": "cspan_doc"}
 
+def _st_layoutx(ctx):
+    """第二种抽取方式：layoutx 版面画像 + 专用署名解析。
+
+    只读当前 out 的原始产物（unified/merged/旧 metadata），写到同级 out_layout，
+    不覆盖原始方案产物；跑完返回一份与原始值的字段级对比摘要供 GUI 日志直接显示。
+    不在 ORDER/DEFAULT_IDS 里——"一键重跑"与阶段菜单不会带上它。
+    """
+    import layoutx.compare as lx_cmp
+    import layoutx.extract as lx
+    import layoutx.fingerprint as lxf
+
+    doc = ctx["doc"]
+    out_root = os.path.abspath(ctx["out_root"])
+    ws_root = os.path.dirname(out_root)
+    dest = os.path.join(ws_root, "out_layout")
+    lx.configure(out_root, dest)
+    lxf.configure(out_root)
+
+    # 画像文件按库预生成；新文档（不在 fingerprints.jsonl 里）现场算一份，
+    # 不把跨库缓存的记录拿来用——那正是 v10 串数据的老问题。
+    fp = None
+    fp_file = os.path.join(HERE, "layoutx", "fingerprints.jsonl")
+    if os.path.isfile(fp_file):
+        with io.open(fp_file, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("doc") == doc and rec.get("cluster_key") != ["error"]:
+                    fp = rec
+                    break
+    if fp is None:
+        fp = lxf.fingerprint(doc)
+
+    with io.open(os.path.join(HERE, "layoutx", "clusters.json"), encoding="utf-8") as fh:
+        clusters = json.load(fh)["cluster_list"]
+    meta = lx.extract(fp, clusters)
+    folder = os.path.join(dest, doc)
+    os.makedirs(folder, exist_ok=True)
+    with io.open(os.path.join(folder, "metadata.json"), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False, indent=1)
+
+    old_path = os.path.join(out_root, doc, "metadata.json")
+    old = {}
+    if os.path.isfile(old_path):
+        with io.open(old_path, encoding="utf-8") as fh:
+            old = json.load(fh) or {}
+    # manual='-' : 禁止跨库复用人工裁定表（1124 的裁定不能套到 KCI11_17）
+    lx_cmp.configure(out_root, dest, manual="-")
+    verdict = lx_cmp.verdict(doc, old, meta)
+    changed = [f for f, v in (verdict.get("fields") or {}).items() if not v.get("same")]
+    return ("layoutx → %s/%s/metadata.json｜对比=%s｜差异字段=%s" % (
+        os.path.basename(dest), doc, verdict.get("category") or "?",
+        "、".join(changed) if changed else "无"))
+
+
 RUNNERS = {
     "render": _st_render, "acquire": _st_acquire, "adapt": _st_adapt,
     "merge": _st_merge, "unify": _st_unify, "ner": _st_ner,
@@ -295,6 +352,15 @@ RUNNERS = {
 }
 for _m in META_IDS:
     RUNNERS[_m] = _meta_stage(_m)
+
+# 第二种抽取方式（工作台独立按钮专用）：刻意不进 ORDER，因此不进 DEFAULT_IDS
+# / PRESETS / 阶段菜单；"一键重跑"仍是原来的 15 段，不会因为新增方式而多跑一段。
+LAYOUTX_ID = "layoutx"
+EXTRA_IDS = (LAYOUTX_ID,)
+ALL_IDS = list(ORDER) + list(EXTRA_IDS)
+BY_ID[LAYOUTX_ID] = (LAYOUTX_ID, "③ 元数据", "layoutx 抽取",
+                     "版面画像 + 专用署名解析（输出到 out_layout，不覆盖原始）", ("unified",), False)
+RUNNERS[LAYOUTX_ID] = _st_layoutx
 
 PRESETS = [
     ("全链(等价一键重跑)", list(ORDER)),
@@ -307,8 +373,6 @@ PRESETS = [
 # 默认若不勾全, 这个键就不再是"一键重跑"了。想少跑/不烧 LLM 有两条路:
 # 「快速重跑(跳NER)」独立键, 或在箭头菜单里取消勾选后回来点主区。
 DEFAULT_IDS = list(ORDER)
-# webfill(联网回填)2026-11-19 用户定: 移出链路, 不给任何入口——工作台/一键重跑/预设都够不着。
-# 模块本体与两个一次性批处理脚本留档(已完成 81 篇回填的 provenance), 但流水线无任何路径装载它。
 
 
 def _check_registry():
@@ -317,7 +381,7 @@ def _check_registry():
     这类错(如把 abstract_doc 拼成 abs_doc)原本只在跑到那一段时才炸, 而那时前 9 段
     已经改过磁盘了(2026-11-12 全链实跑实证)。开跑前先查, 出错点=0 次写盘。
     """
-    miss = [s for s in ORDER if s not in RUNNERS]
+    miss = [s for s in ALL_IDS if s not in RUNNERS]
     if miss:
         raise RuntimeError("阶段缺执行函数: %s" % ", ".join(miss))
     import metapy
@@ -345,7 +409,8 @@ def availability(doc, out_root=None):
     dd = doc_dir_of(doc, out_root)
     have = {k: bool(f(dd)) for k, f in ARTIFACTS.items()}
     res = {}
-    for sid, _g, _l, _h, req, need_pdf in STAGES:
+    for sid in ALL_IDS:   # 含独立段 layoutx；GUI 菜单仍只列 STAGES 的 15 段
+        need_pdf = BY_ID[sid][5]
         pdf = _find_pdf(doc) if need_pdf else None
         miss = _stage_missing(sid, dd, have, pdf)
         res[sid] = (not miss, miss, pdf)
@@ -364,7 +429,7 @@ def plan(ids, doc, out_root=None):
     """当前产物快照下的 (按序 id 列表, 错误列表)，供菜单和命令行预览。"""
     avail = availability(doc, out_root)
     bad_meta = [i for i in ids if i not in BY_ID]
-    ordered = [i for i in ORDER if i in set(ids)]
+    ordered = [i for i in ALL_IDS if i in set(ids)]
     errs, ok = [], []
     for i in ordered:
         miss = avail[i][1]
@@ -387,7 +452,7 @@ def run(doc, ids, pdf=None, out_root=None, log=print):
     dd = doc_dir_of(doc, out_root)
     _check_registry()
     ids = list(ids)
-    todo = [i for i in ORDER if i in set(ids)]
+    todo = [i for i in ALL_IDS if i in set(ids)]
     unknown = [i for i in ids if i not in BY_ID]
     results = {}
     if unknown:
