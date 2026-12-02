@@ -197,7 +197,7 @@ python -W error::ResourceWarning -m unittest -v test_pipeline.py
 python ner_lite.py selfcheck         # offline: 7 synthetic blocks + a mock model, no network
 ```
 
-10 cases, no network, no tokens. They pin the contract that matters most when editing the merge layer
+69 cases, no network, no tokens. They pin the contract that matters most when editing the merge layer
 ("a stale `unified/` is preserved on disk but never drawn"), the viewer's citation/metadata
 rendering, and the entity-locating invariants (folded-coordinate mapping, rightward extension,
 cross-block segments, biblio-footnote annotation). `ner_lite.py selfcheck` adds the entity gate's
@@ -251,6 +251,8 @@ python stages.py <doc> issue               # journal / year / volume / issue / p
 python stages.py <doc> cspan               # in-text citation sentences
 python metadata.py <doc> --stage report    # -> _metadata_report.html (report / llm / dual live only in the compat shell)
 ```
+
+Before cutover, the GUI's **layoutx 抽取** button stages candidate metadata in `out_layout/`. A validated workspace uses `.layoutx-active` to select layoutx for full reruns, quick reruns, and automatic ingestion. `out/` holds OCR caches, page images, layout inputs, and the active workbench metadata. The first activation saves the original metadata and audit files in each document's `_legacy_metadata/` folder, which travels with the document on archive and restore. Layoutx locates document regions before applying shared parsers. The audit records any use of the original parsing rules as fallback.
 
 **Cross-page footnotes**: when a footnote runs off the bottom of a page, the continuation at the top of
 the next page carries no leading marker, so it is merged into the previous entry instead of becoming a

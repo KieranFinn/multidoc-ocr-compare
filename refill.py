@@ -18,11 +18,13 @@ import io
 import json
 import os
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from metapy.front import front_doc
 from metapy.abs import abstract_doc
 from metapy.issue import issue_doc
+import stages
 
 FIELDS = ("title", "title_en", "journal", "journal_en", "year", "volume", "issue",
           "pages", "abstract", "abstract_en", "keywords", "keywords_en",
@@ -45,10 +47,16 @@ def refill_doc(doc, out_root):
         return None
     old = json.load(io.open(fp, encoding="utf-8"))
     before = {k: old.get(k) for k in FIELDS}
-    for fn in (front_doc, abstract_doc, issue_doc):
-        fn(doc, out_root)                       # 阶段自写盘(可能覆写旧值)
-    new = json.load(io.open(fp, encoding="utf-8"))
-    merged = dict(new)
+    active = stages.layoutx_active(out_root)
+    if active:
+        with tempfile.TemporaryDirectory(prefix="kci_refill_layoutx_") as tmp:
+            _, new = stages.extract_layoutx_candidate(doc, out_root, tmp, issue_root=out_root)
+        merged = dict(old)
+    else:
+        for fn in (front_doc, abstract_doc, issue_doc):
+            fn(doc, out_root)
+        new = json.load(io.open(fp, encoding="utf-8"))
+        merged = dict(new)
     changed = {}
     for k in FIELDS:
         ov, nv = before.get(k), new.get(k)
@@ -58,11 +66,10 @@ def refill_doc(doc, out_root):
         elif _empty(ov):
             if not _empty(nv):                  # 空 → 有值: 采用新本事
                 changed[k] = [ov, nv]           # merged[k] 已是 nv
-    dirty = (changed
-             or any(merged.get(k) != new.get(k) for k in FIELDS))
+    dirty = changed or (not active and any(merged.get(k) != new.get(k) for k in FIELDS))
     if dirty:
-        io.open(fp, "w", encoding="utf-8").write(
-            json.dumps(merged, ensure_ascii=False, indent=1))
+        from layoutx.extended import _write
+        _write(os.path.dirname(fp), merged)
     return changed
 
 

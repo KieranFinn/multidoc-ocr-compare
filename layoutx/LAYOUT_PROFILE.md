@@ -55,14 +55,38 @@
 | 姓名+空格+机构缩写 | `name_space_org` | `이용호 국회방송` / `나정원 서울평양뉴스` | 短行 + 机构后缀词 | 机构用缩写/行业名，不含完整大学名称 |
 | 纯韩文名（pure_hangul） | `pure_korean` | 2–5 韩文音节 | 高渠道一致率 | 低置信补捞，证据不足时弃权 |
 
-## 5. 置信度与弃权
+## 5. 扩展字段的 layout 区域适配
+
+完整输出不再调用原始 `abstract_doc / issue_doc / refs_doc / frefs_doc / cspan_doc` 整段入口。每类字段先独立确定候选区域，再把候选文本交给底层内容语法解析；原 `metadata.json` 不作为这些字段的答案复制。
+
+| 字段 | layout 模块 | 候选区与边界 | 内容语法 |
+|---|---|---|---|
+| abstract / abstract_en | `abstracts.py` | 首页或尾页摘要头、混合块内头、同栏正文、关键词/新节/文献区截停 | `_collect_abstract` 与渠道读法 |
+| journal / journal_en / year / volume / issue / pages | `masthead.py` | 首页刊头、跨页页眉页脚、DOI 区、连续印刷页码序列 | `issue.extract`、DOI 和页码推断 |
+| references | `references.py` | 文献节头与条目密度确定页区间，首栏起点、跨页 head/tail 覆盖检查 | `_blocks_to_entries`、条目字段抽取与校验 |
+| footnote_refs | `references.py` | 非文献页的页底脚注块、混合块脚注成员、编号与跨页续注 | `_fnote_collect`、条目字段抽取与去重 |
+| citation_spans | `citations.py` | 排除文献区、页眉页脚和脚注后的正文块 | 引文句识别、参考文献回链 |
+
+扩展结果的 `metadata_audit.json` 是临时工作区 sidecar 的副本（`extended.py` 仅在工作区已有该 sidecar 时复制），实际落盘按分支区分：
+
+- `references.py:extract_footnotes/extract_references` 落 `footnote_refs`/`references` 逐条审计（`num/uid/page/basis/ch_agree/review_comment`）、`footnote_dups`、`layout_footnote_region`（`entry_count/per_page/candidate_blocks/region_excluded_ref_pages/dup_alarm`）、`layout_reference_region`（`entry_count/region_pages/candidate_blocks/candidate_entries/non_reference_filtered`）；`non_reference_filtered` 是语法有效性过滤数，不是去重数。
+- `citations.py:extract_citations` 有书目时落 `cspan`（`entry_count/duplicates_removed/num_mode/kind_dist/conf_dist/body_blocks/excluded_ref_pages`），`duplicates_removed` 是按“页＋句子＋引文文本”去重数；无 `references` 时提前返回，只写 `citation_spans=[]`，不产生 `cspan` 键。
+- 摘要只写 `metadata.json` 的 `abstract`/`abstract_en` 字段：至少含 `value` 与 `confidence{level,source}`；显式头/尾页路径另有 `page/box/from_tail/uid_head/body_uids`，英文回退韩文时另有 `fallback_from`。`metadata_audit.json` 没有展开后的 `abstract`/`abstract_en` 候选键，`uid_head/body_uids/fallback_from` 只存在于字段 `confidence`。
+- 刊源 `masthead.py:extract_masthead` 返回含 `journal_candidates`/`issue_candidates`/`volume_candidates`/`pages_candidates`/`tongkwan`/`layout_candidate_count`/`layout_page_series` 等的 audit，但 `extended.py:complete_metadata` 只取返回的字段结果、不把该 audit 写入 sidecar；展开产物没有这些刊源候选键，候选票数与页序列不在落盘字段，字段侧只保留最终值及 `confidence{level,source}`。
+- `save_audit` 每次写盘补 `generated` 时间戳；原 `out/<doc>/metadata_audit.json` 中的 `abstract`/`abstract_en`/`issue` 段来自原整段入口，不能当作 layoutx 展开候选审计。
+
+候选区未命中与内容语法未产出是两类不同问题：用 `candidate_blocks/candidate_entries/region_pages` 等区分“区域空”与“条目空”，覆盖率比较时不得混为一个“字段为空”。
+
+精确率闸门：参考文献只按条目数选择渠道读法，随后合并而非替换其他读法；规范化去重后排除投稿信息、摘要、关键词和管理信息。页眉不参与脚注，页脚/页码候选还须经刊名形态和跨页重复检查。引文按“页＋句子＋引文文本”去重，同一句中的不同引文仍分别保留；审计中的 `duplicates_removed` 与 `non_reference_filtered` 分别记录去重和污染过滤数量。
+
+## 6. 置信度与弃权
 
 - 每个字段输出 `value + confidence + evidence`；作者补捞项额外带 `_parser`、`_confidence`、`evidence.channel_votes`。
 - `abstain=true` 当且仅当最终没有任何作者且画像未覆盖/证据不足；`abstain_reason=no_author_evidence`。
 - 弃权率由 `compare.py` 输出的 diff 中 `abstain` 字段统计；弃权样本的错误率以同一样本的字段级 `new_worse` 作为可测代理（无全量人工真值，不外推人工准确率）。
 - 上层可选人工队列 / LLM 兜底，默认路径不调用；`compare.py --manual <file>` 显式载入人工裁定，`'-'` 表示不载入。
 
-## 6. 复现与回滚
+## 7. 复现与回滚
 
 ```bash
 # 画像分布
@@ -79,7 +103,7 @@ python layoutx/extract.py ... --disable-signature-rules pipe_sep roman_star
 
 回滚条件：任一数据集 doc 级或字段级 `new_worse` 增加，立即用 `--disable-signature-rules` 关闭对应 parser 并重跑；不接受"总体变好"。
 
-## 7. 实测结果
+## 8. 实测结果
 
 双库全量重跑结果、剩余 8 项退化与弃权测量见 `GENERALIZATION_REPORT.md`。
 摘要（v13）：已知 30 篇漏抽回归集里 19 篇原文证据可核的样本，作者正确覆盖率两库均为 **100%**；11 篇旧值为噪音的样本标不确定、不计分。双库诊断 `new_worse` 为 0，但不作为验收依据。详见 `GENERALIZATION_REPORT.md`。

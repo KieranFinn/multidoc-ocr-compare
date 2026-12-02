@@ -10,8 +10,8 @@
   - test_doc_13564429_title_and_authors
   - test_doc_13567494_affiliation_fix
   - test_doc_13568651_author_not_glued
-另外 test_title_pollution_appended_person_names_is_new_worse 标记为
-expectedFailure：基线已知缺口（题名追加人名被判 new_better），修复后应 XPASS。
+test_title_pollution_appended_person_names_is_new_worse 已补齐 mock 行的 box 坐标并去掉
+expectedFailure：直接执行 compare.verdict，真实断言题名追加人名判 new_worse。
 
 本文件不联网、不调用 front_doc()、不写 out_layout / diff.jsonl；
 A 层用 monkeypatch 提供合成页面数据，B 层只读现有结果文件。
@@ -31,6 +31,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -39,8 +40,14 @@ PIPE = os.path.dirname(HERE)
 sys.path.insert(0, PIPE)
 sys.path.insert(0, HERE)
 
+import adaptation_signals
+import abstracts
+import citations
 import compare
 import extract
+import extended
+import masthead
+import references
 import coverage_audit
 import profile
 import signature
@@ -80,6 +87,46 @@ def _fake_load(mapping):
 class UnitTests(unittest.TestCase):
     """只读导入函数 + 合成结构；不触碰任何输出文件。"""
 
+    def test_marked_byline_keeps_names_separate_from_affiliation_indexes(self):
+        block = {"uid": "u0_3", "box": [100, 140, 350, 170], "type": "Text"}
+        for text, expected in (
+            ("홍길동 (Hong, Gildong)**", [("홍길동", "Hong, Gildong", ["*", "*"])]),
+            ("홍길동¹,², 김철수³*", [("홍길동", None, ["¹", "²"]), ("김철수", None, ["³", "*"])]),
+            ("홍길동2)", [("홍길동", None, ["2"])]),
+        ):
+            with self.subTest(text=text):
+                authors = extract.parse_special_author_line(text, block, "test")
+                self.assertEqual([(a["name"], a["roman"], a["markers"]) for a in authors], expected)
+                self.assertTrue(all(a["uid"] == "u0_3" for a in authors))
+        self.assertIsNone(extract.parse_special_author_line("배경¹, 연구방법²: 연구 개요", block, "test"))
+
+    def test_title_keeps_scientific_notation_and_drops_footnote_marker(self):
+        self.assertEqual(
+            extract.strip_title("BRAF<sup>V600E</sup> Assay and O<sup>2</sup>max<sup>1)</sup>"),
+            "BRAFV600E Assay and O2max",
+        )
+
+    def test_body_phrase_with_context_in_parentheses_is_not_an_affiliation(self):
+        self.assertFalse(extract.looks_affil("철학(교사 요인), 그리고 피드백을 바라보는 관점과"))
+        self.assertFalse(extract.looks_affil("저항성(개인적 차원), 공동체성과"))
+        self.assertTrue(extract.looks_affil("가나다테크(주), 소프트웨어개발팀"))
+
+    def test_fresh_workbench_can_reuse_scalar_parser_without_legacy_metadata(self):
+        with tempfile.TemporaryDirectory() as root:
+            doc_dir = os.path.join(root, "paper")
+            extended._write(doc_dir, {"abstract": {"value": None}, "title": {"value": "Layout title"}})
+
+            def parse(doc, work_root):
+                self.assertEqual((doc, work_root), ("paper", root))
+                extended._write(doc_dir, {"abstract": {"value": "Original parser evidence"},
+                                          "title": {"value": "Parser title"}})
+
+            extended._recover_scalar_fields("paper", root, doc_dir, {}, ("abstract",), parse)
+            result = extended._read(doc_dir)
+            self.assertEqual("Original parser evidence", result["abstract"]["value"])
+            self.assertEqual("Layout title", result["title"]["value"])
+            self.assertEqual({"abstract": "parse"}, extended.load_audit(doc_dir)["layout_fallback"])
+
     def test_no_doc_id_special_cases_in_extract_or_compare(self):
         patterns = (
             r'(?:==|!=|is)\s*["\']135\d{5}["\']',
@@ -116,17 +163,17 @@ class UnitTests(unittest.TestCase):
         self.assertIn("배성중(Sung-Jung Bae)", texts, "作者区内的正常署名应保留")
         self.assertFalse(compare.structured_author_support("조록", raws, title_text))
 
-    @unittest.expectedFailure
     def test_title_pollution_appended_person_names_is_new_worse(self):
-        """新题名 = 旧题名 + “人名, 人名” 尾段应判 new_worse（基线缺口，修复后 XPASS）。"""
+        """新题名 = 旧题名 + “人名, 人名” 尾段应判 new_worse。"""
         old_title = "스팸 대응을 위한 성과지표 개선 방안 연구"
         new_title = old_title + " 조일형, 유진호"
         old = {"title": {"value": old_title}, "title_en": {"value": None}}
         new = {"title": {"value": new_title}, "title_en": {"value": None}}
         raws = [
-            {"page": 1, "channel": "mineru", "text": old_title},
-            {"page": 1, "channel": "dots", "text": old_title},
-            {"page": 1, "channel": "paddle", "text": old_title + "\n조일형*,유진호**"},
+            {"page": 1, "channel": "mineru", "text": old_title, "box": [100, 100, 900, 140]},
+            {"page": 1, "channel": "dots", "text": old_title, "box": [100, 100, 900, 140]},
+            {"page": 1, "channel": "paddle", "text": old_title + "\n조일형*,유진호**",
+             "box": [100, 100, 900, 140]},
         ]
         with mock.patch.object(compare, "raw_channels", lambda doc: raws):
             result = compare.verdict("TEST00002", old, new)
@@ -515,8 +562,13 @@ class GeneralizationTests(unittest.TestCase):
             r = coverage_audit.audit(truth, out, dataset=dataset)
             self.assertEqual(1.0, r["coverage"], "%s 覆盖率: %s" % (dataset, r))
 
-    def test_two_dataset_holdout_summaries(self):
-        """若双库重跑产物存在，则必须满足零退化与空作者下降（不存在时跳过，不作为只读预测）。"""
+    def test_v13_holdout_summaries_are_frozen_snapshots(self):
+        """历史固定快照一致性检查（不是当前代码执行检查）。
+
+        仅读取 data/<dataset>/comparison_summary_v13.json 与 diff_v13.jsonl 断言已冻结的
+        v13 历史数值；本方法不运行抽取、不读取本轮结果，因此通过只说明历史快照未被改动。
+        当前代码的真实抽取与扩展输出由根目录 test_layoutx_t25.py 独立验证。
+        """
         p1124 = os.path.join(HERE, "data", "1124", "comparison_summary_v13.json")
         pkci = os.path.join(HERE, "data", "kci11", "comparison_summary_v13.json")
         if not (os.path.exists(p1124) and os.path.exists(pkci)):
@@ -532,6 +584,358 @@ class GeneralizationTests(unittest.TestCase):
         self.assertEqual(0, sum(1 for r in adiff
                                 if r["fields"]["authors"].get("assessment") == "new_worse"
                                 and not r["fields"]["authors"].get("new")))
+
+
+class AdaptationSignalTests(unittest.TestCase):
+    def _profile(self, root, doc):
+        return {
+            "doc": doc,
+            "labels": {"byline_shape": "multi", "signature_styles": ["star_sup"],
+                       "columns": "2col", "abstract_pos": "first", "keyword_pos": "none"},
+            "features": {"title_y_top": .1, "title_y_bottom": .2, "byline_count": 2,
+                         "byline_gap": .3, "channel_agreement": .8},
+            "evidence": {"title": "합성 제목", "bylines": []},
+        }
+
+    def _meta(self):
+        return {"title": {"value": "합성 제목"},
+                "title_en": {"value": "A Synthetic Research Title"},
+                "authors": [{"name": "홍길동"}], "affiliations": ["합성대학교"],
+                "keywords": ["합성"], "keywords_en": ["synthetic"], "abstain": False,
+                "layout": {"observed_cluster_id": None, "template_id": None,
+                           "profile_rules": "profile-v1", "signature_rules": "signature-v3"}}
+
+    def _read(self, path):
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _record(self, doc):
+        return {"doc": doc, "status": "open",
+                "signals": [{"kind": "different_unresolved", "field": "authors", "reason": "合成"}],
+                "group_key": {"fingerprint": ["header", "multi"], "primary_field": "authors",
+                              "primary_kind": "different_unresolved", "byline_shape": "multi"},
+                "fingerprint": ["header", "multi"]}
+
+    def test_build_record_collects_comparison_and_content_signals(self):
+        old = self._meta()
+        new = self._meta()
+        new["title_en"] = {"value": "Keywords: synthetic, test"}
+        new["authors"] = [{"name": "홍길동"}, {"name": "홍길동"}]
+        verdict = {"fields": {f: {"same": True} for f in adaptation_signals.FIELDS}}
+        verdict["fields"]["title_en"] = {
+            "same": False, "assessment": "different_unresolved", "old": "A Synthetic Research Title",
+            "new": "Keywords: synthetic, test",
+            "evidence": [{"value": "Keywords", "channel_supported": True, "excerpt": "Keywords: synthetic"}],
+        }
+        fp = {"doc": "synthetic", "cluster_key": ["header", 1, "multi", "roman", "normal", "first", "none"]}
+        with mock.patch.object(adaptation_signals.profile, "compute_profile", side_effect=self._profile):
+            rec = adaptation_signals.build_record("synthetic", fp, old, new, verdict, "unused")
+        kinds = {x["kind"] for x in rec["signals"]}
+        self.assertIn("different_unresolved", kinds)
+        self.assertIn("suspect_english_title_zone", kinds)
+        self.assertIn("duplicate_authors", kinds)
+        self.assertEqual("title_en", rec["group_key"]["primary_field"])
+        self.assertEqual("A Synthetic Research Title", rec["observed"]["old"]["title_en"])
+        self.assertEqual(.1, rec["features"]["title_y_top"])
+
+    def test_build_record_ignores_clean_generic_result(self):
+        meta = self._meta()
+        verdict = {"fields": {f: {"same": True} for f in adaptation_signals.FIELDS}}
+        fp = {"doc": "clean", "cluster_key": ["header", 1, "single", "plain", "normal", "first", "none"]}
+        with mock.patch.object(adaptation_signals.profile, "compute_profile", side_effect=self._profile) as prof:
+            rec = adaptation_signals.build_record("clean", fp, meta, meta, verdict, "unused")
+        self.assertIsNone(rec)
+        prof.assert_not_called()
+
+    def test_sync_groups_upserts_and_auto_resolves(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "signals.json")
+            for i in range(5):
+                adaptation_signals.sync(path, "doc_%d" % i, self._record("doc_%d" % i))
+            state = self._read(path)
+            self.assertEqual(5, state["summary"]["open_records"])
+            self.assertEqual(1, state["summary"]["llm_candidate_groups"])
+            self.assertTrue(state["groups"][0]["llm_candidate"])
+            adaptation_signals.sync(path, "doc_0", self._record("doc_0"))
+            state = self._read(path)
+            rec = next(x for x in state["records"] if x["doc"] == "doc_0")
+            self.assertEqual(2, rec["seen_count"])
+            self.assertLessEqual(rec["first_seen"], rec["last_seen"])
+            result = adaptation_signals.sync(path, "doc_0", None)
+            self.assertEqual("resolved", result["action"])
+            state = self._read(path)
+            self.assertEqual(4, state["summary"]["open_records"])
+            self.assertFalse(state["groups"][0]["llm_candidate"])
+            result = adaptation_signals.resolve(path, ["doc_1", "doc_2"])
+            self.assertEqual(2, result["removed"])
+            self.assertEqual([], [x for x in os.listdir(folder) if x.endswith(".tmp")])
+
+    def test_clean_doc_does_not_create_signal_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "signals.json")
+            result = adaptation_signals.sync(path, "clean", None)
+            self.assertEqual("noop", result["action"])
+            self.assertFalse(os.path.exists(path))
+
+
+class PrecisionGovernanceTests(unittest.TestCase):
+    def test_admin_filter_keeps_revised_book_titles(self):
+        book = {"text": "Wong, P. T. P. 1994. Death Attitude Profile-Revised: A multidimensional measure."}
+        self.assertTrue(references.is_valid_reference(book))
+        self.assertFalse(references.is_valid_reference({"text": "Received: August 28, 2023"}))
+        self.assertFalse(references.is_valid_reference({"text": "Revised: (1st) October 26, 2023"}))
+        self.assertFalse(references.is_valid_reference({"text": "This study examines the references."}))
+        self.assertFalse(references.is_valid_reference({"text": "최초접수일: 2023년 11월 8일"}))
+
+    def test_margin_rejects_running_masthead_not_real_footnote(self):
+        header = "40 고등교육 제7권 제2호 (2024. 12)"
+        unit = {"uid": "h", "type": "Page-footer", "main_text": header,
+                "box": [0, 900, 100, 1000], "cross_page": {}}
+        pdata = {0: {"unified": [unit]}, 1: {"unified": [unit]}}
+        self.assertTrue(references._margin_noise(header, pdata, [0, 1]))
+        note = "3 김연구, 「연구 제목」, 『학술지』, 2020."
+        other = {"uid": "n", "type": "Footnote", "main_text": note,
+                 "box": [0, 900, 100, 1000], "cross_page": {}}
+        pdata = {0: {"unified": [other]}}
+        self.assertFalse(references._margin_noise(note, pdata, [0]))
+
+    def test_short_year_footnote_is_not_masthead(self):
+        note = "정종(2008), 5-37."
+        unit = {"uid": "n", "type": "Footnote", "main_text": note,
+                "box": [0, 900, 100, 1000], "cross_page": {}}
+        self.assertFalse(references._margin_noise(note, {0: {"unified": [unit]}}, [0]))
+        self.assertFalse(references._is_reference_header(
+            unit, "3) 백성욱에 대한 이외의 중요한 연구성과는 참고문헌을 통하여 제시하였다."))
+
+    def test_citation_dedup_keeps_distinct_citations_in_one_sentence(self):
+        best = {"index": 1}
+        same = citations._dedup_key(2, "A and B.", "A 2020", best)
+        self.assertEqual(same, citations._dedup_key(2, "A and B.", "A 2020", {"index": 99}))
+        self.assertNotEqual(same, citations._dedup_key(2, "A and B.", "B 2021", best))
+
+    def test_reference_header_before_in_ref_is_not_dropped(self):
+        header = {"uid": "h", "type": "Section-header", "main_text": "참고문헌",
+                  "box": [0, 100, 100, 120], "cross_page": {}}
+        refs = {"uid": "r", "type": "Text", "main_text": "Kim (2020). Title. Journal.\nLee (2021). Next. Journal.\nPark (2022). Third. Journal.\nChoi (2023). Fourth. Journal.",
+                "box": [0, 200, 100, 300], "cross_page": {}, "review": False,
+                "confidence": {"level": "high"}}
+        pdata = {0: {"h": 1000, "w": 1000, "in_ref": False, "unified": [header, refs]},
+                 1: {"h": 1000, "w": 1000, "in_ref": True, "unified": [refs]}}
+        pages, _ = references.reference_region(pdata, [0, 1])
+        self.assertIn(0, pages)
+
+    def test_low_density_front_header_does_not_claim_whole_document(self):
+        header = {"uid": "h", "type": "Section-header", "main_text": "참고문헌에 대한 서론",
+                  "box": [0, 100, 100, 120], "cross_page": {}}
+        body = {"uid": "b", "type": "Text", "main_text": "Kim (2020). A. Journal 1.\nLee (2021). B. Journal 2.",
+                "box": [0, 200, 100, 300], "cross_page": {}, "review": False,
+                "confidence": {"level": "high"}}
+        refs = {"uid": "r", "type": "Text", "main_text": "Kim (2020). Title. Journal.\nLee (2021). Next. Journal.\nPark (2022). Third. Journal.\nChoi (2023). Fourth. Journal.",
+                "box": [0, 200, 100, 300], "cross_page": {}, "review": False,
+                "confidence": {"level": "high"}}
+        pdata = {0: {"h": 1000, "w": 1000, "in_ref": False, "unified": [header, body]},
+                 1: {"h": 1000, "w": 1000, "in_ref": True, "unified": [refs]}}
+        ref_pages, _ = references.reference_region(pdata, [0, 1])
+        self.assertEqual({1}, ref_pages)
+
+    def test_reference_text_before_header_is_kept(self):
+        from metapy.common import read_unified
+        pages, pdata = read_unified(os.path.join(PIPE, "out", "13569383", "unified"))
+        ref_pages, head = references.reference_region(pdata, pages)
+        blocks = references._reference_blocks(pdata, ref_pages, head)
+        self.assertIn("u8_2", {b["uid"] for b in blocks})
+
+    def test_real_citation_outputs_have_no_exact_duplicate_keys(self):
+        for root, doc in ((os.path.join(PIPE, "out_layout"), "13567279"),
+                          (r"E:\KCI11_17\out_layout", "13583584")):
+            path = os.path.join(root, doc, "metadata.json")
+            if not os.path.isfile(path):
+                continue
+            with open(path, encoding="utf-8") as fh:
+                rows = json.load(fh)["citation_spans"]
+            keys = [citations._dedup_key(x["page"], x["sentence"], x["citation_text"],
+                                         (x.get("linked_refs") or [{}])[0])
+                    for x in rows]
+            self.assertEqual(len(keys), len(set(keys)), "%s 仍有同页同句同引文重复" % doc)
+
+    def test_entry_dedup_removes_only_normalized_duplicates(self):
+        rows = [{"text": "Kim (2020). Title."}, {"text": "kim(2020).Title."},
+                {"text": "Kim (2021). Another title."}]
+        self.assertEqual(2, len(references._dedup_entries(rows)))
+
+
+class ExtendedMetadataTests(unittest.TestCase):
+    def test_raw_channel_english_abstract_requires_its_heading_and_column(self):
+        text = "This study examines the effect of a change in the model. " * 4
+        heading = ("dots", "Section-header", [440, 500, 540, 520], "❙ Abstract ❙")
+        different_column = ("dots", "Text", [40, 525, 350, 750], text)
+        same_column = ("dots", "Text", [400, 525, 620, 750], text + "\nKeywords: sample")
+        with mock.patch.object(abstracts, "channel_blocks", return_value={1: [heading, different_column]}):
+            self.assertIsNone(abstracts._first_page_channel_english("sample"))
+        with mock.patch.object(abstracts, "channel_blocks", return_value={1: [heading, same_column]}):
+            result = abstracts._first_page_channel_english("sample")
+        self.assertEqual(text.strip(), result["value"])
+        self.assertEqual(same_column[2], result["box"])
+        self.assertEqual("layoutx_channel_dots", result["confidence"]["source"])
+
+    def test_masthead_uses_registry_evidence_without_overwriting_unrelated_fields(self):
+        manual = {"journal": "등록한국학회지", "journal_en": "Registry Studies Journal",
+                  "source": "manual"}
+        corpus = {"journal": "말뭉치학회지", "journal_en": "Corpus Journal", "source": "corpus"}
+        registry = {"10.98765/manual": manual, "10.98765/corpus": corpus}
+        cases = (
+            ("article DOI", "DOI: 10.98765/manual.2025.9.3", "", "", manual),
+            ("printed journal name", "", manual["journal_en"], "", manual),
+            ("body mention", "", "", "The authors cite " + manual["journal_en"], None),
+            ("corpus DOI with an existing journal", "DOI: 10.98765/corpus.2025.9.3", "", "", None),
+        )
+        with tempfile.TemporaryDirectory(prefix="layoutx_journal_registry_") as root:
+            doc_dir = os.path.join(root, "sample")
+            os.mkdir(doc_dir)
+            meta_path = os.path.join(doc_dir, "metadata.json")
+            for label, doi, footer, body, expected in cases:
+                with self.subTest(label=label):
+                    blocks = [
+                        {"uid": "header", "type": "Page-header", "box": [0, 10, 900, 90],
+                         "main_text": "원문한국학회지 제9권 3호 2025\n" + doi},
+                        {"uid": "body", "type": "Text", "box": [0, 200, 900, 400],
+                         "main_text": "연구 방법과 결과를 설명합니다. " + body},
+                        {"uid": "footer", "type": "Page-footer", "box": [0, 920, 900, 960],
+                         "main_text": footer},
+                    ]
+                    pages = {0: {"h": 1000, "w": 1000, "unified": blocks}}
+                    with open(meta_path, "w", encoding="utf-8") as fh:
+                        json.dump({}, fh)
+                    with mock.patch.object(masthead, "read_unified", return_value=([0], pages)), \
+                            mock.patch.object(masthead.grammar.jreg, "load_registry", return_value=registry):
+                        result, _ = masthead.extract_masthead("sample", root)
+                    if expected:
+                        for key in ("journal", "journal_en"):
+                            self.assertEqual(expected[key], result[key]["value"])
+                            self.assertEqual("doi_registry", result[key]["confidence"]["source"])
+                    else:
+                        self.assertEqual("원문한국학회지", result["journal"]["value"])
+                        self.assertNotEqual("doi_registry", result["journal"]["confidence"]["source"])
+                    self.assertEqual(9, result["volume"]["value"])
+                    self.assertEqual(3, result["issue"]["value"])
+
+    def test_abstract_header_inside_mixed_block(self):
+        from metapy.common import read_unified
+        pages, pdata = read_unified(os.path.join(PIPE, "out", "13625974", "unified"))
+        head = abstracts._head(pdata, [0], abstracts.ABS_HEAD_EN)
+        self.assertIsNotNone(head)
+        self.assertEqual("u0_8", head["uid"])
+        text, _ = abstracts._collect_abstract(pdata, pages, head, skip_fold="title")
+        self.assertGreater(len(text), 1000)
+        self.assertIn("In this study", text)
+
+    def test_cross_page_reference_head_is_a_candidate(self):
+        unit = {"uid": "u_head", "type": "Text", "box": [0, 0, 100, 100],
+                "cross_page": {"role": "head"}, "review": False,
+                "confidence": {"level": "high"},
+                "main_text": "Zhu, L. (2022). An improved feature pyramid network. Neurocomputing, 483, 127-139.\nLee, F. (2021). Another reference entry. Journal, 10, 1-10."}
+        pdata = {0: {"h": 1000, "w": 1000, "unified": [unit]}}
+        blocks = references._cross_page_reference_heads(pdata, {0})
+        self.assertEqual(1, len(blocks))
+        entries = references._latin_entries(blocks, {0})
+        self.assertEqual(2, len(entries))
+        self.assertIn("Zhu, L.", entries[0]["text"])
+
+    def test_reference_density_does_not_turn_early_body_into_reference_region(self):
+        def unit(page):
+            return {"uid": "u%d" % page, "type": "Text", "box": [0, 0, 100, 100],
+                    "main_text": "Kim (2020). A. Journal 1.\nLee (2021). B. Journal 2.\nPark (2022). C. Journal 3.\nChoi (2023). D. Journal 4.",
+                    "review": False, "confidence": {"level": "high"}, "cross_page": {}}
+        pdata = {p: {"h": 1000, "w": 1000, "in_ref": False, "unified": [unit(p)]} for p in range(6)}
+        for p in range(3, 6):
+            pdata[p]["unified"] = []
+        self.assertEqual(set(), references.reference_region(pdata, list(range(6)))[0])
+        for p in range(3, 6):
+            pdata[p]["unified"] = [unit(p)]
+        self.assertEqual({3, 4, 5}, references.reference_region(pdata, list(range(6)))[0])
+
+    def test_dated_reference_entries_split_chinese_dates(self):
+        unit = {"uid": "u", "type": "Text", "box": [0, 0, 100, 100],
+                "main_text": "杨志锦. 2023.10.25, “债务逻辑”, 21世纪经济报道. 杜涛. 2023.05.24, “城投债压力”, 经济观察报.",
+                "review": False, "confidence": {"level": "high"}, "cross_page": {}}
+        blocks = [{"p": 0, "col": 0, "uid": "u", "u": unit, "t": unit["main_text"]}]
+        entries = references._dated_entries(blocks, {0})
+        self.assertEqual(2, len(entries))
+        self.assertIn("杨志锦", entries[0]["text"])
+        self.assertIn("杜涛", entries[1]["text"])
+
+    def test_tail_english_without_header(self):
+        from metapy.common import read_unified
+        pages, pdata = read_unified(os.path.join(PIPE, "out", "13564024", "unified"))
+        result = abstracts._english_without_header(pdata, pages)
+        self.assertIsNotNone(result)
+        self.assertGreater(len(result["value"]), 1000)
+
+    def test_printed_page_series_is_layout_evidence(self):
+        from metapy.common import read_unified
+        pages, pdata = read_unified(os.path.join(PIPE, "out", "13563525", "unified"))
+        _, values, last_body = masthead._source_regions(pdata, pages)
+        derived = masthead.grammar._derive_pages(values, last_body)
+        self.assertEqual((31, 40), derived[:2])
+        self.assertGreaterEqual(derived[2], 3)
+
+    def test_complete_metadata_recomputes_fields_and_restores_layout_values(self):
+        calls = []
+
+        def update(field, value):
+            def run(doc, root):
+                calls.append(field)
+                doc_dir = os.path.join(root, doc)
+                meta = extended._read(doc_dir)
+                meta[field] = value
+                if field == "issue":
+                    meta["keywords"] = ["should_not_win"]
+                    with open(os.path.join(doc_dir, "metadata_audit.json"), "w", encoding="utf-8") as fh:
+                        json.dump({"issue": {"synthetic": True}}, fh)
+                if field == "citation_spans":
+                    self.assertEqual(["new_reference"], meta["references"])
+                    self.assertEqual(["layout_keyword"], meta["keywords"])
+                extended._write(doc_dir, meta)
+            return run
+
+        with tempfile.TemporaryDirectory() as folder:
+            source_root = os.path.join(folder, "out")
+            dest_root = os.path.join(folder, "out_layout")
+            source_doc = os.path.join(source_root, "paper")
+            for name in ("unified", "merged"):
+                os.makedirs(os.path.join(source_doc, name))
+                with open(os.path.join(source_doc, name, "page_0.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"page": 1}, fh)
+            with open(os.path.join(source_doc, "metadata.json"), "w", encoding="utf-8") as fh:
+                json.dump({"journal": {"value": "must_not_be_copied"}}, fh)
+            layout_meta = {field: {"value": "layout_" + field} for field in
+                           ("title", "title_en")}
+            layout_meta.update({"authors": [{"name": "홍길동"}], "affiliations": ["합성대학교"],
+                                "keywords": ["layout_keyword"], "keywords_en": ["layout_en"],
+                                "layout": {"template_id": None}, "abstain": False,
+                                "abstain_reason": None})
+            with mock.patch.object(extended.references, "extract_references", side_effect=update("references", ["new_reference"])), \
+                    mock.patch.object(extended.references, "extract_footnotes", side_effect=update("footnote_refs", ["new_footnote"])), \
+                    mock.patch.object(extended.abstracts, "extract_abstracts", side_effect=update("abstract", {"value": "new_abstract"})), \
+                    mock.patch.object(extended.masthead, "extract_masthead", side_effect=update("issue", {"value": "new_issue"})), \
+                    mock.patch.object(extended.citations, "extract_citations", side_effect=update("citation_spans", ["new_citation"])), \
+                    mock.patch.object(extended, "_recover_references") as legacy_refs, \
+                    mock.patch.object(extended, "_recover_scalar_fields") as legacy_fields, \
+                    mock.patch.object(extended, "_recover_front_fields") as legacy_front:
+                result = extended.complete_metadata("paper", dest_root, layout_meta, source_root)
+            legacy_refs.assert_not_called()
+            legacy_fields.assert_not_called()
+            legacy_front.assert_not_called()
+            self.assertEqual(["footnote_refs", "references", "abstract", "issue", "citation_spans"], calls)
+            self.assertEqual(["layout_keyword"], result["keywords"])
+            self.assertEqual("new_abstract", result["abstract"]["value"])
+            self.assertEqual("new_issue", result["issue"]["value"])
+            self.assertEqual(["new_reference"], result["references"])
+            self.assertEqual(["new_citation"], result["citation_spans"])
+            self.assertNotEqual("must_not_be_copied", (result.get("journal") or {}).get("value"))
+            self.assertTrue(all(field in result for field in extended.COVERAGE_FIELDS))
+            self.assertFalse(os.path.exists(os.path.join(dest_root, "paper", "unified")))
+            self.assertTrue(os.path.isfile(os.path.join(dest_root, "paper", "metadata_audit.json")))
 
 
 if __name__ == "__main__":

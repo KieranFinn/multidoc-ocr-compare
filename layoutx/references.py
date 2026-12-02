@@ -1,0 +1,861 @@
+# -*- coding: utf-8 -*-
+"""参考文献与脚注的 layout 区域适配；条目语法由 metapy.refs 提供。"""
+import collections
+import io
+import json
+import os
+import re
+
+import regress
+from metapy import langid, refs as grammar
+from metapy.common import (CONTENT_TYPES, channel_blocks, channel_lines, load_audit,
+                           read_unified, save_audit)
+
+
+def _meta_path(doc_dir):
+    return os.path.join(doc_dir, "metadata.json")
+
+
+def _read_meta(doc_dir):
+    with io.open(_meta_path(doc_dir), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _write_meta(doc_dir, meta):
+    with io.open(_meta_path(doc_dir), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False, indent=1)
+
+
+def _is_reference_header(u, line):
+    line = line.strip()
+    if not line or len(line) > 80:
+        return False
+    if u["type"] == "Footnote":
+        return False
+    label = r"(?:Referências\s+bibliográficas|" + regress.REF_HEAD.pattern + r")"
+    if u["type"] == "Section-header":
+        return bool(re.fullmatch(
+            r"[-–—<(<【\[]?\s*(?:[IVX0-9.、\s]*\)?\s*)?"
+            + label + r"\s*[>\)】\]]?\s*(?:[-–—:：].*)?", line, re.I))
+    return bool(re.fullmatch(r"[-–—<(<【\[]?\s*" + label + r"\s*[>\)】\]]?",
+                             line, re.I))
+
+
+def reference_region(pdata, pages):
+    """节头 + 条目密度共同确定页区间，返回页集合与首页节头位置。"""
+    headers = []
+    for p in pages:
+        for u in pdata[p]["unified"]:
+            for line in (u.get("main_text") or "").splitlines():
+                if _is_reference_header(u, line):
+                    headers.append((p, u["uid"], u["box"][1], u["box"][3]))
+                    break
+    in_ref = {p for p in pages if pdata[p].get("in_ref")}
+    dense = []
+    density = {}
+    for p in pages:
+        text = "\n".join((u.get("main_text") or "") for u in pdata[p]["unified"]
+                         if u["type"] in CONTENT_TYPES)
+        numbered = len(re.findall(r"(?m)^\s*(?:\[\d{1,3}\]|\d{1,3}[.)])\s+", text))
+        years = len(re.findall(r"(?:19|20)\d{2}", text))
+        score = len(grammar.AY_HEAD.findall(text)) + numbered
+        if (len(grammar.AY_HEAD.findall(text)) >= 4 and years >= 4) or (numbered >= 4 and years >= 4):
+            dense.append(p)
+            density[p] = score
+    def early_header_page():
+        if not headers:
+            return None
+        page = headers[0][0]
+        return page if density.get(page, 0) >= 4 or density.get(page + 1, 0) >= 4 else None
+
+    early = early_header_page()
+    if in_ref:
+        start = min(in_ref)
+        # Earlier table-of-contents entries can sit next to citation-heavy
+        # body pages. Extend only along a continuous bibliography region.
+        if early is not None and early < start and (
+                early == start - 1 or all(p in density for p in range(early, start))):
+            start = early
+    elif early is not None:
+        start = early
+    elif headers and density.get(headers[-1][0], 0) >= 4:
+        start = headers[-1][0]
+    elif headers and langid.classify_page(pdata[0]) in ("ru", "pt", "fr"):
+        start = headers[-1][0]
+    else:
+        # 正文引文也可能很密集；无节头时取书目证据最强的后半部连续尾区。
+        tail = [p for p in dense if p >= len(pages) // 2]
+        if len(tail) < 2:
+            return set(), None
+        peak = max(density[p] for p in tail)
+        start = min(p for p in tail if density[p] >= .7 * peak)
+    stop = set()
+    for p, uid, y1, y3 in headers:
+        if p > start and any(pdata[p]["unified"][i]["uid"] == uid and
+                             re.search(r"(?i)감사의\s*글|acknowledg", pdata[p]["unified"][i]["main_text"] or "")
+                             for i in range(len(pdata[p]["unified"]))):
+            stop.add(p)
+    end = min(stop) if stop else pages[-1] + 1
+    selected = {p for p in range(start, end) if p in pages}
+    head = next((h for h in headers if h[0] == start), None)
+    return selected, head
+
+
+ADMIN_RE = re.compile(
+    r"투고일|최초접수일|심사일|심사완료일자|게재확정일|"
+    r"본\s*연구는.*지원에\s*의하여|제\s*\d+\s*저자|교신\s*저자", re.I)
+ADMIN_DATE_RE = re.compile(
+    # 投稿状态标签 + 日期：覆盖 Month, D, YYYY / D Month YYYY / (1st) Month D, YYYY
+    # 及 Revised(1st: ..., 2nd: ...) 重复修订状态；标签前需行首/项目符号/空白，
+    # 避免命中 “Death Attitude Profile-Revised: ...” 这类书名和普通出版日期。
+    r"(?:^|[•\s])(?:Received|Revised|Accepted)"
+    r"(?:\s*\([^)]*\))?\s*:\s*"
+    r"(?:\d{4}|\(\d+(?:st|nd|rd|th)\)|"
+    r"[A-Z][a-z]+\s*,?\s*\d{1,2}(?:\s*,?\s*(?:19|20)\d{2})?|"
+    r"\d{1,2}\s+[A-Z][a-z]+\s+(?:19|20)\d{2})"
+    r"|(?:^|[•\s])Revised\s*\(\s*\d+(?:st|nd|rd|th)?\s*:\s*"
+    r"(?:[A-Z][a-z]+\s+\d{1,2}|\d{1,2}\s+[A-Z][a-z]+)", re.I)
+ABSTRACT_RE = re.compile(r"^(?:This\s+study|The\s+purpose\s+of\s+this\s+study|"
+                         r"In\s+this\s+study|Abstract\b|본\s*연구는|본고는)", re.I)
+DISCOURSE_RE = re.compile(
+    r"^(?:정리하면|하지만|따라서|이와\s*같은|이러한|트럼프|바이든|백악관의|"
+    r"도서국들을|앞에서|면서|특히|또한)")
+
+# 英文摘要尾边界：摘要头必须独立成行；题名/正文中的 Abstract 不算。
+_EN_ABSTRACT_HEAD_RE = re.compile(r"^Abstract\s*(?:[:：\-–—]\s*)?$", re.I)
+_EN_ABSTRACT_BODY_RE = re.compile(
+    r"^(?:This\s+(?:paper|study|article|research|work)|"
+    r"In\s+this\s+(?:paper|study|article|work)|"
+    r"The\s+purpose\s+of\s+this\s+(?:paper|study|article)|"
+    r"The\s+present\s+study|"
+    r"We\s+(?:compared|investigated|examined|propose|argue))", re.I)
+_EN_ABSTRACT_TAIL_RE = re.compile(r"^(?:Keywords?|Key\s+words)\b\s*[:：]?\s*", re.I)
+
+
+def is_valid_reference(entry):
+    text = (entry.get("text") or "").strip()
+    if not text or ADMIN_RE.search(text) or ADMIN_DATE_RE.search(text) or ABSTRACT_RE.match(text):
+        return False
+    if re.match(r"^(?:Keywords?|Key\s+words)\s*[:：]", text, re.I):
+        return False
+    if DISCOURSE_RE.match(text) and not re.search(r"https?://|doi\.|『|「|『", text, re.I):
+        return False
+    return True
+
+
+def _best_reading(u, current, p, col, doc_heads):
+    """ unified 可能选中英文摘要读法；按实际可解析条目数选择渠道证据。"""
+    candidates = [current]
+    for reading in u.get("readings") or []:
+        if reading.get("text"):
+            candidates.append(reading["text"])
+    best, best_score = current, None
+    seen = set()
+    for text in candidates:
+        text, _ = grammar._clean_lines(text, (), doc_heads)
+        key = grammar._fold(text)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        block = {"p": p, "col": col, "uid": u["uid"], "u": u, "t": text}
+        entries = grammar._blocks_to_entries([block])
+        score = (len(entries), len(key))
+        if best_score is None or score > best_score:
+            best, best_score = text, score
+    return best
+
+
+def first_page_body_uids(pdata, ref_pages, head):
+    """首个书目页的正文块 UID：以节头为界，按栏 + 栏内纵向阅读顺序归属。
+
+    双栏页先读左栏再读右栏：节头所在栏之前的栏全属正文，之后的栏全属书目；
+    同栏内节头之上的块属正文，节头及其下的块属书目。上游 unified 数组顺序
+    不参与判断（节头可能排在正文块之前）。无节头/节头不在首页时返回空映射，
+    首页维持原书目归属，纯书目页不会产生正文引文。
+    """
+    if not head or not ref_pages:
+        return {}
+    p, huid, hy1, _hy3 = head
+    if p not in ref_pages or p not in pdata:
+        return {}
+    page = pdata[p]
+    head_u = next((u for u in page["unified"] if u["uid"] == huid), None)
+    if head_u is None:
+        return {}
+    hx0, hx1 = head_u["box"][0], head_u["box"][2]
+    if hx1 - hx0 < 5:
+        return {}
+    body = set()
+    for u in page["unified"]:
+        if u["type"] not in CONTENT_TYPES:
+            continue
+        if (u.get("cross_page") or {}).get("role") == "head":
+            continue
+        bx0, bx1 = u["box"][0], u["box"][2]
+        if bx1 <= hx0 + 2:
+            body.add(u["uid"])  # 节头之前的栏：双栏左栏先读完，属正文
+            continue
+        if bx0 >= hx1 - 2:
+            continue  # 节头之后的栏：右栏在左栏之后，属书目
+        if u["box"][1] < hy1:
+            body.add(u["uid"])
+    return {p: body} if body else {}
+
+
+def _en_abstract_body_line(text):
+    """独立的英文摘要正文/关键词行，避免在书目题名里按词命中。"""
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if len(s) < 45:
+            continue
+        if _EN_ABSTRACT_BODY_RE.match(s) or _EN_ABSTRACT_TAIL_RE.match(s):
+            return True
+    return False
+
+
+def _reference_column(unit, boundary):
+    # The boundary is fitted from left edges. Comparing box centers moves
+    # wide bibliography blocks into the adjacent abstract column.
+    return int(boundary is not None and unit["box"][0] >= boundary)
+
+
+def _en_abstract_companion(pdata, p, col, y, colb):
+    """摘要头同栏、其下的正文/英文题名/关键词伴随证据。"""
+    page = pdata[p]
+    for u in page["unified"]:
+        if (u.get("cross_page") or {}).get("role") == "head":
+            continue
+        if _reference_column(u, colb[p]) != col:
+            continue
+        if u["box"][1] + 2 < y:
+            continue
+        text = (u.get("main_text") or "").strip()
+        if not text:
+            continue
+        if u["type"] in CONTENT_TYPES and _en_abstract_body_line(text):
+            return True
+        if u["type"] == "Section-header" and len(text) >= 25 \
+                and re.search(r"[A-Za-z]{4}", text) and not _is_reference_header(u, text):
+            return True
+    return False
+
+
+def _page_has_reference_header(pdata, p):
+    for u in pdata[p]["unified"]:
+        for line in (u.get("main_text") or "").splitlines():
+            if _is_reference_header(u, line):
+                return True
+    return False
+
+
+def _page_has_reference_density(pdata, p):
+    text = "\n".join((u.get("main_text") or "") for u in pdata[p]["unified"]
+                     if u["type"] in CONTENT_TYPES)
+    years = len(re.findall(r"(?:19|20)\d{2}", text))
+    numbered = len(re.findall(r"(?m)^\s*(?:\[\d{1,3}\]|\d{1,3}[.)])\s+", text))
+    return (len(grammar.AY_HEAD.findall(text)) >= 4 and years >= 4) or (numbered >= 4 and years >= 4)
+
+
+def _en_abstract_tail(pdata, ref_pages):
+    """英文摘要结束边界；返回 (同栏禁入 {(p,col)}, 跨页禁入 {p})。
+
+    同页有参考节头/密集书目时只封住摘要所在栏，书目栏继续；独立摘要页则从
+    摘要头起跨页封到重新出现参考节头或书目密度为止。
+    """
+    if not ref_pages:
+        return set(), set()
+    colb = {p: grammar._page_col_boundary(pdata[p]) for p in sorted(ref_pages)}
+    col_excluded, page_excluded = set(), set()
+    for p in sorted(ref_pages):
+        if p not in pdata:
+            continue
+        for u in pdata[p]["unified"]:
+            text = (u.get("main_text") or "").strip()
+            if not text:
+                continue
+            first = text.splitlines()[0].strip()
+            if len(first) > 40 or not _EN_ABSTRACT_HEAD_RE.fullmatch(first):
+                continue
+            col = _reference_column(u, colb[p])
+            if not _en_abstract_companion(pdata, p, col, u["box"][1], colb):
+                continue
+            col_excluded.add((p, col))
+            if _page_has_reference_header(pdata, p) or _page_has_reference_density(pdata, p):
+                continue  # 同页对栏：边界只在本栏，不吞后续书目页
+            for q in sorted(ref_pages):
+                if q < p:
+                    continue
+                if q > p and (_page_has_reference_header(pdata, q)
+                              or _page_has_reference_density(pdata, q)):
+                    break  # 新参考节头/书目页恢复准入
+                page_excluded.add(q)
+    return col_excluded, page_excluded
+
+
+_PAGE_TAIL_RE = re.compile(r"^\s*\d{1,4}\s*[-–—~]\s*\d{1,4}\s*\.?\s*$")
+
+
+def _header_core(fold):
+    """页眉核心：剥首部页码（随页变化），保留刊名/卷期等稳定部分。"""
+    return re.sub(r"^\d+", "", fold or "")
+
+
+def _block_header_folds(u, page_h):
+    """混排块内页眉证据：页顶带至少两渠道互证同一核心。
+    单一渠道的 Page-header 标签不足以定案(渠道常把续行误标页眉)。
+    """
+    top = 0.12 * page_h
+    by_ch = {}
+    for ch, units in (u.get("members") or {}).items():
+        for m in units:
+            if m.get("cat") not in ("Page-header", "Page-number"):
+                continue
+            box = m.get("box") or ()
+            if len(box) >= 4 and box[1] > top:
+                continue
+            core = _header_core(grammar._fold((m.get("text") or "").strip()))
+            if len(core) >= 6 and core[0].isalnum() and not re.search(r"www\.|https?://", core, re.I):
+                by_ch.setdefault(ch, set()).add(core)
+    count = collections.Counter(c for cs in by_ch.values() for c in cs)
+    return {c for c, n in count.items() if n >= 2}
+
+
+def _header_prefix_re(folds):
+    parts = [r"\s*".join(re.escape(c) for c in f)
+             for f in sorted(folds, key=len, reverse=True)]
+    return re.compile(r"^\s*(?:\d{1,4}\s*)?(?:" + "|".join(parts) + r")")
+
+
+def _strip_block_headers(text, folds):
+    """剥块内运行页眉；返回 (净文本, 被页眉粘入的页码续行)。
+    整行命中则删行；行首命中则保留其后真实续行（如 '489-523.'）。
+    """
+    if not text or not folds:
+        return text, ""
+    pat = _header_prefix_re(folds)
+    kept, carry, pending = [], "", True  # 仅块首（及紧随删行后）剥页眉
+    for ln in text.split("\n"):
+        s = ln.strip()
+        if not s:
+            continue
+        if pending and re.fullmatch(r"\d{1,4}", s):
+            continue  # 块首独立页码行，保持待剥状态
+        rest = s
+        hit = False
+        if pending:
+            for _ in range(3):
+                m = pat.match(rest)
+                if not m:
+                    break
+                nxt = rest[m.end():].strip()
+                if nxt == rest:
+                    break
+                rest = nxt
+                hit = True
+        if hit:
+            if not rest:
+                pending = True
+                continue
+            if _PAGE_TAIL_RE.match(rest):
+                carry = rest
+                pending = False
+                continue
+            pending = False
+            kept.append(rest)
+            continue
+        if pending and _PAGE_TAIL_RE.match(s):
+            carry = s
+        else:
+            kept.append(s)
+        pending = False
+    return "\n".join(kept), carry
+
+
+def _reference_blocks(pdata, ref_pages, head):
+    doc_heads = grammar._doc_heads(pdata, sorted(ref_pages))
+    first_body = first_page_body_uids(pdata, ref_pages, head)
+    abstract_cols, abstract_pages = _en_abstract_tail(pdata, ref_pages)
+    blocks, colb = [], {}
+    for p in sorted(ref_pages):
+        if p in abstract_pages:
+            continue
+        page = pdata[p]
+        for u in page["unified"]:
+            if u.get("cross_page", {}).get("role") == "head" or u["type"] not in CONTENT_TYPES:
+                continue
+            text = (u.get("main_text") or "").strip()
+            if not text:
+                continue
+            if head and p == head[0] and u["uid"] == head[1]:
+                lines = text.splitlines()
+                text = "\n".join(lines[1:]).strip()
+                if not text:
+                    continue
+            if p not in colb:
+                colb[p] = grammar._page_col_boundary(page)
+            col = _reference_column(u, colb[p])
+            if (p, col) in abstract_cols:
+                continue  # 英文摘要尾区不进书目候选
+            if u["uid"] in first_body.get(p, ()):
+                continue
+            text = _best_reading(u, text, p, col, doc_heads)
+            text, carry = _strip_block_headers(text, _block_header_folds(u, page["h"]))
+            if carry and blocks:
+                prev = blocks[-1]
+                if prev["p"] in (p - 1, p) and not grammar._complete(prev["t"]):
+                    prev["t"] = prev["t"].rstrip() + " " + carry
+            if not text or grammar._is_running(text, doc_heads):
+                continue
+            blocks.append({"p": p, "col": col, "y": u["box"][1], "uid": u["uid"], "u": u, "t": text})
+    return blocks
+
+
+_FIRST_NUM_RE = re.compile(r"^\s*(\d{1,3})\s*[.)、]?\s+(.*)$", re.S)
+
+
+def _cross_column_first_entry(pdata, ref_pages, head, blocks):
+    """同页跨栏首条装配：节头下栏底带号头段 + 对栏顶未完续段拼成编号条目。
+
+    仅在四项证据同时成立时拼接：头段某渠道读法行首带编号且正文无年份、句未完；
+    续段位于另一栏且起点更高，首行小写起、含年份、句尾收束；次行是后继编号。
+    锚点取头段的页/栏/框/uid，不按 doc ID 或具体作者配置。
+    """
+    if not head or head[0] not in ref_pages:
+        return None
+    p, huid, hy1, _hy3 = head
+    page = pdata.get(p)
+    if page is None:
+        return None
+    hu = next((u for u in page["unified"] if u["uid"] == huid), None)
+    if hu is None:
+        return None
+    w = page.get("w") or 0
+    cx = lambda b: (b["u"]["box"][0] + b["u"]["box"][2]) / 2.0
+    heads = [b for b in blocks if b["p"] == p and b["uid"] != huid
+             and b["y"] > hy1 and cx(b) < w * 0.5]
+    for hb in heads:
+        head_text, num = None, None
+        for reading in (hb["u"].get("readings") or []):
+            m = _FIRST_NUM_RE.match((reading.get("text") or "").strip())
+            if not m or not m.group(2).strip() or m.group(1) != "1":
+                continue
+            candidate = m.group(2).strip()
+            if re.search(r"(?:19|20)\d{2}", candidate) \
+                    or candidate.endswith((".", "。", "!", "！", "?", "？")):
+                continue
+            head_text, num = candidate, int(m.group(1))
+            break
+        if not head_text:
+            continue
+        tails = [b for b in blocks if b["p"] == p and b["uid"] != hb["uid"]
+                 and b["y"] < hb["y"] and cx(b) > w * 0.5]
+        for tb in tails:
+            lines = [s.strip() for s in tb["t"].splitlines() if s.strip()]
+            if len(lines) < 2:
+                continue
+            tail, nxt = lines[0], lines[1]
+            if not tail[:1].islower() or not tail.endswith((".", "。")) \
+                    or not re.search(r"(?:19|20)\d{2}", tail):
+                continue
+            m2 = re.match(r"^\s*(\d{1,3})\s*[.)、]?\s+", nxt)
+            if not m2 or int(m2.group(1)) != num + 1:
+                continue
+            return {"num": num, "text": "%d. %s %s" % (num, head_text, tail),
+                    "page": p + 1, "col": hb["col"], "box": hb["u"]["box"],
+                    "uid": hb["uid"], "block_review": hb["u"]["review"],
+                    "block_level": hb["u"]["confidence"]["level"],
+                    "tail": tail}
+    return None
+
+
+def _dated_entries(blocks, ref_pages):
+    """中文/韩文 '作者. 2023.10.25, “题名”' 及其英文同构条目，按日期边界切分。"""
+    boundary = re.compile(r"(?:^|(?<=[。！？；;])|(?<=\.))(?=\s*[A-Za-z一-鿿·&'’\-]{1,50}\.\s*(?:19|20)\d{2}(?:\.\d{1,2}){0,2}[,，])")
+    # 日期切分片段的专用准入: 片段自身须有书目条首(作者/机构 + 日期, 或编号 +
+    # 作者), 或具完整条目结构(作者头 + 引号题名/刊名/卷页); 摘要句与未完续段
+    # 只有年份不构成条目证据, 不单独成条。
+    head = re.compile(
+        r"^\s*(?:"
+        r"[一-鿿가-힣·]{2,20}\s*[.,，]?\s*(?:19|20)\d{2}(?:\.\d{1,2}){0,2}\s*[,，]"
+        r"|[A-ZÀ-Ý][A-Za-zÀ-ÿ'’\-]{0,30}(?:,\s*[A-Z]\.?)?\s*[.,]?\s*"
+        r"(?:19|20)\d{2}(?:\.\d{1,2}){0,2}\s*[,，]"
+        r"|[A-ZÀ-Ý][A-Za-zÀ-ÿ'’\-]{0,30}(?:,\s*[A-Z]\.?)?\s*\((?:19|20)\d{2}\)"
+        r"|(?:\[\d{1,3}\]|\d{1,3}(?:\s*[.)、]|\s+)|[■•])\s*"
+        r"(?:[A-ZÀ-Ý][A-Za-zÀ-ÿ'’\-]{0,30}|[一-鿿가-힣]{2,20})"
+        r")")
+    author = re.compile(
+        r"^\s*(?:\[\d{1,3}\]|\d{1,3}(?:\s*[.)、]|\s+)|[■•])?\s*"
+        r"(?:[一-鿿가-힣]{2,20}|[A-ZÀ-Ý][A-Za-zÀ-ÿ'’\-]{0,30}(?:,\s*[A-Z]\.?)?)")
+    prose = re.compile(
+        r"^\s*(?:This\s+(?:paper|study|article|research|work|review)\b|"
+        r"In\s+this\s+(?:paper|study|article|work)\b|The\s+purpose\s+of\s+this\b|"
+        r"Abstract\b|We\s+(?:compared|investigated|examined|propose|argue)\b)", re.I)
+    out = []
+    for b in blocks:
+        if b["p"] not in ref_pages:
+            continue
+        for line in b["t"].splitlines():
+            for text in boundary.split(line):
+                text = text.strip()
+                if len(grammar._fold(text)) < grammar.ENTRY_MIN_LEN \
+                        or not re.search(r"(?:19|20)\d{2}", text) \
+                        or prose.match(text) \
+                        or not (head.match(text)
+                                or (author.match(text) and grammar._looks_cite(text))):
+                    continue
+                out.append({"num": None, "text": text, "page": b["p"] + 1, "col": b["col"],
+                            "box": b["u"]["box"], "uid": b["u"]["uid"],
+                            "block_review": b["u"]["review"], "block_level": b["u"]["confidence"]["level"]})
+    return out
+
+
+def _cross_page_reference_heads(pdata, ref_pages):
+    doc_heads = grammar._doc_heads(pdata, sorted(ref_pages))
+    out = []
+    for p in sorted(ref_pages):
+        for u in pdata[p]["unified"]:
+            if u.get("cross_page", {}).get("role") != "head" or u["type"] not in CONTENT_TYPES:
+                continue
+            text, _ = grammar._clean_lines((u.get("main_text") or "").strip(), (), doc_heads)
+            if len(grammar.AY_HEAD.findall(text)) < 2 and len(re.findall(r"(?:19|20)\d{2}", text)) < 3:
+                # 单条跨页 head 仍须在书目页上满足完整条目语法，避免正文年份句/残片放行。
+                probe = [{"p": p, "col": 0, "uid": u["uid"], "u": u, "t": text}]
+                if not (_latin_entries(probe, ref_pages) and grammar._looks_cite(text)):
+                    continue
+            out.append({"p": p, "col": 0, "y": u["box"][1], "uid": u["uid"], "u": u, "t": text})
+    return out
+
+
+def _latin_entries(blocks, ref_pages):
+    out = []
+    head = re.compile(r"^(?:(?:VAN|VON|DE|DEL|DER|DEN|LA|LE)\s+)?[A-ZÀ-Ý][a-zA-ZÀ-ÿ'\-]{1,24}"
+                      r"(?:\s+[A-Z](?:\.-?[A-Z])?)?(?:[.,]{1,2}\s|,\s*[A-ZÀ-Ý][a-zA-ZÀ-ÿ'\-]{1,24}\s+[A-Z]{1,4}[a-z]?)")
+    for b in blocks:
+        if b["p"] not in ref_pages:
+            continue
+        for line in b["t"].splitlines():
+            s = line.strip()
+            if len(grammar._fold(s)) < grammar.ENTRY_MIN_LEN or not head.match(s) \
+                    or not re.search(r"(?:19|20)\d{2}|;\s*\d{1,3}\s*[:(]", s):
+                continue
+            out.append({"num": None, "text": s, "page": b["p"] + 1, "col": b["col"],
+                        "box": b["u"]["box"], "uid": b["u"]["uid"],
+                        "block_review": b["u"]["review"], "block_level": b["u"]["confidence"]["level"]})
+    return out
+
+
+def _cjk_entries(blocks, ref_pages):
+    out = []
+    for b in blocks:
+        if b["p"] not in ref_pages:
+            continue
+        for line in b["t"].splitlines():
+            s = line.strip()
+            if grammar._cjk_ref_entry_like(s):
+                out.append({"num": None, "text": s, "page": b["p"] + 1, "col": b["col"],
+                            "box": b["u"]["box"], "uid": b["u"]["uid"],
+                            "block_review": b["u"]["review"], "block_level": b["u"]["confidence"]["level"]})
+    return out
+
+
+def _field_entries(entries, style, doc_dir, pdata):
+    pages = sorted(pdata)
+    grammar._reanchor_reference_entries(entries, doc_dir, pdata)
+    umap = {u["uid"]: u for p in pages for u in pdata[p]["unified"]}
+    uid_count = collections.Counter(e["uid"] for e in entries)
+    refs, audits = [], []
+    for e in entries:
+        fields = grammar._extract_fields(e["text"], tailflow=grammar._manual_like(e["text"]))
+        issues = grammar._validate_fields(fields)
+        if any(k in issues for k in grammar.T_NULL_KEYS):
+            fields["title"] = None
+        agree = grammar._field_agree(fields, umap[e["uid"]], probe_suspect=uid_count[e["uid"]] >= 3)
+        level, basis, review = grammar._grade_entry(fields, agree, e["block_review"],
+                                                    e["block_level"], umap.get(e["uid"]), issues)
+        refs.append({"num": e["num"], "style": style, "raw": e["text"], "page": e["page"],
+                     "box": e["box"], "uid": e["uid"], "authors": fields["authors"],
+                     "authors_raw": fields["authors_raw"], "et_al": fields.get("et_al"),
+                     "year": fields["year"], "title": fields["title"], "source": fields["source"],
+                     "volume": fields["volume"], "issue": fields["issue"], "pages": fields["pages"],
+                     "doi": fields["doi"], "lang": fields["lang"], "notice_no": fields.get("notice_no"),
+                     "grammar": fields.get("grammar"), "layout": fields.get("layout"),
+                     "container_title": fields.get("container_title"), "publisher": fields.get("publisher"),
+                     "editor": fields.get("editor"), "confidence": {"level": level, "source": "layoutx_region"}})
+        audits.append({"num": e["num"], "uid": e["uid"], "page": e["page"], "basis": basis,
+                       "ch_agree": agree, "review_comment": review})
+    return refs, audits
+
+
+def _entry_key(entry):
+    import unicodedata
+    text = unicodedata.normalize("NFKC", entry.get("text") or "").casefold()
+    return "".join(c for c in text if c.isalnum())
+
+
+def _dedup_entries(entries):
+    out, seen = [], set()
+    for entry in entries:
+        key = _entry_key(entry)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(entry)
+    return out
+
+
+_CHANNEL_NUM_RE = re.compile(r"^\s*(?:\[\s*\d{1,3}\s*\]|\d{1,3}\s*[.、)]?\s+)")
+
+
+def _channel_cmp_key(entry):
+    """渠道/主体同条读法比较键: 剥体例编号后折叠, 避免 '2. X' 与 'X' 误判互补。"""
+    return _entry_key({"text": _CHANNEL_NUM_RE.sub("", (entry.get("text") or ""), count=1)})
+
+
+def _channel_anchor_score(entry):
+    """同条读法的结构证据分(不按条目数): 编号/页锚/框/uid/列/块级/句尾完整度。"""
+    text = (entry.get("text") or "").strip()
+    score = 0
+    if str(entry.get("num") or "").isdigit():
+        score += 4
+    for key in ("page", "box", "uid"):
+        if entry.get(key):
+            score += 1
+    if entry.get("col") is not None:
+        score += 1
+    if (entry.get("block_level") or "").lower() in ("high", "mid"):
+        score += 1
+    if entry.get("block_review"):
+        score += 1
+    if re.search(r"(?:19|20)\d{2}", text):
+        score += 1
+    if text.endswith((".", "。", ")", "）")):
+        score += 1
+    return score
+
+
+def _merge_channel_entries(base, channel):
+    """渠道长列表不整体替换: 有证据的互补项逐条并入, 同条读法按结构证据选一。"""
+    merged = [dict(e) for e in base]
+    keys = [(e, _channel_cmp_key(e)) for e in merged]
+    for cand in channel:
+        text = (cand.get("text") or "").strip()
+        key = _channel_cmp_key(cand)
+        if not key or len(grammar._fold(text)) < grammar.ENTRY_MIN_LEN:
+            continue
+        if not is_valid_reference(cand) or not (cand.get("uid") and cand.get("box") and cand.get("page")):
+            continue
+        match = next((e for e, k in keys if k == key or grammar._gdice(k, key) >= 0.90), None)
+        if match is not None:
+            # 同条读法: 仅当渠道候选结构证据严格更强时替换, 否则保留已有读法。
+            if _channel_anchor_score(cand) > _channel_anchor_score(match):
+                idx = merged.index(match)
+                merged[idx] = dict(cand)
+                keys[idx] = (merged[idx], key)
+            continue
+        merged.append(dict(cand))
+        keys.append((merged[-1], key))
+    return merged
+
+
+def extract_references(doc, out_root):
+    doc_dir = os.path.join(out_root, doc)
+    pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
+    ref_pages, head = reference_region(pdata, pages)
+    blocks = _reference_blocks(pdata, ref_pages, head) if ref_pages else []
+    style = grammar._detect_style([b["u"] for b in blocks]) if blocks else "authoryear"
+    entries = grammar._blocks_to_entries(blocks) if blocks else []
+    if blocks and ref_pages:
+        first = _cross_column_first_entry(pdata, ref_pages, head, blocks)
+        if first and not any(e["num"] == first["num"] for e in entries):
+            tail = first.pop("tail")
+            entries.insert(0, first)
+            entries = [e for e in entries
+                       if _entry_key(e) != _entry_key({"text": tail})]
+    if not entries and ref_pages:
+        entries = _latin_entries(blocks, ref_pages) or _cjk_entries(blocks, ref_pages)
+    if ref_pages:
+        dated = _dated_entries(blocks, ref_pages)
+        covered = {_entry_key(e) for e in entries}
+        for candidate in dated:
+            key = _entry_key(candidate)
+            if key and key not in covered:
+                entries.append(candidate)
+                covered.add(key)
+        head_blocks = _cross_page_reference_heads(pdata, ref_pages)
+        extra = _latin_entries(head_blocks, ref_pages) + _cjk_entries(head_blocks, ref_pages)
+        for candidate in extra:
+            key = _entry_key(candidate)
+            if key and key not in covered:
+                entries.append(candidate)
+                covered.add(key)
+    streams = list(channel_lines(doc_dir))
+    if ref_pages:
+        for candidates in (grammar._barenum_entries(streams, blocks, ref_pages),
+                           grammar._bullet_square_entries(streams, blocks, ref_pages)):
+            if candidates:
+                entries = _merge_channel_entries(entries, candidates)
+        if not entries:
+            entries = grammar._appendix_table_entries(pdata, ref_pages)
+    entries = _dedup_entries(entries)
+    pre_filter_count = len(entries)
+    entries = [e for e in entries if is_valid_reference(e)]
+    refs, audits = _field_entries(entries, style, doc_dir, pdata) if entries else ([], [])
+
+    meta = _read_meta(doc_dir)
+    if not refs and not ref_pages:
+        notes = meta.get("footnote_refs") or []
+        refs = [{"num": x.get("num"), "style": "footnote", "raw": x.get("raw"),
+                 "page": x.get("page"), "box": x.get("box"), "uid": x.get("uid"),
+                 "authors": x.get("authors") or [], "authors_raw": x.get("authors_raw"),
+                 "et_al": x.get("et_al"), "year": x.get("year"), "title": x.get("title"),
+                 "source": x.get("source"), "volume": x.get("volume"), "issue": x.get("issue"),
+                 "pages": x.get("pages"), "doi": x.get("doi"), "lang": x.get("lang"),
+                 "grammar": x.get("grammar"), "layout": x.get("layout"),
+                 "container_title": x.get("container_title"), "publisher": x.get("publisher"),
+                 "editor": x.get("editor"), "confidence": {"level": "mid", "source": "layoutx_footnote_biblio"}}
+                for x in notes if grammar._fref_has_biblio_evidence(x.get("raw") or "")]
+    meta["references"] = refs
+    _write_meta(doc_dir, meta)
+    validation = {"entry_count": len(refs), "region_pages": sorted(p + 1 for p in ref_pages),
+                  "candidate_blocks": len(blocks), "candidate_entries": len(entries),
+                  "non_reference_filtered": pre_filter_count - len(entries)}
+    audit = load_audit(doc_dir)
+    audit.update({"references": audits, "layout_reference_region": validation,
+                  "ref_yield_guard": grammar._yield_guard(pdata, pages, ref_pages, len(refs)),
+                  "ref_coverage_guard": grammar._coverage_guard(meta, pdata, pages)})
+    save_audit(doc_dir, audit)
+    return refs, validation
+
+
+def _mixed_footnote_text(u):
+    members = u.get("members") or {}
+    cats = {m.get("cat") for units in members.values() for m in units}
+    if "Text" not in cats or "Footnote" not in cats:
+        return (u.get("main_text") or "").strip()
+    candidates = []
+    for units in members.values():
+        parts = [(m.get("text") or "").strip() for m in units if m.get("cat") == "Footnote"]
+        text = "\n".join(x for x in parts if x)
+        marks = sum(bool(grammar.FN_CITE_X.match(line.strip())) for line in text.splitlines() if line.strip())
+        candidates.append((marks, len(parts), len(text), text))
+    return max(candidates, default=(0, 0, 0, ""))[-1].strip()
+
+
+def _marked_footer(u):
+    texts = [u.get("main_text") or ""]
+    texts += [(m.get("text") or "") for units in (u.get("members") or {}).values() for m in units]
+    for text in texts:
+        if any(grammar.FN_CITE_X.match(line.strip()) for line in text.splitlines() if line.strip()):
+            return text.strip()
+    return None
+
+
+def _margin_noise(text, pdata, pages):
+    plain = re.sub(r"\s+", " ", text or "").strip()
+    folded = grammar._fold(plain).casefold()
+    if not folded:
+        return True
+    if len(plain) < 140 and re.search(r"제\s*\d+\s*(?:권|호|집)|\bVol\.", plain, re.I) \
+            and not re.search(r"https?://|doi\.|[『「“”]", plain, re.I):
+        return True
+    appearances = 0
+    for p in pages:
+        for u in pdata[p]["unified"]:
+            for line in (u.get("main_text") or "").splitlines():
+                if grammar._fold(line).casefold() == folded:
+                    appearances += 1
+    return appearances >= 2
+
+
+def _footnote_blocks(pdata, pages, ref_pages):
+    blocks, colb = [], {}
+    umap = {u["uid"]: u for p in pages for u in pdata[p]["unified"]}
+    for p in pages:
+        if p in ref_pages:
+            continue
+        page = pdata[p]
+        for u in page["unified"]:
+            cp = u.get("cross_page") or {}
+            if cp.get("role") == "head":
+                target = umap.get(cp.get("merged_into"))
+                if u["type"] != "Footnote" or (target or {}).get("type") == "Footnote":
+                    continue
+            text = _mixed_footnote_text(u)
+            strict = False
+            if u["type"] != "Footnote":
+                cats = {m.get("cat") for units in (u.get("members") or {}).values() for m in units}
+                if "Footnote" in cats and "Text" in cats and text:
+                    strict = True
+                elif u["type"] in ("Page-footer", "Page-number"):
+                    text = _marked_footer(u)
+                    strict = True
+                else:
+                    continue
+            if not text or (strict and not any(grammar.FN_CITE_X.match(line.strip())
+                                               for line in text.splitlines() if line.strip())):
+                continue
+            if (strict or u["type"] in ("Page-footer", "Page-number")) \
+                    and _margin_noise(text, pdata, pages):
+                continue
+            if p not in colb:
+                colb[p] = grammar._page_col_boundary(page)
+            blocks.append({"p": p, "col": grammar._col_of_b(u, colb[p], page["w"]),
+                           "uid": u["uid"], "u": u, "t": text, "strict": strict})
+    return blocks
+
+
+def extract_footnotes(doc, out_root):
+    doc_dir = os.path.join(out_root, doc)
+    pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
+    ref_pages, _ = reference_region(pdata, pages)
+    blocks = _footnote_blocks(pdata, pages, ref_pages)
+    doc_heads = grammar._doc_heads(pdata, pages)
+    entries = grammar._fnote_collect(sorted(blocks, key=lambda x: (x["p"], x["col"], x["u"]["box"][3])),
+                                     doc_heads, channel_blocks(doc_dir))
+    umap = {u["uid"]: u for p in pages for u in pdata[p]["unified"]}
+    kept, duplicates = grammar._fnote_dedup(entries, umap)
+    kept.sort(key=lambda e: (e["page"], int(e["num"]) if str(e["num"]).isdigit() else 0))
+    uid_count = collections.Counter(e["uid"] for e in kept)
+    notes, audits = [], []
+    for e in kept:
+        if grammar._fref_has_biblio_evidence(e["text"]):
+            fields = grammar._extract_fields(e["text"], tailflow=True)
+        else:
+            fields = {"authors": [], "authors_raw": None, "et_al": False, "year": None,
+                      "title": None, "source": None, "volume": None, "issue": None,
+                      "pages": None, "doi": None, "lang": None, "notice_no": None,
+                      "grammar": None, "layout": None, "container_title": None,
+                      "publisher": None, "editor": None}
+        grammar._resolve_repeat_reference(e["text"], fields, notes)
+        issues = grammar._validate_fields(fields)
+        if any(k in issues for k in grammar.T_NULL_KEYS):
+            fields["title"] = None
+        agree = grammar._field_agree(fields, umap.get(e["uid"]) or {"readings": []},
+                                     probe_suspect=uid_count[e["uid"]] >= 3)
+        level, basis, review = grammar._grade_entry(fields, agree, e["block_review"],
+                                                    e["block_level"], umap.get(e["uid"]), issues)
+        notes.append({"num": e["num"], "raw": e["text"], "page": e["page"],
+                      "page_end": e.get("page_end") or e["page"], "box": e["box"], "uid": e["uid"],
+                      "authors": fields["authors"], "authors_raw": fields["authors_raw"],
+                      "et_al": fields.get("et_al"), "year": fields["year"], "title": fields["title"],
+                      "source": fields["source"], "volume": fields["volume"], "issue": fields["issue"],
+                      "pages": fields["pages"], "doi": fields["doi"], "lang": fields["lang"],
+                      "notice_no": fields.get("notice_no"), "grammar": fields.get("grammar"),
+                      "layout": fields.get("layout"), "container_title": fields.get("container_title"),
+                      "publisher": fields.get("publisher"), "editor": fields.get("editor"),
+                      "confidence": {"level": level, "source": "layoutx_footnote_region"}})
+        audits.append({"num": e["num"], "uid": e["uid"], "page": e["page"], "basis": basis,
+                       "ch_agree": agree, "review_comment": review})
+    validation = {"entry_count": len(notes), "per_page": dict(collections.Counter(e["page"] for e in notes)),
+                  "candidate_blocks": len(blocks), "region_excluded_ref_pages": sorted(p + 1 for p in ref_pages),
+                  "dup_alarm": sorted("p%d#%s" % (page, num) for (page, num), count in
+                                      collections.Counter((e["page"], str(e["num"])) for e in notes).items() if count > 1)}
+    meta = _read_meta(doc_dir)
+    meta["footnote_refs"] = notes
+    meta["footnote_ref_validation"] = validation
+    _write_meta(doc_dir, meta)
+    audit = load_audit(doc_dir)
+    audit.update({"footnote_refs": audits, "footnote_dups": duplicates,
+                  "layout_footnote_region": validation})
+    save_audit(doc_dir, audit)
+    return notes, validation

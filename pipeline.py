@@ -375,6 +375,7 @@ def main(argv=None):
                           img_prefix=_out_rel(src, out) or ("raw/%s/" % key))
 
     cmp_fp = os.path.join(out, "viewer_compare.html")
+    unified_driven = False
     if any(v is not None for v in per_ch.values()):
         udir = os.path.join(out, "unified")
         # 跨渠道合并产物: 复用 merge_out 的 merge_doc(与独立 CLI 同一实现, 不再要求手工另跑)
@@ -416,21 +417,24 @@ def main(argv=None):
     # 放一篇新 PDF 即全自动产出全部产物; webapp 拖入走同一 main, 一处接线两端生效。
     # 各步失败只记日志不阻断; ner_lite 烧 LLM token, 开关 channels.json llm.ner_lite_auto(默认开)+KCI_LLM_KEY。
     _out_root = os.path.dirname(os.path.abspath(out))
-    try:
-        from metapy import (m3_doc, refs_doc, frefs_doc, front_doc,
-                            abstract_doc, issue_doc, cspan_doc)
-        _chain_fails = []
-        for _name, _fn in ((u"m3", m3_doc), (u"refs", refs_doc), (u"frefs", frefs_doc),
-                           (u"front", front_doc), (u"abs", abstract_doc),
-                           (u"issue", issue_doc), (u"cspan", cspan_doc)):
-            try:
-                _fn(doc, _out_root)
-                log(u"⑥ 元数据 %s 完成" % _name)
-            except Exception as e:
-                _chain_fails.append(_name)
-                log(u"⑥ 元数据 %s 失败(不阻断): %s" % (_name, str(e)[:120]))
-    except Exception as e:
-        log(u"⑥ 元数据链导入失败(不阻断): %s" % str(e)[:120])
+    import stages as _stages
+    _chain_fails = []
+    if unified_driven:
+        processed = _stages.run(doc, _stages.workbench_meta_ids(_out_root),
+                                pdf=a.pdf, out_root=_out_root, log=lambda _s: None)
+        for name, result in processed["results"].items():
+            if result["skipped"]:
+                continue
+            if result["ok"]:
+                log(u"⑥ 元数据 %s 完成" % name)
+            else:
+                _chain_fails.append(name)
+                log(u"⑥ 元数据 %s 失败(不阻断): %s" % (name, result["msg"]))
+        if not processed["ok"] and not _chain_fails:
+            _chain_fails.append(_stages.ACTIVE_METADATA_ID)
+    elif not a.no_unify:
+        _chain_fails.append("unify")
+        log(u"⑥ 元数据失败: 本轮没有生成可用的归一化层")
     _llm_cfg = (load_cfg().get("llm") or {})
     # KCI_SKIP_NER=1: 本次调用跳过 ner 阶段(GUI "快速重跑" 用; 元数据/查看器照出, 只是不烧 LLM)
     if _llm_cfg.get("ner_lite_auto", True) and os.environ.get("KCI_LLM_KEY") \

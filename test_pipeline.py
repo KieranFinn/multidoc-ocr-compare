@@ -528,11 +528,42 @@ class StageRunTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_live_layoutx_preserves_original_snapshot_on_repeated_publish(self):
+        from layoutx import extended
+
+        output = self.root / "out_layout" / "paper"
+        output.mkdir(parents=True)
+        (output / "metadata_audit.json").write_text('{"layout":true}', encoding="utf-8")
+        active = self.doc_dir / "metadata.json"
+        previous = b'{"doc":"paper","journal":{"value":"Original"}}'
+        active.write_bytes(previous)
+        audit = self.doc_dir / "metadata_audit.json"
+        audit.write_bytes(b'{"legacy":true}')
+        seed = {field: None for field in extended.LAYOUT_FIELDS}
+        candidate = extended._base_metadata("paper", seed)
+        for label in ("first", "second"):
+            candidate["journal"]["value"] = label
+            extended.publish_active("paper", str(self.out_root), str(output.parent), candidate)
+            self.assertEqual(label, json.loads(active.read_bytes())["journal"]["value"])
+        self.assertEqual(previous, (self.doc_dir / extended.BASELINE_DIR / active.name).read_bytes())
+        self.assertEqual(b'{"legacy":true}', (self.doc_dir / extended.BASELINE_DIR / audit.name).read_bytes())
+        self.assertEqual(json.loads(previous), extended.read_baseline(str(self.doc_dir)))
+
+    def test_active_workspace_rejects_legacy_stage_before_writing(self):
+        self.assertIn("front", stages.workbench_ids(str(self.out_root)))
+        (self.root / ".layoutx-active").write_text("{}", encoding="utf-8")
+        self.assertIn(stages.ACTIVE_METADATA_ID, stages.workbench_ids(str(self.out_root)))
+        with mock.patch.dict(stages.RUNNERS, {"front": mock.Mock()}) as runners:
+            outcome = stages.run("paper", ["front"], out_root=str(self.out_root))
+            runners["front"].assert_not_called()
+        self.assertFalse(outcome["ok"])
+        self.assertIn("layoutx_live", outcome["error"])
+
     def test_lean_convergence_chain_excludes_fetch_ocr_and_llm_stages(self):
         self.assertEqual(stages.LEAN_IDS, list(stages.META_IDS) + ["viewer", "index"])
-        for sid in ("render", "acquire", "adapt", "ner"):
+        for sid in ("render", "acquire", "adapt", "ner", *stages.LEGACY_META_IDS):
             self.assertNotIn(sid, stages.LEAN_IDS)
-        for sid in ("front", "issue", "viewer", "index"):
+        for sid in ("m3", stages.ACTIVE_METADATA_ID, "viewer", "index"):
             self.assertIn(sid, stages.LEAN_IDS)
 
     def test_first_run_rechecks_dependencies_and_executes_full_chain(self):
@@ -549,7 +580,7 @@ class StageRunTest(unittest.TestCase):
                     target = self.doc_dir / "merged" / "page_0.json"
                 elif sid == "unify":
                     target = self.doc_dir / "unified" / "page_0.json"
-                elif sid == "front":
+                elif sid == stages.ACTIVE_METADATA_ID:
                     target = self.doc_dir / "metadata.json"
                 else:
                     return sid

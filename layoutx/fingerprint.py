@@ -40,11 +40,16 @@ def is_abstract(s):
 
 
 def is_keywords(s):
-    return bool(re.match(r"^\s*(?:\*\*)?(?:주제어|키워드|핵심어|keywords?|key\s+words?)\s*[:：]", clean(s), re.I))
+    return bool(re.match(r"^[*■●▪◆※❙┃|\s]*(?:주제어|키워드|핵심어|중심어|key[\s-]*words?)\s*[:：]", clean(s), re.I))
 
 
 def margin(u):
     return u.get("type") in ("Page-header", "Page-footer", "Page-number")
+
+
+def listed_byline(text):
+    name = r"[가-힣]{2,5}\s*(?:[¹²³⁴⁵⁶⁷⁸⁹*†‡]+|\d{1,2}\)?)?"
+    return bool(re.fullmatch(name + r"(?:\s*[·∙•⋅․・]\s*" + name + r")+", clean(text)))
 
 
 def title_candidate(p):
@@ -55,14 +60,16 @@ def title_candidate(p):
         x1, y1, x2, y2 = u["box"]
         if margin(u) or u.get("type") not in ("Text", "Section-header") or not text or y1 < .055 * h or y1 > .53 * h:
             continue
-        if is_abstract(text) or is_keywords(text) or re.match(r"^(?:ISSN|DOI|https?://|www\.)", text, re.I):
+        if is_abstract(text) or is_keywords(text) or listed_byline(text) or re.match(r"^(?:ISSN|DOI|https?://|www\.)", text, re.I):
             continue
         if len(text) > (1200 if u.get("type") == "Section-header" else 400) or ("@" in text and u.get("type") != "Section-header"):
             continue
         score = (3 if u.get("type") == "Section-header" else 0)
         score += 4 if len(re.findall(r"[가-힣]", text)) >= 4 else 0
         score += 1.5 if .1 * w < x1 and x2 < .94 * w else 0
-        score += 1.0 if len(text) >= 8 else -3
+        short_heading = (u.get("type") == "Section-header" and len(text) >= 5
+                         and y2 - y1 >= .023 * h)
+        score += 1.0 if len(text) >= 8 or short_heading else -3
         score += 1.0 if (x2 - x1) > .28 * w else 0
         score -= y1 / h
         score -= .1 * order
@@ -77,7 +84,7 @@ def title_candidate(p):
         text = clean(u.get("main_text"))
         if u.get("type") != "Section-header" or not re.search(r"[가-힣]", text) or not (6 <= len(text) <= 180):
             continue
-        if is_abstract(text) or is_keywords(text) or re.search(r"[|@]", text):
+        if is_abstract(text) or is_keywords(text) or listed_byline(text) or re.search(r"[|@]", text):
             continue
         if abs(u["box"][1] - best["box"][1]) < .065 * h or (best["box"][1] <= u["box"][1] <= best["box"][3] + .04 * h):
             adjacent.append(u)

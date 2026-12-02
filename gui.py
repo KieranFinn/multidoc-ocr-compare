@@ -486,7 +486,7 @@ class Runner(object):
             append_history(rec, history_fp)
         # 不替用户补跑未勾选的阶段(2026-11-12 用户定: 耦合的地方不要一起重跑)。
         # 元数据/NER 变了而没勾 viewer, 只在日志里提醒一句, 由人决定要不要补一段。
-        if "viewer" not in ids and any(i in ids for i in stages.META_IDS + ("ner",)):
+        if "viewer" not in ids and any(i in ids for i in stages.workbench_meta_ids(out_root) + ("ner",)):
             self.log("[提示] %s 元数据/实体已变但未勾选「对照查看器」段, HTML 仍是上一版" % doc)
         self.log("[完成] %s %s (总耗时 %ds · OCR %ds · LLM %ds · %d 段)%s" % (
             doc, "成功" if ok else "失败", rec["elapsed_s"], ocr_s, llm_s, len(ids),
@@ -775,8 +775,9 @@ class App(tk.Tk):
         # 操作条(对选中文档)
         act = ttk.Frame(mid)
         self.stage_vars = {}
-        for sid in stages.ORDER:
-            self.stage_vars[sid] = tk.BooleanVar(value=(sid in stages.DEFAULT_IDS))
+        defaults = stages.workbench_ids(self.workspace.out)
+        for sid, *_ in stages.STAGES:
+            self.stage_vars[sid] = tk.BooleanVar(value=(sid in defaults))
         # 一个键两个热区(2026-11-12 用户定):
         #   主区(左)   = 执行「阶段菜单」里当前勾选的阶段, 与菜单里的"执行选中阶段"完全等价;
         #   右端小箭头 = 只负责打开菜单改勾选。
@@ -839,9 +840,13 @@ class App(tk.Tk):
         name = self.workspace_var.get()
         if name == self.workspace.name:
             return
+        previous_defaults = stages.workbench_ids(self.workspace.out)
         self._save_log_view()
         self.workspace = workspaces.custom_workspace(self._workspace_paths[name]).ensure() \
             if name in self._workspace_paths else workspaces.get_workspace(ROOT, name).ensure()
+        new_defaults = stages.workbench_ids(self.workspace.out)
+        if new_defaults != previous_defaults:
+            self._set_stages(new_defaults)
         self.runner = self._runner_for(self.workspace)
         self._restore_log_view()
         self._notes = load_notes(self.workspace.notes)
@@ -912,18 +917,23 @@ class App(tk.Tk):
         avail = stages.availability(probe, self.workspace.out) if probe else {}
 
         pre = tk.Menu(m, tearoff=0)
-        for name, ids in stages.PRESETS:
+        defaults = stages.workbench_ids(self.workspace.out)
+        metadata = list(stages.workbench_meta_ids(self.workspace.out))
+        presets = (defaults, metadata + ["viewer", "index"], metadata + ["ner"],
+                   *[ids for _, ids in stages.PRESETS[3:]])
+        for (name, _), ids in zip(stages.PRESETS, presets):
             pre.add_command(label=name, command=lambda i=list(ids), n=name: self._run_stages(i, n))
         m.add_cascade(label="预设", menu=pre)
         m.add_separator()
 
         groups = []
-        for sid, group, label, hint, req, npdf in stages.STAGES:
+        stage_menu = [stage for stage in stages.STAGES if stage[0] in defaults]
+        for sid, group, label, hint, req, npdf in stage_menu:
             if group not in groups:
                 groups.append(group)
         for g in groups:
             gm = tk.Menu(m, tearoff=0)
-            for sid, group, label, hint, req, npdf in stages.STAGES:
+            for sid, group, label, hint, req, npdf in stage_menu:
                 if group != g:
                     continue
                 ok, miss, _ = avail.get(sid, (True, [], None))
@@ -939,19 +949,19 @@ class App(tk.Tk):
         m.add_command(label="全选", command=lambda: self._set_all_stages(True))
         m.add_command(label="全不选", command=lambda: self._set_all_stages(False))
         m.add_command(label="只选后链(元数据+实体)",
-                      command=lambda: self._set_stages(list(stages.META_IDS) + ["ner"]))
+                      command=lambda: self._set_stages(metadata + ["ner"]))
 
     def _set_all_stages(self, on):
-        for sid in stages.ORDER:
-            self.stage_vars[sid].set(bool(on))
+        selected = stages.workbench_ids(self.workspace.out) if on else ()
+        self._set_stages(selected)
 
     def _set_stages(self, ids):
         ids = set(ids)
-        for sid in stages.ORDER:
-            self.stage_vars[sid].set(sid in ids)
+        for sid, variable in self.stage_vars.items():
+            variable.set(sid in ids)
 
     def _checked_stages(self):
-        return [sid for sid in stages.ORDER if self.stage_vars[sid].get()]
+        return [sid for sid in stages.workbench_ids(self.workspace.out) if self.stage_vars[sid].get()]
 
     # ---------- 数据 ----------
     def _show_webapp_conflict(self):
@@ -1384,7 +1394,7 @@ class App(tk.Tk):
 
     def _run_stages(self, ids, trigger=None):
         """按给定阶段子集批量提交(预设/自定义走同一入口)。"""
-        ids = [i for i in stages.ORDER if i in set(ids)]   # 规范顺序 + 去重
+        ids = [i for i in stages.workbench_ids(self.workspace.out) if i in set(ids)]
         if not ids:
             self._log("[阶段] 未选择任何阶段")
             return
@@ -1416,28 +1426,26 @@ class App(tk.Tk):
         会让他下一次"执行选中阶段"跑出没预期的集合。
         """
         # 快速重跑语义 = stages.LEAN_IDS(元数据+呈现), 不再默认重取数/单渠道查看器/NER。
-        ids = list(stages.LEAN_IDS)
+        ids = list(stages.workbench_meta_ids(self.workspace.out)) + ["viewer", "index"]
         self._run_stages(ids, "快速重跑(收敛链)")
 
     def _run_layoutx(self):
-        """第二种抽取方式(layoutx 重构)：对选中文档逐篇提交，点击即执行。
-
-        不改阶段菜单勾选、不动一键重跑语义；输出落 workspace 的 out_layout，
-        原始 out/metadata.json 保留；跑完的字段级对比由 stage 日志直接给出。
-        """
+        """用现有版面产物重算选中文档的工作台元数据。"""
         docs = self._selected()
         if not docs:
             return
         self.runner.out_root = self.workspace.out
         self.runner.history_fp = self.workspace.history
+        active = stages.layoutx_active(self.workspace.out)
+        stage = stages.ACTIVE_METADATA_ID if active else stages.LAYOUTX_ID
         n = 0
         for doc in docs:
             if self.runner.submit(doc, self.docs.get(doc, {}).get("pdf"),
-                                  (stages.LAYOUTX_ID,), "layoutx 抽取"):
+                                  (stage,), "layoutx 抽取"):
                 n += 1
         if n:
-            self._log("[批量] layoutx 抽取已提交 %d 篇 · 结果写入 %s（原始产物不变）" % (
-                n, os.path.join(self.workspace.root, "out_layout")))
+            self._log("[批量] layoutx 抽取已提交 %d 篇 · %s" % (
+                n, "成功后更新工作台元数据" if active else "结果写入 out_layout"))
 
     def _retry_missing(self):
         jobs = [(doc, self.docs[doc]) for doc in sorted(self.docs)
@@ -1463,7 +1471,7 @@ class App(tk.Tk):
                                       parent=self):
             return
         n = 0
-        ids = [sid for sid in stages.ORDER if sid != "ner"]
+        ids = [sid for sid in stages.workbench_ids(self.workspace.out) if sid != "ner"]
         self.runner.out_root = self.workspace.out
         self.runner.history_fp = self.workspace.history
         for doc, d in jobs:

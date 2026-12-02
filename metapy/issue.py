@@ -891,6 +891,45 @@ def _should_registry_override(journal_field, registry_value, manual_mismatch=Fal
             and bool(re.search(u"[가-힣]", registry_value or "")))
 
 
+def _apply_journal_registry(res, source):
+    """用 DOI 或刊名反查注册表，修正刊名候选并返回命中的主刊名。"""
+    text = "\n".join(line for _page, _uid, line in source)
+    journal, journal_en = jreg.journal_from_doi(text)
+    if not journal:
+        journal, journal_en = jreg.journal_from_name(text)
+    if not journal:
+        return None
+
+    # 人工确认的刊名可纠正现有候选，语料投票沿用较严格的纠偏条件。
+    current = res["journal"]
+    manual_mismatch = current["value"] != journal and any(
+        row.get("source") == "manual" and row.get("journal") == journal
+        for row in jreg.load_registry().values()
+    )
+    if current["value"] is None or _should_registry_override(current, journal, manual_mismatch):
+        res["journal"] = {"value": journal, "uid": None,
+                          "confidence": {"level": "high", "source": "doi_registry"}}
+        if journal_en and (res["journal_en"]["value"] is None or manual_mismatch):
+            res["journal_en"] = {"value": journal_en, "uid": None,
+                                 "confidence": {"level": "high", "source": "doi_registry"}}
+    return journal
+
+
+def _apply_sibling_issue(res, load_ledger, *, exclude_doc=None):
+    if all(res[key]["value"] is not None for key in ("volume", "issue")):
+        return None
+    journal, year, pages = (res[key]["value"] for key in ("journal", "year", "pages"))
+    if not journal or not re.fullmatch(r"\d+\s*-\s*\d+", str(pages or "")):
+        return None
+    fit = jreg.fit_issue(journal, year, pages, load_ledger(), exclude_doc=exclude_doc)
+    if fit:
+        for key, value in zip(("volume", "issue"), fit[1:]):
+            if res[key]["value"] is None:
+                res[key] = {"value": value, "uid": None,
+                            "confidence": {"level": "mid", "source": "sibling_issue"}}
+    return fit
+
+
 def _apply_doi_series(res, source):
     for _page, _uid, line in source:
         if _page not in (0, 1):
@@ -1020,6 +1059,48 @@ def _latin_biblio_overrides(res, source, lang):
                          "confidence": {"level": "high", "source": "latin_biblio"}}
 
 
+def _front_biblio_text(text):
+    """Recognize publisher citation lines outside the physical page margins."""
+    return (_DOI.search(text) or re.search(r"출판연도\s*[:：]", text) or _YEAR_VOL.search(text)
+            or re.search(r"(?im)^Dans\s+", text)
+            or re.match(r"(?i)(?:Revista|Revue|Jornal)\b", text)
+            or re.search(r"(?i)Revue\s+[^,\n]+,\s*(?:19|20)\d{2}\s*,\s*\d+", text)
+            or re.search(r"//\s*[^/]+[.]\s*[—–-]?\s*(?:19|20)\d{2}", text))
+
+
+def _apply_latin_running_journal(res, pdata, pages, excluded):
+    if res["journal"]["value"] is not None:
+        return
+    journal_word = re.compile(r"(?i)revista|journal|jornal|annals|bulletin|cahiers|estudos|"
+                              r"cad|pesqui|research|review|proceedings|transactions|archive|"
+                              r"quarterly|cybernetics|neuro|cardiol|enferm|fisioter|epiz|sci|"
+                              r"tech|saber|resenhas")
+    counts = collections.Counter()
+    first_seen = {}
+    display = {}
+    for page in pages:
+        for unit in pdata[page]["unified"]:
+            if unit["type"] not in ("Page-footer", "Page-header"):
+                continue
+            for line in re.split(r"[\n|]", unit.get("main_text") or ""):
+                name = line.strip()
+                short = re.fullmatch(r"[a-z][a-z\-]{3,20}", name)
+                marked = re.fullmatch(r"[A-ZÀ-Ú0-9][A-ZÀ-Ú0-9&.\-\s]{3,40}", name) and journal_word.search(name)
+                if not (short or marked) or "." in name or _fold_accent(name) in excluded:
+                    continue
+                if name.upper() in ("REVISTA", "JOURNAL", "BOLETIM", "ANAIS", "BULLETIN"):
+                    continue
+                key = _fold(name)
+                counts[key] += 1
+                first_seen[key] = min(page, first_seen.get(key, page))
+                display.setdefault(key, name)
+    accepted = [key for key in counts if counts[key] >= 2 and first_seen[key] <= 1]
+    if accepted:
+        winner = max(accepted, key=counts.get)
+        res["journal"] = {"value": display[winner], "uid": None,
+                          "confidence": {"level": "mid", "source": "running_head_latin"}}
+
+
 def issue_doc(doc, out_root):
     """单篇: 来源行收集 → extract() → 页码推断兜底 → metadata.json 新字段 + audit.issue。"""
     doc_dir = os.path.join(out_root, doc)
@@ -1063,11 +1144,7 @@ def issue_doc(doc, out_root):
         for u in j["unified"]:
             t = u["main_text"] or ""
             if (p <= 1 and (u["type"] in STRUCT_TYPES or (p == 0 and u["box"][1] < 0.12 * j["h"]))) \
-                    or (p == 0 and (_DOI.search(t) or re.search(r"출판연도\s*[:：]", t)
-                                    or _YEAR_VOL.search(t) or re.search(r"(?im)^Dans\s+", t)
-                                    or (p == 0 and re.match(r"(?i)(?:Revista|Revue|Jornal)\b", t))
-                                    or re.search(r"(?i)Revue\s+[^,\n]+,\s*(?:19|20)\d{2}\s*,\s*\d+", t)
-                                    or re.search(u"//\\s*[^/]+[.]\\s*[—–-]?\\s*(?:19|20)\\d{2}", t))) \
+                    or (p == 0 and _front_biblio_text(t)) \
                     or (p > 1 and len(_fold(t)) <= 100 and _LATE_MAST.search(t)) \
                     or (u["type"] in ("Page-header", "Page-footer")
                         and (_FOOT_MAST.search(t) or _LATE_MAST.search(t)
@@ -1172,38 +1249,8 @@ def issue_doc(doc, out_root):
     #    pt_11 'ESTUDOS FEMINISTAS' 全大写 running head 实证): _latin_jname 按单行匹配够不到
     #    跨年频率, 这里按页眉/页脚统计补空。running_journal 的"任意重复行"判据对拉丁
     #    running head(作者名/副题)敞开, 故仅限带刊名信号的形态。
-    if _lang in ("ru", "pt", "fr", "en") and res["journal"]["value"] is None:
-        _JWORD = re.compile(r"(?i)revista|journal|jornal|annals|bulletin|cahiers|estudos|"
-                            r"cad|pesqui|research|review|proceedings|transactions|archive|"
-                            r"quarterly|cybernetics|neuro|cardiol|enferm|fisioter|epiz|sci|"
-                            r"tech|saber|resenhas")
-        _jw = collections.Counter()
-        _jpages = collections.defaultdict(set)
-        _disp = {}
-        for p in pages:
-            for u in pdata[p]["unified"]:
-                if u["type"] not in ("Page-footer", "Page-header"):
-                    continue
-                for ln in re.split(r"[\n|]", (u.get("main_text") or "")):
-                    s = ln.strip()
-                    _ok = False
-                    if re.fullmatch(r"[a-z][a-z\-]{3,20}", s):
-                        _ok = True
-                    elif re.fullmatch(u"[A-ZÀ-Ú0-9][A-ZÀ-Ú0-9&\\.\\-\\s]{3,40}", s) \
-                            and _JWORD.search(s):
-                        _ok = True
-                    if not _ok or "." in s or _fold_accent(s) in excluded:
-                        continue   # 带点=域名/网址(ru_13 WWW.DEMREVIEW.HSE.RU 实证)
-                    if s.upper() in (u"REVISTA", u"JOURNAL", u"BOLETIM", u"ANAIS", u"BULLETIN"):
-                        continue   # 泛词单行不当刊名(pt_30 实证)
-                    _jw[_fold(s)] += 1
-                    _jpages[_fold(s)].add(p)
-                    _disp.setdefault(_fold(s), s)
-        _good = [k for k in _jw if _jw[k] >= 2 and min(_jpages[k]) <= 1]
-        if _good:
-            _key = max(_good, key=lambda k: _jw[k])
-            res["journal"] = {"value": _disp[_key], "uid": None,
-                              "confidence": {"level": "mid", "source": "running_head_latin"}}
+    if _lang in ("ru", "pt", "fr", "en"):
+        _apply_latin_running_journal(res, pdata, pages, excluded)
     full_source = source + [(p, None, line) for p, _ch, t in ch_lines for line in t.split("\n")]
     # 2026-11-20 俄葡法适配: 拉丁文献跳过 _apply_running_journal——它的"跨年≥2 次重复行即刊名"
     # 判据对拉丁 running head(作者名/副题)是敞开的(fr_02/fr_18/fr_24 实证); 拉丁刊名已由
@@ -1211,46 +1258,10 @@ def issue_doc(doc, out_root):
     running_journal = None if _lang in ("ru", "pt", "fr", "en") \
         else _apply_running_journal(res, full_source, excluded)
     publisher_series = _apply_doi_series(res, full_source)
-    # —— DOI 注册表回填刊名(2026-11-18 白名单): 投票/捞源都没刊名而 DOI 前缀在注册表
-    #    → 查表填空(只填空不覆盖; corpus 行由 failures.py --round 每轮重扫维护,
-    #    manual 行永驻——BJH=방정환연구 经 doi.org CSL + KCI 著录页双证实)。
-    _jk = _fit = None
-    # 2026-11-25: running_header 是低置信启发式(mid), 会把文章内部行当刊名
-    #   (13568641 '…중략…' / 13568660 '반갑게 먼저 말을 걸어 줘' / 13568677 '천공의 용소년…')。
-    #   这类篇原文不印刊名, 只有 DOI 前缀 BJH(10.33957) = 방정환연구(注册表双证实 high)。
-    #   running_header 来源 + DOI 在注册表 → 让 high 证据纠正 mid 猜测。全库精确命中这 3 篇,
-    #   零误伤; 其它来源(作者直接判定/渠道兜底)一概不动。
-    _doi_txt = "\n".join(s for _p, _u, s in source)
-    _jk, _je = jreg.journal_from_doi(_doi_txt)
-    if not _jk:
-        # 无 DOI 篇(13569945 等 5 篇 kjcss): 页脚印英文刊名, 靠英文名反查 manual 行。
-        _jk, _je = jreg.journal_from_name(_doi_txt)
-    # manual 行是人工双证实的封闭值域: 当前值不符即可纠正(不受"只填空"限制)。
-    # corpus 投票行无此权力——它会自我强化错误(kjcss 18 篇曾把英文名投进 journal 槽)。
-    _manual_row = next((row for row in jreg.load_registry().values()
-                        if row.get("source") == "manual" and row.get("journal") == _jk), None)
-    _manual_mismatch = bool(_manual_row and res["journal"]["value"] != _manual_row.get("journal"))
-    if _jk and (res["journal"]["value"] is None
-                or _should_registry_override(res["journal"], _jk, _manual_mismatch)):
-        res["journal"] = {"value": _jk, "uid": None,
-                          "confidence": {"level": "high", "source": "doi_registry"}}
-        # 英韩双全: manual 行给的 journal_en 要用上; 旧值即便非空, 若等于错误的 journal 旧值
-        # (18 篇把英文名同时塞进两槽)也要纠正为 manual 的英文刊名。
-        if _je and (res["journal_en"]["value"] is None or _manual_mismatch):
-            res["journal_en"] = {"value": _je, "uid": None,
-                                 "confidence": {"level": "high", "source": "doi_registry"}}
+    registry_journal = _apply_journal_registry(res, source)
     # —— 同刊卷期账本推断(只填空): 缺卷/期且同刊存在"印刷页码完整落入其跨度、又不与
     #    已知文章撞车"的唯一卷期 → 继承(语料自带冗余; 无 DOI 篇如 KCI_FI/중국사회과학논총)。
-    if res["volume"]["value"] is None or res["issue"]["value"] is None:
-        _fit = jreg.fit_issue(res["journal"]["value"], res["year"]["value"],
-                              res["pages"]["value"], jreg.issue_ledger(out_root))
-        if _fit:
-            if res["volume"]["value"] is None:
-                res["volume"] = {"value": _fit[1], "uid": None,
-                                 "confidence": {"level": "mid", "source": "sibling_issue"}}
-            if res["issue"]["value"] is None:
-                res["issue"] = {"value": _fit[2], "uid": None,
-                                "confidence": {"level": "mid", "source": "sibling_issue"}}
+    _fit = _apply_sibling_issue(res, lambda: jreg.issue_ledger(out_root))
     _latin_biblio_overrides(res, source, _lang)
     audit = res.pop("_audit")
     audit["channel_fallback"] = ch_filled
@@ -1260,8 +1271,8 @@ def issue_doc(doc, out_root):
         audit["publisher_series"] = "DOI 期段位"
     if pubdate_fn_hit:
         audit["year_pub_date_fn"] = pubdate_fn_hit
-    if _jk:
-        audit["journal_registry"] = _jk
+    if registry_journal:
+        audit["journal_registry"] = registry_journal
     if _fit:
         audit["issue_sibling_inherit"] = {"year": _fit[0], "volume": _fit[1],
                                               "issue": _fit[2]}

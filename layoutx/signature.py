@@ -25,6 +25,9 @@ RULES = {
     "roman_star": ("拉丁署名行：roman_name + star_sup，常伴中点并列",
                    "行文本 'Surname, Given*' 形态 + 星标/中点",
                    "KCI11_17 有大量星标空作者，多为 'Surname, Given*⋅Surname2, Given2**'，不能被韩文名切分器处理"),
+    "roman_comma_star": ("长行逗号倒置署名：Surname, Given* 中点并列",
+                         "长行由中点分隔且每段为 'Surname, Given' + 星标",
+                         "长行超过短署名行的长度门槛，旧 roman_star 弃权、roman_plain 不接受逗号"),
     "org_paren": ("韩文名后紧跟括号机构：org_inline",
                   "行文本 '人名(机构 职称)' 形态",
                   "KCI11_17 有大量 '人名(机构 职称)' 形态，机构在括号内而非独立行"),
@@ -115,6 +118,8 @@ def roman_plain_parts(s):
     parts = [p.strip() for p in re.split(MID, s) if p.strip()]
     out = []
     for p in parts:
+        if p.endswith("-"):
+            return []
         m = re.fullmatch(r"((?:[A-Z][a-zA-Z'.-]{1,30}\s+){1,2}[A-Z][a-zA-Z'.-]{1,30}"
                          r"|[A-Z][a-zA-Z'.-]{1,30}\s+[a-z][a-zA-Z'.-]{1,30}\s+[A-Z][a-zA-Z'.-]{1,30})"
                          r"\s*(" + STAR + r"*)\s*", p)
@@ -127,6 +132,29 @@ def roman_plain_parts(s):
     return out if out else []
 
 
+def roman_comma_star_parts(s):
+    """长行 'Surname, Given* · Surname2, Given2**'：返回 [(name, markers), ...] 或空。"""
+    s = clean_line(s)
+    if len(s) <= 80 or not re.search(MID, s):
+        return []
+    parts = [p.strip() for p in re.split(MID, s) if p.strip()]
+    if len(parts) < 2:
+        return []
+    out = []
+    for p in parts:
+        m = re.fullmatch(r"([A-Z][A-Za-z'.-]{1,30})\s*,\s*([A-Z][A-Za-z' .-]{0,49}[A-Za-z])"
+                         r"\s*(" + STAR + r"+)\s*", p)
+        if not m:
+            return []
+        name = m.group(1) + ", " + m.group(2).strip()
+        if re.search(r"\b(?:University|College|Institute|Department|Professor|Studies|Journal|Review"
+                     r"|National|Assembly|Library|Agency|Ministry|Center|Centre|School|Company|Laboratory)\b",
+                     name, re.I):
+            return []
+        out.append((name, m.group(3)))
+    return out if len(out) >= 2 else []
+
+
 def dispatch(line, labels=None):
     """按文本形态选 parser；画像标签只用于优先级，不替代证据。"""
     s = clean_line(line)
@@ -135,6 +163,8 @@ def dispatch(line, labels=None):
         return "pipe_sep"
     if len(s) <= 80 and re.search(r"[A-Z][A-Za-z'.-]{1,30}\s*,\s*[A-Z][A-Za-z' .-]{1,50}", s):
         return "roman_star"
+    if roman_comma_star_parts(s):
+        return "roman_comma_star"
     if roman_plain_parts(s):
         return "roman_plain"
     if re.search(r"[·․・∙]", s) and re.search(r"[가-힣]{2,5}\([^)]*\)\s*(?:\^|\*|†)", s):
@@ -197,6 +227,18 @@ def parse_roman_star(line, u, ctx):
         name = m.group(1) + ", " + m.group(2).strip()
         a = author(name, markers=m.group(3), roman=name, line=s, u=u,
                    parser="roman_star", votes=ctx["votes"](s))
+        if a:
+            out.append(a)
+    return out
+
+
+@register("roman_comma_star")
+def parse_roman_comma_star(line, u, ctx):
+    s = clean_line(line)
+    out = []
+    for name, marks in roman_comma_star_parts(s):
+        a = author(name, markers=marks, roman=name, line=s, u=u,
+                   parser="roman_comma_star", votes=ctx["votes"](s))
         if a:
             out.append(a)
     return out
@@ -436,6 +478,8 @@ def parse_by_profile(root, doc, p0, title, labels, known_names=()):
         for raw in (line or "").splitlines():
             s = clean_line(raw)
             if len(s) > 120 or re.search(r"본\s*연구는|한다[.。]?$|있고[.。]?$|였다[.。]?$|제시하고자", s):
+                continue
+            if re.match(r"^(?:[IVXLCDM]+|[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+)\s*[.)]\s+", s):
                 continue
             style = dispatch(raw, labels)
             if not style or style not in PARSERS or style in DISABLED_RULES:

@@ -42,6 +42,21 @@
 - 弃权不是成功抽取，也不是错误率为零；必须同时计入覆盖率和弃权质量评估。
 - 系统可收集复核结果作为后续规则候选。自动聚类或提出候选规则不等于批准规则；任何新规则上线前都必须通过独立样本验证。
 
+### 版面适配信号池（运行时自动维护）
+
+每次 GUI 执行 layoutx 后，抽取结果照常写入 `out_layout`；`layoutx/adaptation_signals.py` 另外把可能需要新版面或新 parser 的文档写入当前工作区的 `layout_adaptation_signals.json`。信号池写入失败只在日志报警，不改变抽取结果。
+
+信号来自：新旧结果 `new_worse/different_unresolved`、作者弃权、关键词标签存在但输出为空、题名/英题疑似错区、关键词正文污染和作者重复。单纯 fingerprint 未匹配不会入池。每条记录保存 doc、信号字段、旧/新值、版面指纹、相对几何、署名形态、原文证据与规则版本。
+
+文件中的 `groups` 按“指纹＋主字段＋主信号＋署名/栏位特征”聚合；同组达到 5 篇时 `llm_candidate=true`。LLM 应优先读取这些组及其代表文档，尝试新增规则并重跑验证，而不是从全库盲目寻找新版面。
+
+```bash
+python layoutx/adaptation_signals.py show <工作区>/layout_adaptation_signals.json
+python layoutx/adaptation_signals.py resolve <工作区>/layout_adaptation_signals.json <doc...>
+```
+
+同一文档重跑后若无信号，旧记录自动删除；新规则验证通过后也可用 `resolve` 核销指定文档。只有仍开放的记录留在文档中，已解决的版面内容不继续占用上下文。
+
 ## 评估与数据协议
 
 1. 在改动抽取逻辑前固定评估清单、归一化方法、人工核定真值和指标口径。每条真值应关联原文页码及足以复核的 OCR/页面证据。无法确定的样本标为不确定，不强行计分。

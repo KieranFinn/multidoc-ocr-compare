@@ -20,6 +20,9 @@ _state_mineru.json
 _server.lock
 gui_runs.jsonl
 .gui_prefs.json
+.layoutx-active
+# 版面适配信号池: 工作区运行态产物(同 gui_notes.json), 不入库
+layout_adaptation_signals.json
 # 工作台备注(doc -> 人工说明): 本机状态, 与 gui_runs.jsonl 同性质
 gui_notes.json
 # 实验区(workspaces/<name>/): 各自带 uploads/out/备注, 与正式区同性质, 不入库

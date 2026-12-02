@@ -241,7 +241,7 @@ def _ledger_signature(out_root):
         if os.path.isfile(mp):
             n += 1
             mt = max(mt, os.path.getmtime(mp))
-    return "%d:%d" % (n, int(mt))
+    return os.path.normcase(os.path.realpath(out_root)), n, mt
 
 
 def issue_ledger(out_root="out"):
@@ -267,10 +267,11 @@ def issue_ledger(out_root="out"):
         if not (jv and vol is not None and iss is not None and mm):
             continue
         key = _FOLD(jv)
-        ent = ledger.setdefault(key, {"issues": {}, "span": {}})
+        ent = ledger.setdefault(key, {"issues": {}, "span": {}, "documents": {}})
         ik = (yr, vol, iss)
         f, l = int(mm.group(1)), int(mm.group(2))
         ent["issues"].setdefault(ik, []).append((f, l))
+        ent["documents"].setdefault(ik, []).append((doc, f, l))
         sf, sl = ent["span"].get(ik, (f, l))
         ent["span"][ik] = (min(sf, f), max(sl, l))
     _ILL_CACHE["sig"] = sig
@@ -278,7 +279,7 @@ def issue_ledger(out_root="out"):
     return ledger
 
 
-def fit_issue(journal, year, pages, ledger):
+def fit_issue(journal, year, pages, ledger, *, exclude_doc=None):
     """同刊卷期推断: 页码区间完整落入某卷期跨度且不与已知文章重叠 → 唯一解返回
     (年,卷,期); 无候选/多候选/页码冲突 → None(调用方如实不填)。"""
     ent = ledger.get(_FOLD(journal))
@@ -290,9 +291,16 @@ def fit_issue(journal, year, pages, ledger):
     for ik, (sf, sl) in ent["span"].items():
         if year is not None and ik[0] is not None and ik[0] != year:
             continue
+        others = ent["issues"].get(ik, [])
+        if exclude_doc and ik in ent.get("documents", {}):
+            others = [(a, b) for doc, a, b in ent["documents"][ik] if doc != exclude_doc]
+            if not others:
+                continue
+            sf = min(a for a, _ in others)
+            sl = max(b for _, b in others)
         if not (sf <= f and l <= sl):
             continue
-        if any(not (l < a or b < f) for a, b in ent["issues"].get(ik, [])):
+        if any(not (l < a or b < f) for a, b in others):
             continue
         fits.append(ik)
     return fits[0] if len(fits) == 1 else None

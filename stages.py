@@ -264,14 +264,31 @@ STAGES = [
     ("abs",     "③ 元数据", "摘要关键词", "abstract/keywords",             ("unified",), False),
     ("issue",   "③ 元数据", "期刊年卷期", "journal/year/volume/issue",     ("unified", "metadata"), False),
     ("cspan",   "③ 元数据", "引文句",     "citation_spans[]",              ("unified", "metadata"), False),
+    ("layoutx_live", "③ 元数据", "layoutx 元数据", "抽取并发布到工作台", ("unified", "merged"), False),
     ("ner",     "④ 实体/呈现", "实体抽取", "ner_lite.json(需 LLM key)",     ("unified",), False),
     ("viewer",  "④ 实体/呈现", "对照查看器", "viewer_compare.html 重建",     ("merged",), False),
     ("index",   "④ 实体/呈现", "结果总览", "index.html 重建",               ("pages",), False),
 ]
 
 BY_ID = {s[0]: s for s in STAGES}
-ORDER = [s[0] for s in STAGES]
-META_IDS = ("m3", "refs", "frefs", "front", "abs", "issue", "cspan")
+LEGACY_META_IDS = ("refs", "frefs", "front", "abs", "issue", "cspan")
+ACTIVE_METADATA_ID = "layoutx_live"
+ORDER = [s[0] for s in STAGES if s[0] not in LEGACY_META_IDS]
+META_IDS = ("m3", ACTIVE_METADATA_ID)
+LEGACY_ORDER = [s[0] for s in STAGES if s[0] != ACTIVE_METADATA_ID]
+
+
+def layoutx_active(out_root=None):
+    workspace = os.path.dirname(os.path.abspath(out_root or OUT))
+    return os.path.isfile(os.path.join(workspace, ".layoutx-active"))
+
+
+def workbench_meta_ids(out_root=None):
+    return META_IDS if layoutx_active(out_root) else ("m3", *LEGACY_META_IDS)
+
+
+def workbench_ids(out_root=None):
+    return ORDER if layoutx_active(out_root) else LEGACY_ORDER
 # 收敛链: 只重跑“会改 metadata/查看器”的后段。取数(render/acquire)、单渠道查看器(adapt)、
 # LLM实体(ner)都不是规则收敛的必要输入; 默认快速重跑走这条, 需要补渠道时再显式勾选全链。
 LEAN_IDS = list(META_IDS) + ["viewer", "index"]
@@ -288,78 +305,85 @@ def _stage_missing(sid, dd, have, pdf=None):
 META_FN = {"m3": "m3_doc", "refs": "refs_doc", "frefs": "frefs_doc", "front": "front_doc",
            "abs": "abstract_doc", "issue": "issue_doc", "cspan": "cspan_doc"}
 
-def _st_layoutx(ctx):
-    """第二种抽取方式：layoutx 版面画像 + 专用署名解析。
-
-    只读当前 out 的原始产物（unified/merged/旧 metadata），写到同级 out_layout，
-    不覆盖原始方案产物；跑完返回一份与原始值的字段级对比摘要供 GUI 日志直接显示。
-    不在 ORDER/DEFAULT_IDS 里——"一键重跑"与阶段菜单不会带上它。
-    """
-    import layoutx.compare as lx_cmp
+def extract_layoutx_candidate(doc, out_root, dest, *, issue_root=None):
+    """Compute a complete candidate from current OCR without activating it."""
+    import layoutx.compare  # Sets the direct-script imports used by layoutx.extract.
     import layoutx.extract as lx
+    import layoutx.extended as lx_extended
     import layoutx.fingerprint as lxf
+
+    if os.path.normcase(os.path.realpath(dest)) == os.path.normcase(os.path.realpath(out_root)):
+        raise ValueError("layoutx 输入与输出根目录重合")
+    lx.configure(out_root, dest)
+    lxf.configure(out_root)
+
+    # 工作台的画像必须来自当前工作区的当前页面：预生成的 fingerprints.jsonl
+    # 只按 doc 索引、没有输入版本校验，缓存里的 bylines/title 可能是上一版页面
+    # 的旧候选（题名刷新后署名未同步时尤其明显）。这里按本轮 unified 现场算一份，
+    # 保证 title/bylines 与当前页面一致；独立 CLI 的 --fingerprints 是另一条
+    # 显式路径，仍照常读取它指定的文件。
+    fp = lxf.fingerprint(doc)
+
+    with io.open(os.path.join(HERE, "layoutx", "clusters.json"), encoding="utf-8") as fh:
+        clusters = json.load(fh)["cluster_list"]
+    meta = lx.extract(fp, clusters)
+    options = {"issue_root": issue_root} if issue_root is not None else {}
+    return fp, lx_extended.complete_metadata(doc, dest, meta, out_root, **options)
+
+
+def _st_layoutx(ctx, publish=False):
+    import layoutx.compare as lx_cmp
+    import layoutx.extended as lx_extended
 
     doc = ctx["doc"]
     out_root = os.path.abspath(ctx["out_root"])
     ws_root = os.path.dirname(out_root)
     dest = os.path.join(ws_root, "out_layout")
-    lx.configure(out_root, dest)
-    lxf.configure(out_root)
+    issue_root = ctx.get("issue_root", out_root) if publish else None
+    fp, meta = extract_layoutx_candidate(doc, out_root, dest, issue_root=issue_root)
 
-    # 画像文件按库预生成；新文档（不在 fingerprints.jsonl 里）现场算一份，
-    # 不把跨库缓存的记录拿来用——那正是 v10 串数据的老问题。
-    fp = None
-    fp_file = os.path.join(HERE, "layoutx", "fingerprints.jsonl")
-    if os.path.isfile(fp_file):
-        with io.open(fp_file, encoding="utf-8") as fh:
-            for line in fh:
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("doc") == doc and rec.get("cluster_key") != ["error"]:
-                    fp = rec
-                    break
-    if fp is None:
-        fp = lxf.fingerprint(doc)
-
-    with io.open(os.path.join(HERE, "layoutx", "clusters.json"), encoding="utf-8") as fh:
-        clusters = json.load(fh)["cluster_list"]
-    meta = lx.extract(fp, clusters)
-    folder = os.path.join(dest, doc)
-    os.makedirs(folder, exist_ok=True)
-    with io.open(os.path.join(folder, "metadata.json"), "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, ensure_ascii=False, indent=1)
-
-    old_path = os.path.join(out_root, doc, "metadata.json")
-    old = {}
-    if os.path.isfile(old_path):
-        with io.open(old_path, encoding="utf-8") as fh:
-            old = json.load(fh) or {}
+    old = lx_extended.read_baseline(os.path.join(out_root, doc))
     # manual='-' : 禁止跨库复用人工裁定表（1124 的裁定不能套到 KCI11_17）
     lx_cmp.configure(out_root, dest, manual="-")
     verdict = lx_cmp.verdict(doc, old, meta)
+    if publish:
+        lx_extended.publish_active(doc, out_root, dest, meta)
     changed = [f for f, v in (verdict.get("fields") or {}).items() if not v.get("same")]
-    return ("layoutx → %s/%s/metadata.json｜对比=%s｜差异字段=%s" % (
-        os.path.basename(dest), doc, verdict.get("category") or "?",
-        "、".join(changed) if changed else "无"))
+    signal_note = ""
+    try:
+        import layoutx.adaptation_signals as adaptation
+        signal_fp = os.path.join(ws_root, "layout_adaptation_signals.json")
+        record = adaptation.build_record(doc, fp, old, meta, verdict, out_root)
+        signal_result = adaptation.sync(signal_fp, doc, record)
+        action = signal_result["action"]
+        if action != "noop":
+            summary = signal_result.get("summary") or {}
+            signal_note = "｜版面信号=%s(开放%s/候选组%s)" % (
+                action, summary.get("open_records", "?"), summary.get("llm_candidate_groups", "?"))
+    except Exception as exc:
+        signal_note = "｜版面信号记录失败=%s" % str(exc)[:100]
+    active_root = out_root if publish else dest
+    return ("layoutx → %s/%s/metadata.json｜对比=%s｜差异字段=%s%s" % (
+        os.path.basename(active_root), doc, verdict.get("category") or "?",
+        "、".join(changed) if changed else "无", signal_note))
 
 
 RUNNERS = {
     "render": _st_render, "acquire": _st_acquire, "adapt": _st_adapt,
     "merge": _st_merge, "unify": _st_unify, "ner": _st_ner,
     "viewer": _st_viewer, "index": _st_index,
+    ACTIVE_METADATA_ID: lambda ctx: _st_layoutx(ctx, publish=True),
 }
-for _m in META_IDS:
+for _m in META_FN:
     RUNNERS[_m] = _meta_stage(_m)
 
 # 第二种抽取方式（工作台独立按钮专用）：刻意不进 ORDER，因此不进 DEFAULT_IDS
-# / PRESETS / 阶段菜单；"一键重跑"仍是原来的 15 段，不会因为新增方式而多跑一段。
+# / PRESETS / 阶段菜单；"一键重跑"调用发布入口，独立入口继续提供对照。
 LAYOUTX_ID = "layoutx"
 EXTRA_IDS = (LAYOUTX_ID,)
-ALL_IDS = list(ORDER) + list(EXTRA_IDS)
+ALL_IDS = [s[0] for s in STAGES] + list(EXTRA_IDS)
 BY_ID[LAYOUTX_ID] = (LAYOUTX_ID, "③ 元数据", "layoutx 抽取",
-                     "版面画像 + 专用署名解析（输出到 out_layout，不覆盖原始）", ("unified",), False)
+                     "完整元数据：版面候选 + 专用解析（输出到 out_layout，不覆盖原始）", ("unified", "merged"), False)
 RUNNERS[LAYOUTX_ID] = _st_layoutx
 
 PRESETS = [
@@ -460,6 +484,9 @@ def run(doc, ids, pdf=None, out_root=None, log=print):
             log("[阶段] 拒绝 未知阶段: " + sid)
         return {"doc": doc, "results": results, "ok": False,
                 "error": "未知阶段: " + ", ".join(unknown)}
+    if layoutx_active(out_root) and set(ids).intersection(LEGACY_META_IDS):
+        return {"doc": doc, "results": results, "ok": False,
+                "error": "工作区已切换 layoutx，请使用 layoutx_live 重算元数据"}
     if not todo:
         return {"doc": doc, "results": results, "ok": False, "error": "无可执行阶段: 未选择"}
     pdf = pdf or _find_pdf(doc)
@@ -669,7 +696,10 @@ def _main(argv):
     if not argv or argv[0] in ("list", "-l"):
         doc = argv[1] if len(argv) > 1 else None
         avail = availability(doc) if doc else {}
+        available_stages = set(workbench_ids())
         for sid, group, label, hint, req, npdf in STAGES:
+            if sid not in available_stages:
+                continue
             flag = ""
             if doc:
                 ok, miss, _ = avail[sid]
@@ -703,7 +733,7 @@ def _main(argv):
             return 2
         docs = [x for x in re.split(r"[,\s]+", argv[1]) if x]
         spec = argv[2] if len(argv) > 2 and not str(argv[2]).startswith("-") else "all"
-        ids = ORDER if spec == "all" else [x.strip() for x in spec.split(",") if x.strip()]
+        ids = workbench_ids() if spec == "all" else [x.strip() for x in spec.split(",") if x.strip()]
         import archive
         jobs, skipped = [], []
         for d in docs:
@@ -759,7 +789,7 @@ def _main(argv):
               % (doc, doc, doc))
         return 2
     spec = argv[1] if len(argv) > 1 else "all"
-    ids = ORDER if spec == "all" else [x.strip() for x in spec.split(",") if x.strip()]
+    ids = workbench_ids() if spec == "all" else [x.strip() for x in spec.split(",") if x.strip()]
     pdf = None
     if "--pdf" in argv:
         pdf = argv[argv.index("--pdf") + 1]

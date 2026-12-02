@@ -22,6 +22,10 @@ def main():
     ap.add_argument("--stage", default="m3", choices=["m3", "refs", "frefs", "front", "abs", "llm", "dual", "report", "cspan", "issue"], help="增量阶段(m3=跨页拼接, refs=①文献条目, frefs=⑤全部编号脚注, front=②标题作者机构, abs=③摘要, llm=④LLM兜底, dual=双渠道对比(4d, 数据落 out_llm_trial/), report=④全量报告, cspan=行内引文句, issue=本篇期刊/年/卷/期/页+关键词[页眉投票正则]; 实体抽取用根目录 ner_lite.py)")
     ap.add_argument("--viewer", action="store_true", help="只按磁盘现有产物重建 1:3 对照查看器(不重跑 unify)")
     a = ap.parse_args()
+    if not a.viewer and a.stage in ("refs", "frefs", "front", "abs", "cspan", "issue"):
+        import stages
+        if stages.layoutx_active(a.out):
+            ap.error("工作区已切换 layoutx，请使用 stages.py <doc> layoutx_live")
     for doc in a.docs:
         if a.viewer:
             rebuild_viewer(doc, a.out)

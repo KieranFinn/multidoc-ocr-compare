@@ -156,7 +156,7 @@ python -W error::ResourceWarning -m unittest -v test_pipeline.py
 python ner_lite.py selfcheck         # 离线：7 个合成块 + mock 模型，不联网
 ```
 
-10 个用例，不联网、不需要 token。它们钉住三件事：改动合并层时最容易踩坑的契约（"过期的 `unified/` 留在盘上但绝不画进新查看器"）、查看器的引用 / 元数据渲染，以及实体定位的不变量（折叠坐标映射、右向外延、跨块 segments、著录脚注批注）。`ner_lite.py selfcheck` 单独覆盖实体闸门自身的用例。CI 在 Python 3.10 和 3.12 上同时跑单测和 `selfcheck`。
+当前 `test_pipeline.py` 共 69 个用例（数量以该命令输出的 `Ran N tests` 为准），不联网、不需要 token。它们钉住三件事：改动合并层时最容易踩坑的契约（"过期的 `unified/` 留在盘上但绝不画进新查看器"）、查看器的引用 / 元数据渲染，以及实体定位的不变量（折叠坐标映射、右向外延、跨块 segments、著录脚注批注）。`ner_lite.py selfcheck` 单独覆盖实体闸门自身的用例。CI 在 Python 3.10 和 3.12 上同时跑单测和 `selfcheck`。
 
 ## 配置
 
@@ -191,6 +191,8 @@ python stages.py <doc> issue               # 刊名 / 年 / 卷 / 期 / 页 + �
 python stages.py <doc> cspan               # 正文中的引用句
 python metadata.py <doc> --stage report    # -> _metadata_report.html（report / llm / dual 只在兼容壳里）
 ```
+
+工作区未切换时，GUI 的「layoutx 抽取」把候选元数据写到独立的 `out_layout/`。完成验收的工作区以 `.layoutx-active` 标记切换，一键重跑、快速重跑和自动入库都使用 layoutx。`out/` 保存渠道缓存、页图、版面输入和工作台当前元数据，首次发布前的元数据与审计文件保存在文档的 `_legacy_metadata/` 中，随文档一起归档和恢复。layoutx 先定位版面，必要时在临时目录复用原解析规则，并记录回退来源。
 
 **跨页续注**：脚注排到下一页页首时，续段没有行首编号，会被并进上一条，不另立条目。条目用 `page` 记头页、`page_end` 记尾页（`page_end > page` 即跨页）；查看器在续页也会列出该条并标「续上页 pN」，续页的「本页脚注」不会显示成 0 条（`KCI_FI001004818_2002` 脚注 1 起于 p1「…Studies of April」，续于 p2 页首「Popular Struggle), in 4·19-wa…」）。全库 732 条脚注里有 13 条属此形态。
 
