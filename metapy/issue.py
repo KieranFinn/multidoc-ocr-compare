@@ -32,6 +32,9 @@ _Y_GUARD = re.compile(u"권|호|집|Vol|No|pp|ISSN|DOI|doi|Journal|학회지|학
 _YEAR = re.compile(r"(?<![\d\-])((?:19|20)\d{2})(?![\d\-])")
 _JBOOK = re.compile(r"『([^』]{2,40})』")
 _KWAN = re.compile(r"제\s*(\d{1,4})\s*권")
+# 1124-F4: 页眉"도시재생 9권 1호(2023. 04)"省掉"제"的卷号。只在结构页眉行启用,
+# 调用方再排除数字前 3 字符内的"제"(含"제 9권"), 正文/脚注里的条款序号不进。
+_KWAN_BARE = re.compile(r"(?<!\d)(\d{1,4})\s*권(?!\s*수)")
 _JIP = re.compile(r"(?<!\d)(\d{1,4})\s*집")
 _HO = re.compile(r"제?\s*(\d{1,4})\s*호")
 _TONGKWAN = re.compile(r"통권\s*제?\s*(\d{1,4})\s*호")
@@ -101,9 +104,19 @@ _FN_ENTRY_HEAD = re.compile(r"^\s*[(（]?\d{1,3}\s*[)）.．、]\s*\S")   # 行�
 # (2026-11-19 增末项: 'Analyses & Alternatives 2025 9(3): 027-047 DOI:…' 横幅式,
 #  卷期无 Vol/No 字样, 原 boundary 够不着 → 刊名候选出不来; 双页横幅重复, 误报由投票阈值兜)
 _BOUNDARY = re.compile(
+    r"통권\s*(?:제?\s*\d{1,4}\s*호)?|(?<![\w])(\d{1,4})\s*호(?!\s*수)|"
     r"제\s*\d+\s*[권호]|제?\s*\d{1,4}\s*집|(?<![A-Za-z])Vol\.?\s*\d|(?<![A-Za-z])No\.?\s*\d|"
     r"pp?\.|\(\s*(?:19|20)\d{2}\s*\)|\(\s*(?:19|20)\d{2}\s*\)\s*\d{1,3}:|"
     r"AUTUMN|SPRING|SUMMER|WINTER|FALL|\s+(?:19|20)\d{2}\s+(?=\d{1,3}\s*\()", re.I)
+# 韩文刊名信号(书名号外的『刊名 : 副题』体例): 冒号不再是标题型 running head 的专属守卫。
+_KO_MAST = re.compile(u"학회지|학술지|논문집|학보|회지|저널")
+# 跨页重复也不算刊名的版式噪声(OPEN ACCESS 标贴、© 版权行、Fig./Table 图注)。
+_JOURNAL_NOISE = re.compile(
+    r"(?i)^(?:open\s*access|©.*|copyright.*|all\s+rights\s+reserved.*|"
+    r"fig(?:ure)?\.?\s*\d*|table\s*\d*|abstract|keywords?|key\s*words|"
+    r"www\.|https?://|doi\s*:?|\d+|"
+    r"(?:[A-Z]{1,2}\s+)?BY(?:\s*[-–]\s*|\s+)(?:NC|ND|SA)(?:[-\s]+(?:NC|ND|SA))*|"
+    r"[■◆●▪\s]*(?:일반\s*논문|기획\s*논문|특별\s*기고|참고\s*문헌|references))$")
 _ENKEY = re.compile(r"Journal|Review|Quarterly|Bulletin|Annals|Proceedings|Studies|Research|Letters")
 _FUNC = {"of", "and", "the", "for", "in", "on", "de", "des", "la", "le", "y", "di", "del", "&", "et"}
 _KW_SPLIT = re.compile(u"[,，;；、]")
@@ -178,6 +191,10 @@ def _split_ko_en(c):
         return bool(re.match(r"^[A-Z]", w)) or w.lower() in _FUNC
 
     l = kw_i
+    # 韩英同词行: 英名从最后一个谚文词之后起算(Korean 这类大写修饰词不再被吸进 en)。
+    hangul_last = max([i for i, w in enumerate(words) if re.search(u"[가-힣]", w)] or [-1])
+    if 0 <= hangul_last < l:
+        l = hangul_last + 1
     while l - 1 >= 0 and kw_i - (l - 1) <= 4 and _en_tok(words[l - 1]):
         l -= 1
     r = kw_i + 1
@@ -199,7 +216,11 @@ def _jname_from_line(s):
     mb = _BOUNDARY.search(s)
     cand = None
     if mb:
-        cand = _clean_jname(s[:mb.start()])
+        prefix = s[:mb.start()].rstrip()
+        # A graphic separator repeated between bibliographic fields is not part of the name.
+        if prefix and prefix[-1] in "■◆▪" and prefix[-1] in s[mb.end():]:
+            prefix = prefix[:-1]
+        cand = _clean_jname(prefix)
     elif "|" in s:
         parts = [p.strip() for p in s.split("|")]
         parts = [p for p in parts if p and not re.search(r"\d", p)]
@@ -214,6 +235,10 @@ def _jname_from_line(s):
                         break
             if cand:
                 return (cand, en)
+    if not cand and _KO_MAST.search(s) and re.search(u"[가-힣]", s):
+        # 韩文刊头整行无卷期/管道锚点('한국심리학회지 : 임상심리 연구와 실제' 实证):
+        # 带明确刊名信号的短行本身即候选, 长度/冒号守卫继续在下方生效。
+        cand = s.strip()
     if not cand:
         # 独立英文刊名行(多行页眉的英名单独成行, 如 3275609 'The Korean Journal of the Law
         # of the Sea'): 无 boundary/管道/数字/谚文, 词全为大写或功能词, 含刊名词 → 仅 en。
@@ -230,7 +255,10 @@ def _jname_from_line(s):
     if not (2 <= len(_fold(cand)) <= 50):
         return None
     if ":" in cand or u"：" in cand:
-        return None   # 标题型 running 头(含副题冒号)不出刊名
+        # 标题型 running 头(含副题冒号)不出刊名; 韩文刊名信号在冒号前时例外。
+        if not (_KO_MAST.search(cand.split(":")[0].split(u"：")[0])
+                and re.search(u"[가-힣]", cand)):
+            return None
     if re.match(u"^(?:19|20)\\d{2}\\s*년", cand):
         return None   # 日期行残段('2025년 6월, pp. 1~30' 的 '2025년 6월')不出刊名
     ko, en = _split_ko_en(cand)
@@ -418,12 +446,99 @@ def _latin_jname(s, lang):
     return None
 
 
-def extract(source, n_pages, excluded_folds, lang=None):
+def _header_journal_prefix(s):
+    """1124-F4: 页眉'刊名 + vol./N권/N호/('整行太长,_jname_from_line 整行落空时,
+    只把刊名前段喂回既有单行判据。13617047
+    'The Korean Journal of Archival, Information and Cultural Studies vol.20, June. 2025.'
+    实证。DOI/URL 行、纯代号行不猜; 结果仍走调用方 excluded_folds/长度守卫。"""
+    s = re.sub(r"[\x00-\x1f]", " ", s or "").strip()
+    if not s or re.search(r"https?://|www\.|doi\.", s, re.I):
+        return None
+    parts = re.split(r"(?i)(?:\s+vol\.?\s*\d|\s+\d{1,4}\s*권|\s+\d{1,4}\s*호|\s*\()",
+                     s, maxsplit=1)
+    if len(parts) < 2:
+        return None
+    pref = parts[0].strip(" ,·/|-")
+    if not (2 <= len(_fold(pref)) <= 80):
+        return None
+    # 刊名前段不得混入年/月、栏目词或被更正论文的题名(13600556/13605494 实证)
+    if re.search(r"(?:19|20)\d{2}|일반논문|정오표|Erratum|Correction|[「」『』]", pref, re.I):
+        return None
+    if re.search(r",\s*\d{1,2}\s*$", pref):
+        return None
+    return _jname_from_line(pref)
+
+
+# 跨页重复 + 卷期/页码/ISSN/DOI 证据的完整刊名(13632117/13617047 实证)。
+_MAST_NAME_END = re.compile(
+    r"(?i)\s*(?:Vol\.?\s*\d|No\.?\s*\d|pp?\.?\s*\d|\bISSN\b|\bDOI\b|"
+    r"\b(?:JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|"
+    r"NOVEMBER|DECEMBER)\b|\b(?:19|20)\d{2}\b|\d{1,4}\s*[-–~～]\s*\d{1,4}|"
+    r"https?://|www\.)")
+_MAST_FUNC = {"of", "and", "the", "for", "in", "on", "de", "des", "la", "le",
+              "y", "di", "del", "et", "&"}
+
+
+def _masthead_name_from_line(s):
+    """从带卷期/页码/ISSN/DOI 的刊头行取前置完整刊名, 否则 None。"""
+    s = re.sub(r"[\x00-\x1f]", " ", s or "").strip()
+    if not s or not re.match(r"[A-ZÀ-Ú]", s):
+        return None
+    m = _MAST_NAME_END.search(s)
+    if not m:
+        return None
+    name = s[:m.start()].strip(u" ,·|/—–-")
+    if not (8 <= len(_fold(name)) <= 80) or _JOURNAL_NOISE.match(name):
+        return None
+    if re.search(r"[.!?:；;]", name):
+        return None
+    words = name.split()
+    if not (2 <= len(words) <= 10):
+        return None
+    if not all(re.match(r"^[A-ZÀ-Ú]", w) or w.lower() in _MAST_FUNC for w in words):
+        return None
+    if not (_ENKEY.search(name.title()) or all(len(w) <= 2 or w.isupper() for w in words)):
+        return None
+    return name
+
+
+def _apply_cross_page_masthead(res, source, excluded):
+    """跨页重复的完整刊名只填空不覆盖; 单页/证据不足不臆造。"""
+    if res["journal"]["value"] is not None and res["journal_en"]["value"] is not None:
+        return None
+    votes = collections.defaultdict(set)
+    uid0 = {}
+    for page, uid, line in source:
+        name = _masthead_name_from_line(line)
+        if not name or _fold(name) in excluded or _fold_accent(name) in excluded:
+            continue
+        votes[name].add(page)
+        uid0.setdefault(name, uid)
+    ok = [n for n, ps in votes.items() if len(ps) >= 2]
+    if not ok:
+        return None
+    winner = max(ok, key=lambda n: (len(votes[n]), -min(votes[n])))
+    if res["journal_en"]["value"] is None:
+        res["journal_en"] = {"value": winner, "uid": uid0.get(winner),
+                             "confidence": {"level": "mid",
+                                            "source": "layoutx_cross_page_masthead"}}
+    # 已有英名候选时只在不冲突的前提下回填主刊名, 避免制造双语字段互相矛盾。
+    if res["journal"]["value"] is None and _fold(res["journal_en"]["value"] or "") in (
+            "", _fold(winner)):
+        res["journal"] = {"value": winner, "uid": uid0.get(winner),
+                          "confidence": {"level": "mid",
+                                         "source": "layoutx_cross_page_masthead"}}
+    return winner
+
+
+def extract(source, n_pages, excluded_folds, lang=None, header_uids=None):
     """核心抽取(纯函数, selftest 直接喂构造行)。
     source: [(page, uid, line)]; excluded_folds: 本篇标题/作者的折叠集合(守卫);
     n_pages: 物理页数。返回结果 dict(含 audit 段)。
     lang(2026-11-20 俄葡法适配): 'ru'/'pt'/'fr' 时行首剥 ** 残留, 且 _jname_from_line
-    落空后走 _latin_jname 刊名形态(NLM 缩写/全大写西里尔刊头/双语斜杠/Revue de…)。"""
+    落空后走 _latin_jname 刊名形态(NLM 缩写/全大写西里尔刊头/双语斜杠/Revue de…)。
+    header_uids(1124-F4): 结构页眉/页脚块 uid 集合; 只有这些行才启用省'제'的裸 N권
+    与刊名前缀兜底, 防止正文编号/题录行被当刊期证据。"""
     journal, journal_en = {}, {}
     year, year_strong = {}, {}      # year_strong: DOI/ISSN 行上的年份(出版社自带, 优先)
     vol_kwan, vol_vol, vol_jip, issue, pages_pp, pages_bare = {}, {}, {}, {}, {}, {}
@@ -443,10 +558,47 @@ def extract(source, n_pages, excluded_folds, lang=None):
             s = re.sub(r"\*+", "", s).strip()
             s = re.sub(r"^©(?=\s*(?:Revista|Revue|Jornal))", "", s, flags=re.I).strip()
             got = None if ("©" in s or u"droits réservés" in s.lower()) else _latin_jname(s, lang)
+            # 2026-12-02 收敛轮(T02): 拉丁文献第二遍输入 —— 纯英文刊名全名
+            # ('Journal of Real Estate Analysis' / 'Brain, Digital, & Learning' / 韩英混排),
+            # _latin_jname 只认 NLM 缩写和全大写, 全落空; 韩刊专用的 _jname_from_line 反而能认。
+            # 只填空不覆盖: 本分支仅在 got 为空时补读, 不改写 _latin_jname 已有结论。
+            # 误报边界: 带数字的整行('July 2025, Vol…')会被 _jname_from_line 从行首截出
+            # 月份/LaTeX 残片(1124 6 篇实证); 但 'Brain, Digital, & Learning 2020, Vol…'
+            # 的截取结果本身是干净刊名。所以允许喂带数字行, 但对**结果**做形态守卫:
+            # ① 至少 2 个词或含韩文, ② 非纯月份/LaTeX 残片, ③ 非纯功能词。
+            if got is None and "©" not in s and u"droits réservés" not in s.lower():
+                _fb = _jname_from_line(s)
+                if _fb:
+                    _v = _fb[0] or _fb[1] or ""
+                    _months = {"january", "february", "march", "april", "may", "june", "july",
+                               "august", "september", "october", "november", "december",
+                               "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "oct",
+                               "nov", "dec"}
+                    # 论文标题式起首词(该刊把英文题名印作 running head, 1124 13608501 实证)
+                    _article_head = re.match(
+                        r"(?i)^(?:research on|analysis of|a study of|effects of|"
+                        r"the effects of|exploring|developing|improvement plan)\b", _v)
+                    _bad = (re.search(r"[\\$]", _v) or _v.lower() in _months
+                            or len(_v.split()) < 2 and not re.search(u"[가-힣]", _v)
+                            or _fold(_v) in excluded_folds or _article_head)
+                    # 带数字的整行要靠跨页重复排除论文标题/图注('Big Hit'、'Figure 5 …')。
+                    # 同值在页眉/页脚出现≥2 页才采纳; 单行原样(无数字)仍直接放行。
+                    if re.search(r"\d", s):
+                        _pages = {p for p, _u, line in source if _fold(line) == _fold(s)}
+                        if len(_pages) < 2:
+                            _bad = True
+                    if not _bad:
+                        got = _fb
         else:
             got = None if ("©" in s or u"droits réservés" in s.lower()) else _jname_from_line(s)
+        if got is None and header_uids is not None and uid in header_uids \
+                and "©" not in s and u"droits réservés" not in s.lower():
+            # 1124-F4: 只填空不覆盖既有 _latin_jname/_jname_from_line 结论。
+            got = _header_journal_prefix(s)
         if got:
             ko, en = got
+            ko = None if ko and _JOURNAL_NOISE.fullmatch(ko.strip()) else ko
+            en = None if en and _JOURNAL_NOISE.fullmatch(en.strip()) else en
             if ko and _fold(ko) not in excluded_folds \
                     and _fold_accent(ko) not in excluded_folds \
                     and 2 <= len(_fold(ko)) <= (80 if lang in ("ru", "pt", "fr", "en") else 50):
@@ -472,6 +624,13 @@ def extract(source, n_pages, excluded_folds, lang=None):
         # 卷(三组)/期(통권 旁路)
         for m in _KWAN.finditer(s):
             _add(vol_kwan, int(m.group(1)), page, uid)
+        if header_uids is not None and uid in header_uids:
+            for m in _KWAN_BARE.finditer(s):
+                if "제" in s[max(0, m.start() - 3):m.start()]:
+                    continue                     # 제9권/제 9권 已由 _KWAN 收, 不重复
+                v = int(m.group(1))
+                if 1 <= v <= 999:
+                    _add(vol_kwan, v, page, uid)
         for m in _JIP.finditer(s):
             v = int(m.group(1))
             _add(vol_jip, v, page, uid)
@@ -817,6 +976,10 @@ def _pubdate_fn_year(pdata):
 
 def _apply_running_journal(res, source, excluded):
     current = res["journal"]["value"]
+    if current and _JOURNAL_NOISE.fullmatch(str(current).strip()):
+        res["journal"] = {"value": None, "uid": None,
+                          "confidence": {"level": "low", "source": "regex"}}
+        current = None
     if current is not None and not re.search(r"^\W*\d+\)|^[\[<`]|등$|그림", str(current)):
         return False
     votes = collections.defaultdict(set)
@@ -831,6 +994,8 @@ def _apply_running_journal(res, source, excluded):
         folded = _fold(s)
         if not (4 <= len(folded) <= 50) or re.search(r"\d|`|www\.", s):
             continue
+        if _JOURNAL_NOISE.match(s.strip()):
+            continue   # OPEN ACCESS/©/Fig./Table 等版式标贴跨页重复也不是刊名
         if re.search(r"\\[A-Za-z]+\{", s):   # LaTeX 残片不当刊名 (2000년대 스캔본 수식 OCR \end{bmatrix} 当选 실증, KCI_FI001536751_2000)
             continue
         if re.search(u"[<>\u3008\u3009\u3010\u3011\u2460-\u2473\u005b\u005d]", s):
@@ -946,6 +1111,33 @@ def _apply_doi_series(res, source):
         for key, value in values:
             res[key] = {"value": value, "uid": None,
                         "confidence": {"level": "high", "source": "doi"}}
+        return True
+    return False
+
+
+_NLM_VI = re.compile(r"(?<!\d)((?:19|20)\d{2})\s*;\s*(\d{1,3})\s*\(\s*(\d{1,3})\s*\)"
+                     r"\s*:\s*(\d+)\s*-\s*(\d+)")
+
+
+def _apply_nlm_vi(res, source):
+    """NLM 页眉卷期行 'YYYY;V(I):P-P' → 卷/期(只填空不覆盖)。
+
+    2026-12-02 收敛轮(T05): 1124 工作区 82 篇 Pediatric Emergency Medicine Journal
+    的页眉统一印 'Pediatr Emerg Med J 2025;12(4):155-163', 但既有判据只从该行取刊名,
+    卷/期落空。页码区间由 pages 判据另行处理, 这里只补 volume/issue。
+    误报边界: 必须整行含完整 '年;卷(期):起-止', 且年/卷/期在合理值域。
+    """
+    for _page, _uid, line in source:
+        m = _NLM_VI.search(line)
+        if not m:
+            continue
+        year, volume, issue_no = (int(m.group(i)) for i in (1, 2, 3))
+        if year not in YEAR_OK or not (1 <= volume <= 200) or not (1 <= issue_no <= 24):
+            continue
+        for key, value in (("volume", volume), ("issue", issue_no), ("year", year)):
+            if res[key]["value"] is None:
+                res[key] = {"value": value, "uid": None,
+                            "confidence": {"level": "high", "source": "nlm_running_head"}}
         return True
     return False
 
@@ -1099,6 +1291,49 @@ def _apply_latin_running_journal(res, pdata, pages, excluded):
         winner = max(accepted, key=counts.get)
         res["journal"] = {"value": display[winner], "uid": None,
                           "confidence": {"level": "mid", "source": "running_head_latin"}}
+    # 2026-12-02 收敛轮(T01): Title Case 多词刊名 running head。
+    # 触发器: 页眉/页脚行, 首字母大写的词≥2(允许 of/the/and 等功能词小写), 含刊名信号词,
+    #         跨页重复≥2 页。JES 'Journal of Endocrine Surgery' / 不动产刊 59 篇实证:
+    #         旧判据只认全大写或小写单词, 这类整行漏抽(1124 126 篇实证)。
+    # 动作: 只填空, 不覆盖已有值。
+    # 误报边界: 只认强刊名信号(journal/review/annals/bulletin/proceedings/archives/acta),
+    #         排除 URL/DOI/@/ISSN/数字行、与本篇标题或作者折叠重合的标题行
+    #         (1124 15 篇论文标题跨页重复被误当刊名, 如 '…Science Classes');
+    #         长度 8..80, 词数 3..10。弱词(sci/research/tech/neuro)不够。
+    tc = collections.defaultdict(set)
+    tc_display = {}
+    # 强刊名信号: 只认 journal/review/annals/bulletin/proceedings/archives/acta。
+    # 弱词(sci/research/tech/neuro 等)会把论文标题误当刊名(1124 15 篇实证,
+    # 如 'The Effects of Using Smart Devices in Student-Participatory Science Classes')。
+    tc_signal = re.compile(r"(?i)\b(?:journal|review|annals|bulletin|proceedings|archives|acta)\b")
+    _FUNC = {"of", "the", "and", "for", "in", "on", "at", "to", "by", "as", "a", "an",
+             "&", "de", "da", "do", "di", "et", "with", "from"}
+    for page in pages:
+        for unit in pdata[page]["unified"]:
+            if unit["type"] not in ("Page-footer", "Page-header"):
+                continue
+            for line in re.split(r"[\n|]", unit.get("main_text") or ""):
+                name = line.strip(" \t.,;·、")
+                if not name or "." in name or re.search(r"(?i)https?://|doi|www\.|@|issn|\d", name):
+                    continue
+                folded = _fold(name)
+                if not (8 <= len(folded) <= 80) or folded in excluded \
+                        or _fold_accent(name) in excluded:
+                    continue
+                words = name.split()
+                if not (3 <= len(words) <= 10) or not tc_signal.search(name):
+                    continue
+                if sum(1 for w in words if re.match(r"^[A-ZÀ-Ú]", w)) < 2:
+                    continue
+                if all((not re.match(r"^[A-ZÀ-Ú]", w)) or w.lower() in _FUNC for w in words):
+                    continue
+                tc[folded].add(page)
+                tc_display.setdefault(folded, name)
+    tc_ok = [k for k, v in tc.items() if len(v) >= 2]
+    if tc_ok and res["journal"]["value"] is None:
+        winner = max(tc_ok, key=lambda k: (len(tc[k]), -min(tc[k])))
+        res["journal"] = {"value": tc_display[winner], "uid": None,
+                          "confidence": {"level": "mid", "source": "running_head_titlecase"}}
 
 
 def issue_doc(doc, out_root):
@@ -1112,6 +1347,7 @@ def issue_doc(doc, out_root):
     meta = json.load(io.open(meta_fp, encoding="utf-8"))
     pages, pdata = read_unified(udir)
     source = []
+    header_uids = set()   # 1124-F4: 结构页眉/页脚块, 裸 N권 与刊名前缀兜底只在这里生效
     page_values = {}
     last_body = None      # 最后一个有正文块(非页眉/页脚/页码)的物理页, 供页码推断封顶
     for p in pages:
@@ -1143,6 +1379,8 @@ def issue_doc(doc, out_root):
         page_values[p] = got
         for u in j["unified"]:
             t = u["main_text"] or ""
+            if u["type"] in ("Page-header", "Page-footer"):
+                header_uids.add(u["uid"])
             if (p <= 1 and (u["type"] in STRUCT_TYPES or (p == 0 and u["box"][1] < 0.12 * j["h"]))) \
                     or (p == 0 and _front_biblio_text(t)) \
                     or (p > 1 and len(_fold(t)) <= 100 and _LATE_MAST.search(t)) \
@@ -1152,6 +1390,12 @@ def issue_doc(doc, out_root):
                 for ln in t.split("\n"):
                     if ln.strip():
                         source.append((p, u["uid"], ln.strip()))
+    # 勘误/更正页的当期页眉属于"出版位置", 不是被更正论文本身的卷期证据
+    # (13623713 实证: 页眉 10권 1호, 正文引用的是 9권 3호)。这类篇整篇关掉 F4 兜底。
+    if header_uids and any(re.search(u"정오표|정정\\s*(?:기사|사항)|erratum|corrigendum|correction",
+                                     u.get("main_text") or "", re.I)
+                           for u in ((pdata[0]["unified"] if 0 in pdata else []))):
+        header_uids = set()
     excluded = set()
     for k in ("title", "title_en"):
         v = (meta.get(k) or {}).get("value")
@@ -1163,7 +1407,7 @@ def issue_doc(doc, out_root):
     excluded |= {_fold_accent(x) for x in list(excluded)}   # 2026-11-20 口音折叠双形态守卫
     _j0 = pdata[0] if 0 in pdata else None
     _lang = _langid.classify_page(_j0) if _j0 else None
-    res = extract(source, len(pages), excluded, lang=_lang)
+    res = extract(source, len(pages), excluded, lang=_lang, header_uids=header_uids)
     _ladder_hit = _apply_year_ladder(res, source, pdata)
     pubdate_fn_hit = None
     if _ladder_hit and _ladder_hit.startswith("pub_date_fn"):
@@ -1804,16 +2048,56 @@ def _selftest():
                                           u"디지털문화아카이브지")
             and not _should_registry_override({"value": u"ESP Review", "confidence": {"source": "regex"}},
                                                u"디지털문화아카이브지"))
+    # 44) Title Case 多词刊名跨页 running head(2026-12-02 T01):
+    #     正例 JES 两页重复; 反例一 论文标题跨页重复(excluded 守卫);
+    #     反例二 单行只出现一次(不达跨页阈值); 反例三 已有值不许覆盖。
+    _jname = "Journal of Endocrine Surgery"
+    _pdata = {p: {"unified": [{"type": "Page-header", "main_text": _jname, "uid": "u%d" % p,
+                               "box": [0, 0, 100, 20]}]} for p in (0, 1, 2)}
+    _res = {"journal": {"value": None}, "journal_en": {"value": None}}
+    _apply_latin_running_journal(_res, _pdata, (0, 1, 2), set())
+    _r_one = {"journal": {"value": None}, "journal_en": {"value": None}}
+    _apply_latin_running_journal(_r_one, {0: _pdata[0]}, (0,), set())
+    _r_title = {"journal": {"value": None}, "journal_en": {"value": None}}
+    _apply_latin_running_journal(_r_title, _pdata, (0, 1, 2), {_fold(_jname)})
+    _r_keep = {"journal": {"value": "Existing Journal"}, "journal_en": {"value": None}}
+    _apply_latin_running_journal(_r_keep, _pdata, (0, 1, 2), set())
+    _weak = "The Effects of Using Smart Devices in Student-Participatory Science Classes"
+    _weak_pd = {p: {"unified": [{"type": "Page-header", "main_text": _weak,
+                                 "uid": "w%d" % p, "box": [0, 0, 100, 20]}]}
+                for p in (0, 1)}
+    _r_weak = {"journal": {"value": None}, "journal_en": {"value": None}}
+    _apply_latin_running_journal(_r_weak, _weak_pd, (0, 1), set())
+    ok44 = (_res["journal"]["value"] == _jname
+            and _res["journal"]["confidence"]["source"] == "running_head_titlecase"
+            and _r_one["journal"]["value"] is None
+            and _r_title["journal"]["value"] is None
+            and _r_weak["journal"]["value"] is None
+            and _r_keep["journal"]["value"] == "Existing Journal")
+    # 45) 拉丁文献双读(2026-12-02 T02): lang=en 下 _latin_jname 落空的纯英文刊名全名
+    #     应经 _jname_from_line 补读, 且回退进 journal 主字段(QC 只认主字段)。
+    _en_src = [(0, "e0", "Journal of Real Estate Analysis"),
+               (2, "e2", "Journal of Real Estate Analysis Vol.9, No.2 (July 2023)")]
+    ok45 = extract(_en_src, 3, set(), lang="en")["journal"]["value"] == "Journal of Real Estate Analysis" \
+        and extract(_en_src, 3, set(), lang="en")["journal_en"]["value"] == "Journal of Real Estate Analysis"
+    # 46) NLM 页眉卷期(2026-12-02 T05): 'YYYY;V(I):P-P' 补卷/期/年, 只填空不覆盖。
+    _r_nlm = {"volume": {"value": None}, "issue": {"value": None}, "year": {"value": None}}
+    ok46 = _apply_nlm_vi(_r_nlm, [(0, None, "Pediatr Emerg Med J 2025;12(4):155-163")]) \
+        and _r_nlm["volume"]["value"] == 12 and _r_nlm["issue"]["value"] == 4 \
+        and _r_nlm["year"]["value"] == 2025 \
+        and _apply_nlm_vi({"volume": {"value": 9}, "issue": {"value": 2},
+                           "year": {"value": 2020}},
+                          [(0, None, "J 2025;12(4):155-163")]) is True
     for i, ok in enumerate((ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11, ok12, ok13,
                             ok14, ok15, ok16, ok17, ok18, ok19, ok19b, ok20, ok21, ok22, ok23, ok24, ok25, ok26,
                             ok27, ok28, ok29, ok30, ok31, ok32, ok33, ok34, ok35, ok36, ok37, ok38, ok39,
-                            ok41, ok42, ok43), 1):
+                            ok41, ok42, ok43, ok44, ok45, ok46), 1):
         if ok:
             n_ok += 1
         else:
             print("FAIL [issue case %d]" % i)
-    print("issue selftest: %d/43 PASS" % n_ok)
-    return n_ok == 43
+    print("issue selftest: %d/46 PASS" % n_ok)
+    return n_ok == 46
 
 
 if __name__ == "__main__":

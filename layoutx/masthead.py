@@ -160,14 +160,8 @@ def _channel_regions(doc_dir):
     return rows
 
 
-def _strong_en_masthead(source, pdata, pages, excluded, lang):
-    """主刊名缺失时的强英文刊头兜底。
-
-    只认页顶/页底结构块内、带 Vol./No. 卷期边界的英文刊名前缀；正文自引与书目行
-    不在可信 uid 集里，不能独立当本刊刊头。返回 (刊名, uid, level) 或 None。
-    """
-    if lang != "en":
-        return None
+def _header_uids(pdata, pages):
+    """页顶/页底结构块 uid: 只有这里的行才算运行刊头证据。"""
     reliable = set()
     for p in pages:
         page = pdata[p]
@@ -177,6 +171,18 @@ def _strong_en_masthead(source, pdata, pages, excluded, lang):
             if typ in ("Page-header", "Page-footer") or (
                     p > 0 and (y3 < .10 * page["h"] or y1 > .90 * page["h"])):
                 reliable.add(u["uid"])
+    return reliable
+
+
+def _strong_en_masthead(source, pdata, pages, excluded, lang):
+    """主刊名缺失时的强英文刊头兜底。
+
+    只认页顶/页底结构块内、带 Vol./No. 卷期边界的英文刊名前缀；正文自引与书目行
+    不在可信 uid 集里，不能独立当本刊刊头。返回 (刊名, uid, level) 或 None。
+    """
+    if lang != "en":
+        return None
+    reliable = _header_uids(pdata, pages)
     votes = {}
     for page, uid, line in source:
         if uid not in reliable or re.search(u"[가-힣]", line):
@@ -209,6 +215,136 @@ def _strong_en_masthead(source, pdata, pages, excluded, lang):
     return winner, rows[0][1], ("high" if len(seen) >= 2 else "mid")
 
 
+def _title_key(value):
+    return re.sub(r"[^\w]+", "", value.casefold())
+
+
+def _correct_journal_name_boundary(result, rows):
+    """Resolve a glued publisher or a split English name with a second printed header."""
+    current = result["journal"]
+    english = result["journal_en"]
+    for page, uid, kind, line in rows:
+        if uid != current["uid"] or kind not in ("Page-header", "Text"):
+            continue
+        boundary = grammar._BOUNDARY.search(line)
+        if not boundary:
+            continue
+        printed = grammar._clean_jname(line[:boundary.start()])
+        printed = re.sub(r"[\s,]+(?:19|20)\d{2}$", "", printed).strip()
+        for other_page, other_uid, other_kind, other_line in rows:
+            if other_page == page or other_kind != "Page-header" or not grammar._BOUNDARY.search(other_line):
+                continue
+            volume_issue = re.search(r"\s+(?:제\s*)?\d{1,4}\s*권\s+(?:제\s*)?\d{1,4}\s*호", other_line)
+            parsed = grammar._jname_from_line(other_line)
+            korean = (grammar._clean_jname(other_line[:volume_issue.start()]) if volume_issue
+                      else parsed[0] if parsed else None)
+            if not korean or not re.search(r"[가-힣]", korean):
+                continue
+            head, name = _title_key(printed), _title_key(korean)
+            if (head == _title_key(current["value"]) and head.endswith(name)
+                    and re.search(r"(?:학회|협회|학술원|연구원|연구소)$", head[:-len(name)])):
+                result["journal"] = {"value": korean, "uid": other_uid,
+                                     "confidence": {"level": "high", "source": "layoutx_printed_masthead"}}
+                return True
+
+            # Keep case as printed in the masthead. Lowercase surname-like words can be part of a title.
+            mixed = re.fullmatch(r"(.+?)\s+((?:The\s+)?(?:Journal|Review)\s+of\s+[A-Za-z][A-Za-z '\-]+)", printed)
+            if not mixed or _title_key(mixed[1]) != name or not grammar._is_journal_fragment(english["value"]):
+                continue
+            tail = re.sub(r"^(?:The\s+)?(?:Journal|Review)\s+of\s+", "", mixed[2])
+            if _title_key(current["value"]) != name + _title_key(tail):
+                continue
+            result["journal"] = {"value": korean, "uid": other_uid,
+                                 "confidence": {"level": "high", "source": "layoutx_printed_masthead"}}
+            result["journal_en"] = {"value": mixed[2], "uid": uid,
+                                    "confidence": {"level": "high", "source": "layoutx_printed_masthead"}}
+            return True
+    return False
+
+
+def _correct_printed_journal(result, pdata, pages, meta):
+    """Prefer independently printed mastheads over article headers and note text."""
+    current = result["journal"]
+    name = current["value"]
+    if not name:
+        return
+
+    rows = [(page, unit["uid"], unit["type"], line.strip())
+            for page in pages for unit in pdata[page]["unified"]
+            if unit["type"] in ("Page-header", "Page-footer", "Page-number")
+            for line in (unit.get("main_text") or "").splitlines() if line.strip()]
+    if not rows:
+        return
+    if current["uid"]:
+        # A masthead marked as Text can corroborate a second, explicitly marked page header.
+        title_rows = [(0, unit["uid"], "Text", line.strip())
+                      for unit in pdata[0]["unified"]
+                      if unit["uid"] == current["uid"] and unit["type"] == "Text"
+                      and unit.get("box") and unit["box"][1] < .20 * pdata[0]["h"]
+                      for line in (unit.get("main_text") or "").splitlines()
+                      if grammar._VOLEN.search(line) and grammar._NOEN.search(line)]
+        if _correct_journal_name_boundary(result, rows + title_rows):
+            return
+
+    # English aliases may be printed beside the Korean primary name in the folio.
+    pair = re.fullmatch(r"(.+?)\s+[·•]\s+([A-Za-z][A-Za-z ,&’'\-]+)", name)
+    if pair and re.search(r"[가-힣]", pair[1]) and len(pair[2].split()) >= 2:
+        printed = next((uid for page, uid, kind, line in rows
+                        if page == 0 and kind == "Page-header" and _title_key(line) == _title_key(pair[1])), None)
+        if printed and any(_title_key(name) in _title_key(line) for _, _, _, line in rows):
+            result["journal"] = {"value": pair[1], "uid": printed,
+                                 "confidence": {"level": "high", "source": "layoutx_printed_masthead"}}
+            if not result["journal_en"]["value"]:
+                result["journal_en"] = {"value": pair[2], "uid": current["uid"],
+                                        "confidence": {"level": "mid", "source": "layoutx_printed_masthead"}}
+            return
+
+    key = _title_key(name)
+    title_keys = [_title_key((meta.get(field) or {}).get("value") or "")
+                  for field in ("title", "title_en")]
+    title_with_byline = any(uid == current["uid"] and "/" in line and key in _title_key(line)
+                            for _, uid, _, line in rows)
+    is_article_header = any(
+        (len(key) >= 12 and len(title) >= 12 and grammar._gdice(key, title[:len(key)]) >= .88)
+        or (title_with_byline and len(key) >= 4 and key in title)
+        for title in title_keys)
+    is_note = any(
+        uid == current["uid"] and kind == "Page-footer"
+        and re.search(r"^\d{1,3}\s+.+?\bpp?\.\s*\d+[-–~]\d+\s+\S", line, re.I)
+        for _, uid, kind, line in rows)
+    if not (is_article_header or is_note):
+        return
+
+    votes = {}
+    for page, uid, kind, line in rows:
+        parsed = grammar._jname_from_line(line)
+        if parsed and grammar._BOUNDARY.search(line):
+            label = parsed[0] or parsed[1]
+            weight = 2
+        elif kind == "Page-header" and re.fullmatch(r"[가-힣\s·]{4,35}", line):
+            label, weight = line, 1
+        else:
+            continue
+        ck = _title_key(label or "")
+        if not ck or ck == key or any(ck in title for title in title_keys if len(title) > 7):
+            continue
+        if grammar._JOURNAL_NOISE.fullmatch(label):
+            continue
+        votes.setdefault(label, []).append((page, uid, weight))
+    ranked = []
+    for label, evidence in votes.items():
+        first = min(evidence)
+        support = len({page for page, _, _ in evidence})
+        weight = max(w for _, _, w in evidence)
+        if (weight == 2 and (first[0] <= 1 or support >= 2)) or (first[0] == 0 and support >= 2):
+            ranked.append(((weight, support), label, first[1]))
+    ranked.sort(reverse=True)
+    if ranked and (len(ranked) == 1 or ranked[0][0] != ranked[1][0]):
+        _, label, uid = ranked[0]
+        result["journal"] = {"value": label, "uid": uid,
+                             "confidence": {"level": "high", "source": "layoutx_printed_masthead"}}
+
+
 def extract_masthead(doc, out_root, *, issue_root=None):
     doc_dir = os.path.join(out_root, doc)
     pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
@@ -238,6 +374,23 @@ def extract_masthead(doc, out_root, *, issue_root=None):
                 result["journal"] = {"value": name, "uid": uid,
                                      "confidence": {"level": level,
                                                     "source": "layoutx_en_masthead"}}
+    # JX-02: 页眉/页脚块内"刊名 vol./N권 …"整行过长时只把刊名前段喂回判据。
+    if result["journal_en"]["value"] is None:
+        header_ids = _header_uids(pdata, pages)
+        for page, uid, line in source:
+            if uid not in header_ids or not line.strip():
+                continue
+            got = grammar._header_journal_prefix(line)
+            if not (got and got[1] and _fold(got[1]) not in excluded):
+                continue
+            if re.search(u"[가-힣]", got[1]) or len(_fold(got[1])) < 8:
+                continue
+            result["journal_en"] = {"value": got[1], "uid": uid,
+                                    "confidence": {"level": "mid",
+                                                   "source": "layoutx_header_prefix"}}
+            break
+    # JX-02: 跨页重复且带卷期/页码/ISSN/DOI 证据的完整刊名, 只填空不覆盖。
+    grammar._apply_cross_page_masthead(result, source, excluded)
     # T22/D09: 真实英文刊头（grammar 锚点或强英文刊头兜底）已写进 journal 时，
     # 用同一已核证据补空 journal_en。纯本地语刊名不复制成英刊名。
     if (result["journal_en"]["value"] is None
@@ -297,6 +450,7 @@ def extract_masthead(doc, out_root, *, issue_root=None):
     else:
         grammar._apply_running_journal(result, full_source, excluded)
     grammar._apply_doi_series(result, full_source)
+    grammar._apply_nlm_vi(result, source)   # 2026-12-02 T05: 页眉 NLM 'YYYY;V(I):P-P' 补卷期
     registry_journal = grammar._apply_journal_registry(result, source)
     grammar._latin_biblio_overrides(result, source, lang)
 
@@ -310,15 +464,28 @@ def extract_masthead(doc, out_root, *, issue_root=None):
             result["issue"] = {"value": None, "uid": None,
                                "confidence": {"level": "low", "source": "layoutx_duplicate_volume"}}
     sibling = None
+    inherit_year = None
     if issue_root is not None:
-        sibling = grammar._apply_sibling_issue(result, lambda: grammar.jreg.issue_ledger(issue_root),
-                                               exclude_doc=doc)
+        _ledger = lambda: grammar.jreg.issue_ledger(issue_root)
+        sibling = grammar._apply_sibling_issue(result, _ledger, exclude_doc=doc)
+        # 2026-12-02 收敛轮(T04): 同刊同卷唯一年份回填(只填空, 冲突/无佐证不填)
+        if result["year"]["value"] is None:
+            _y = grammar.jreg.year_by_volume(result["journal"]["value"],
+                                             result["volume"]["value"], _ledger())
+            if _y is not None:
+                result["year"] = {"value": _y, "uid": None,
+                                  "confidence": {"level": "mid", "source": "sibling_year"}}
+                inherit_year = _y
+    if result["journal"]["confidence"]["source"] != "doi_registry":
+        _correct_printed_journal(result, pdata, pages, meta)
     audit = result.pop("_audit", {})
     result.pop("_internal", None)
     if registry_journal:
         audit["journal_registry"] = registry_journal
     if sibling:
         audit["issue_sibling_inherit"] = dict(zip(("year", "volume", "issue"), sibling))
+    if inherit_year:
+        audit["year_sibling_inherit"] = inherit_year
     audit["layout_candidate_count"] = len(source)
     if derived:
         audit["layout_page_series"] = {"first": derived[0], "last": derived[1],

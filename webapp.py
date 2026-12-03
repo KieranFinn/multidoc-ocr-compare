@@ -10,11 +10,13 @@ from urllib.parse import unquote
 
 import archive
 from docid import doc_of
+from workspaces import entity_root
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+STATIC = os.path.join(ROOT, "web", "static")
 UP = os.path.join(ROOT, "uploads")
 OUT = os.path.join(ROOT, "out")
-OUT_LLM_TRIAL = os.path.join(ROOT, "out_llm_trial")   # 批次4d: LLM 真调/对比数据隔离目录(可整删重建, 不进 out/ 基线)
+TRIAL_ROOT = entity_root(OUT)
 os.makedirs(UP, exist_ok=True)
 JOBS = {}          # job_id -> {state, log[], doc, err}
 JOB_LOCK = threading.Lock()
@@ -400,12 +402,12 @@ class H(BaseHTTPRequestHandler):
         if self.path in ("/", "/index.html"):
             return self._send(200, PAGE)
         if self.path.startswith("/app.js"):
-            fp = os.path.join(ROOT, "app.js")
+            fp = os.path.join(STATIC, "app.js")
             if os.path.isfile(fp):
                 return self._send(200, io.open(fp, "rb").read(), "text/javascript; charset=utf-8")
             return self._send(404, "not found")
         if self.path.startswith("/dashboard.css"):
-            fp = os.path.join(ROOT, "dashboard.css")
+            fp = os.path.join(STATIC, "dashboard.css")
             if os.path.isfile(fp):
                 return self._send(200, io.open(fp, "rb").read(), "text/css; charset=utf-8")
             return self._send(404, "not found")
@@ -426,8 +428,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({s: _load_cfg().get(s, {}) for s in API_SECTIONS}, ensure_ascii=False), "application/json")
         if self.path.startswith("/trial/"):   # NER 审计页等 trial 产物(static, 同 /out/ 越界守卫)
             rel = unquote(self.path[len("/trial/"):].split("?")[0])
-            fp = os.path.abspath(os.path.join(OUT_LLM_TRIAL, rel.lstrip("/").replace("/", os.sep)))
-            if not (fp == OUT_LLM_TRIAL or fp.startswith(OUT_LLM_TRIAL + os.sep)):
+            fp = os.path.abspath(os.path.join(TRIAL_ROOT, rel.lstrip("/").replace("/", os.sep)))
+            if not (fp == TRIAL_ROOT or fp.startswith(TRIAL_ROOT + os.sep)):
                 return self._send(403, "forbidden")
             if os.path.isfile(fp):
                 ext = os.path.splitext(fp)[1].lower()
@@ -444,30 +446,6 @@ class H(BaseHTTPRequestHandler):
             return self._send(404, "not found")
         self._send(404, "not found")
     def do_POST(self):
-        if self.path.startswith("/api/choice"):
-            n = int(self.headers.get("Content-Length", 0))
-            if n <= 0 or n > 64 * 1024:
-                return self._send(413, "bad request")
-            try:
-                q = re.search(r"doc=([^&]+)", self.path)
-                doc = unquote(q.group(1)) if q else ""
-                doc = re.sub(r"[^\w\-.一-鿿]+", "_", doc)   # 白名单过滤, 同 /upload 口径
-                body = json.loads(self.rfile.read(n).decode("utf-8"))
-                choices = body.get("choices") or []
-                if not isinstance(choices, list):
-                    raise ValueError("choices 必须是数组")
-                ddir = os.path.abspath(os.path.join(OUT_LLM_TRIAL, doc))
-                if not (ddir == OUT_LLM_TRIAL or ddir.startswith(OUT_LLM_TRIAL + os.sep)):
-                    return self._send(403, "forbidden")
-                os.makedirs(ddir, exist_ok=True)
-                payload = {"doc": doc, "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                           "choices": choices}
-                with io.open(os.path.join(ddir, "_choice.json"), "w", encoding="utf-8") as f:
-                    f.write(json.dumps(payload, ensure_ascii=False, indent=1))
-                return self._send(200, json.dumps({"ok": 1}, ensure_ascii=False), "application/json")
-            except Exception as e:
-                return self._send(400, json.dumps({"ok": 0, "err": str(e)}, ensure_ascii=False),
-                                  "application/json")
         if self.path.startswith("/api/retry"):
             q = re.search(r"doc=([^&]+)", self.path)
             chm = re.search(r"ch=(mineru|dots|paddle)", self.path)

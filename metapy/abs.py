@@ -23,6 +23,25 @@ _ABS_STOP = re.compile(u"^(?:참고\\s*문헌|Reference|References|Bibliography|
                        u"I{1,3}\\.|^\\d+\\.\\s)", re.I)
 
 
+# OD-04: 尾页无头英文摘要兜底时, 声明/披露小节不是题名也不是摘要正文。
+# 只认短标题整行形态, 摘要正文句中出现同名词不受影响。
+_TAIL_DECL_HEAD = re.compile(
+    r"(?i)^\s*[\[【]?\s*"
+    r"(?:conflicts?\s+of\s+interests?|competing\s+interests?|"
+    r"(?:declaration|statement)s?\s+of\s+(?:competing\s+)?interests?|"
+    r"funding(?:\s+(?:sources?|information|statement))?|"
+    r"authors?['’]?\s+contributions?|orcid\b|"
+    r"acknowledg\w*|ethical\s+(?:approval|considerations?)|"
+    r"ethics\s+approval|informed\s+consent|data\s+availability|"
+    r"consent\s+for\s+publication|disclosures?(?:\s+of\s+interests?)?)"
+    r"\s*[\]】]?\s*[:：.]?\s*$")
+
+
+def _is_tail_decl_block(u):
+    first = next((x.strip() for x in (u.get("main_text") or "").splitlines() if x.strip()), "")
+    return bool(_TAIL_DECL_HEAD.match(first))
+
+
 _LATIN_ABS = re.compile(u"(?i)^[*#\\s]*(Résumé|Resumo|Аннотация|Abstract)\\b[.\\-—:：*]*\\s*(.*)$")
 _LATIN_KW = re.compile(u"(?i)^[*#\\s]*(Mots[- ]cl[ée]s|Palavras[-–]chave|Ключевые\\s+слова|"
                        u"Key[-\\s]*words?|Descritores)\\b[.\\-—:：]*\\s*(.*)$")
@@ -582,7 +601,9 @@ def abstract_doc(doc, out_root):
                 if stop:
                     break
             txt = chr(10).join(l for l in lines if l).strip()
-            if txt:
+            # OD-04: 这条无头分支只收英文摘要; 韩文正文不得借它进入 abstract_en
+            # (13645508 的学会沿革正文曾被误收)。与其他英文兜底维持同一语种上限。
+            if txt and _hangul_ratio(txt) < 0.2:
                 res["abstract_en"] = {"value": txt, "page": 1, "box": blk["box"],
                                       "from_tail": False,
                                       "confidence": {"level": "mid",
@@ -599,7 +620,8 @@ def abstract_doc(doc, out_root):
                     and len(_fold(u["main_text"] or "")) >= 15
                     and _hangul_ratio(u["main_text"] or "") < 0.2
                     and not HEAD_EXCLUDE.match((u["main_text"] or "").strip())
-                    and not KW_LINE.match((u["main_text"] or "").strip())]
+                    and not KW_LINE.match((u["main_text"] or "").strip())
+                    and not _is_tail_decl_block(u)]
             got = None
             for hb in cand:
                 lines, uids, started, stop = [], [hb["uid"]], False, False
@@ -613,6 +635,11 @@ def abstract_doc(doc, out_root):
                             continue
                         if q == p and u["box"][1] < hb["box"][3] - 4:
                             continue
+                        if u["uid"] != hb["uid"] and _is_tail_decl_block(u):
+                            # 声明小节是新章节: 已收正文在此截止, 尚未开始则整块跳过。
+                            if started:
+                                stop = True
+                            break
                         for ln in (u["main_text"] or "").split("\n"):
                             s = ln.strip()
                             if not s:
@@ -639,7 +666,9 @@ def abstract_doc(doc, out_root):
                             lines = lines[_i0:]
                         break
                 txt = "\n".join(lines).strip()
-                if started and len(_fold(txt)) >= 120:
+                # OD-04: 题名头是英文不代表正文是英文摘要; 韩文正文不得借无头兜底进入
+                # abstract_en (13645508 学会沿革正文实证)。
+                if started and len(_fold(txt)) >= 120 and _hangul_ratio(txt) < 0.2:
                     got = {"value": txt, "page": p + 1, "box": hb["box"], "from_tail": True,
                            "confidence": {"level": "mid",
                                           "basis": "末页英文题名节头 + 英文正文(至 Key Words)",

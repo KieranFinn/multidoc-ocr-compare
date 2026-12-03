@@ -32,8 +32,7 @@
 
 要点:
 
-- `enabled`: 各 `*_api` 段默认 `true`。置 `false` 即跳过该云端渠道, 该路视为"未提供"
-  (不再是回落到别的获取方式)。
+- `enabled`: 各 `*_api` 段默认 `true`。置 `false` 会跳过该云端请求，显式输入、inbox 和已有缓存仍可使用。
 - `run_timeout` / `queue_timeout`: 单次推理与服务端排队各自的上限(秒)。`run_timeout` 只累计
   `running` 状态的时长, 排队久不会误杀。
 - `keep_api_zip`: 是否保留 dots 下载的 `api_result.zip`(默认 `false`)。
@@ -49,7 +48,7 @@
 
 ## 每个渠道怎么拿产物
 
-优先级: **已有产物 → 云端 API(未禁用时) → inbox 投放**。
+优先级：**显式输入 → inbox → 已配置的自动命令 → 缓存 → 已启用的云端 API**。
 
 | 渠道 | 缓存目录 | 命中判据 | 上游要点 |
 | --- | --- | --- | --- |
@@ -57,9 +56,8 @@
 | dots | `raw/dots_api/` | 存在 `page_0.json` | Gradio5 内部接口: `/config` → `/upload` → `fn1` 预热 → `fn0` 取 prompt → `fn6` 推理 → 下载 zip; SSE 必须逐行解析 |
 | paddle | `raw/paddle_api/` | 存在 `page_0.json` | 异步 jobs 轮询; 产物 page JSON 是归一化坐标 |
 
-也可以完全离线: 把引擎产物放进 `inbox/<文档名>__<渠道>/`(`__mineru`/`__dots`/`__paddle`),
-`pipeline.py` 会按名称或内容签名识别。**匹配是严格的**: 目录名必须以文档名前缀开头, 不做跨文档
-兜底(曾经因此把旧文档的块画到新文档上)。
+也可以完全离线: 把引擎产物放进当前工作区的 `inbox/<文档名>__<渠道>/`(`__mineru`/`__dots`/`__paddle`),
+`pipeline.py` 会按名称或内容签名识别。**匹配是严格的**: 名称必须等于文档 ID 或以完整文档 ID 加 `__` 开头。
 
 ## 上游已知怪癖(踩过, 记下来省时间)
 
@@ -81,6 +79,6 @@
 
 1. 写 `adapt_xxx(path, sizes, cfg_key)`, 返回统一中间表示(`{页号: [块]}`)或整篇字符串。
 2. 在 `channels.json` 加一段标定(`src_w/src_h/x_off/y_off`, 未知就先写 `null` 走 identity)。
-3. `pipeline.main` 的 `chans` 分派里注册, 并在 `_resolve_xxx` 里实现"缓存 → API → 兜底"。
+3. `pipeline.main` 的 `chans` 分派里注册, 并在 `_resolve_xxx` 里支持现有的获取优先级。
 4. 若是"能力型"插件(只做附加分析, 不参与比对), 通过独立接口挂, 不要改三家主干。
-5. 跑一次 `python examples/make_demo.py` 的同类离线样例, 确认查看器能出框、`merged/` 有该渠道。
+5. 用 `tests/fixtures/offline_ocr/make_demo.py` 生成离线样例，确认查看器能定位版面块，且 `merged/` 包含该渠道。

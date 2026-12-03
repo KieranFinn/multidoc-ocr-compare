@@ -289,6 +289,23 @@ def _first_page_channel_english(doc_dir):
 
 def _english_without_header(pdata, pages):
     """尾部英文题名块 -> 同栏英文正文 -> Keywords；首页双语括号块前置英文摘要。"""
+    # OD-04: 声明/披露类小节是独立章节，既不能当题名起点，也不能续接进摘要。
+    # 只按短标题整行形态识别（块首行），正文句中出现同名词不会被误伤。
+    _decl_head = re.compile(
+        r"(?i)^\s*[\[【]?\s*"
+        r"(?:conflicts?\s+of\s+interests?|competing\s+interests?|"
+        r"(?:declaration|statement)s?\s+of\s+(?:competing\s+)?interests?|"
+        r"funding(?:\s+(?:sources?|information|statement))?|"
+        r"authors?['’]?\s+contributions?|orcid\b|"
+        r"acknowledg\w*|ethical\s+(?:approval|considerations?)|"
+        r"ethics\s+approval|informed\s+consent|data\s+availability|"
+        r"consent\s+for\s+publication|disclosures?(?:\s+of\s+interests?)?)"
+        r"\s*[\]】]?\s*[:：.]?\s*$")
+
+    def _is_decl_block(u):
+        first = next((x.strip() for x in (u.get("main_text") or "").splitlines() if x.strip()), "")
+        return bool(_decl_head.match(first))
+
     # 题名后、正文前的星标署名行按结构排除；只认"多人+星标"形态，不绑定姓名/机构。
     _mark = r"(?:\$\s*\^\s*\{?\s*\*+\s*\}?\s*\$|(?:\\\*)+|\*{1,3}|[¹²³])"
     _word = r"(?:[A-Z][A-Za-z'’\-]*|[A-Z]\.)"
@@ -311,7 +328,8 @@ def _english_without_header(pdata, pages):
                       and not u.get("cross_page", {}).get("role")
                       and len(re.sub(r"\s+", "", u.get("main_text") or "")) >= 15
                       and not re.search(r"[가-힣]", u.get("main_text") or "")
-                      and not KW_LINE.match((u.get("main_text") or "").strip())]
+                      and not KW_LINE.match((u.get("main_text") or "").strip())
+                      and not _is_decl_block(u)]
         for head in candidates:
             lines, started, byline_tail = [], False, False
             title = re.sub(r"\s+", "", head.get("main_text") or "")
@@ -323,10 +341,20 @@ def _english_without_header(pdata, pages):
                         continue
                     if q == p and u["box"][1] < head["box"][3] - 4:
                         continue
+                    if u["uid"] != head["uid"]:
+                        if _is_decl_block(u):
+                            # 声明块是新章节：已收正文在此截止，否则整块跳过。
+                            if started:
+                                break
+                            continue
+                        if u["type"] == "Section-header" and started:
+                            break  # 下一节标题即摘要段落边界
                     for line in (u.get("main_text") or "").splitlines():
                         s = line.strip()
                         if KW_LINE.match(s):
                             break
+                        if started and re.search(r"[가-힣]", s):
+                            break  # 英文摘要正文不跨语种并入韩文段落
                         if not started:
                             if _byline.match(s):
                                 byline_tail = True
@@ -429,6 +457,92 @@ def _tail_skip_fold(pdata, head, meta):
     return meta_fold
 
 
+# LX-ABS-01: 首页摘要被页脚截断时的保守续接。只在末行明显未完结、且续页同栏出现
+# 正文并以关键词行收口时才补空；完整摘要与无关键词锚点的续页一律原样返回。
+_KCI_FOOTER_LINE = re.compile(
+    r"^\s*(?:https?://)?(?:www\.)?kci\.go\.kr/?\s*$", re.I)
+_KO_ABSTRACT_END = re.compile(
+    u"(?:[.!?。！？…][\\)\\]\\}\"'”’]*|(?:다|요|죠|네|군)[\\)\\]\\}\"'”’]*)$")
+_KO_NEW_SECTION = re.compile(u"^\\s*(?:[IVX]{1,4}\\.|[0-9]{1,2}\\.)\\s+\\S")
+
+
+def _is_kci_footer_line(line):
+    return bool(_KCI_FOOTER_LINE.match(line or ""))
+
+
+def _footer_only_uids(pdata):
+    uids = set()
+    for u in pdata[0]["unified"]:
+        lines = [x.strip() for x in (u.get("main_text") or "").splitlines() if x.strip()]
+        if lines and all(_is_kci_footer_line(x) for x in lines):
+            uids.add(u["uid"])
+    return uids
+
+
+def _same_abstract_column(u, ref_span, boundary, width, col):
+    if u["type"] in ("Text", "Section-header") and boundary is not None:
+        return _col_of_b(u, boundary, width) == col
+    x1, x2 = u["box"][0], u["box"][2]
+    a1, a2 = ref_span
+    overlap = max(0.0, min(x2, a2) - max(x1, a1))
+    return overlap >= max(40.0, 0.6 * min(x2 - x1, a2 - a1))
+
+
+def _korean_abstract_cross_page(pdata, pages, head, text, uids):
+    """返回 (text, uids, continued); 不改变原文空格/标点, 不覆盖完整摘要。"""
+    if not text or not uids or len(pages) < 2 or 1 not in pdata:
+        return text, uids, False
+    original_lines = text.splitlines()
+    body_lines = [x for x in original_lines if x.strip() and not _is_kci_footer_line(x.strip())]
+    if not body_lines:
+        return text, uids, False
+    if _KO_ABSTRACT_END.search(body_lines[-1].strip()):
+        return text, uids, False  # 首页已完整: 零改动(含原有页脚)
+
+    footer_uids = _footer_only_uids(pdata)
+    kept_uids = [x for x in uids if x not in footer_uids]
+    boxes = [u["box"] for u in pdata[0]["unified"]
+             if u["uid"] in kept_uids and u["uid"] != head["uid"]]
+    if not boxes:
+        boxes = [head["box"]]
+    ref_span = (min(b[0] for b in boxes), max(b[2] for b in boxes))
+    boundary0 = _page_col_boundary(pdata[0])
+    head_col = _col_of_b(head, boundary0, pdata[0]["w"])
+    page = pdata[1]
+    boundary = _page_col_boundary(page)
+    cont_lines, cont_uids, saw_kw = [], [], False
+    for u in sorted(page["unified"], key=lambda x: (x["box"][1], x["box"][0])):
+        if u.get("cross_page", {}).get("role") or u["type"] in (
+                "Page-header", "Page-footer", "Page-number", "Footnote"):
+            continue
+        if not _same_abstract_column(u, ref_span, boundary, page["w"], head_col):
+            continue
+        first = next((x.strip() for x in (u.get("main_text") or "").splitlines() if x.strip()), "")
+        if u["type"] == "Section-header" or _ABS_ANY.match(first) or _ABS_STOP.match(first) \
+                or _KO_NEW_SECTION.match(first):
+            break
+        block = []
+        for ln in (u.get("main_text") or "").splitlines():
+            s = ln.strip()
+            if not s or _is_kci_footer_line(s):
+                continue
+            if KW_LINE.match(s) or _ABS_ANY.match(s) or _ABS_STOP.match(s) \
+                    or _KO_NEW_SECTION.match(s):
+                saw_kw = bool(KW_LINE.match(s))
+                break
+            block.append(s)
+        if block:
+            cont_lines.extend(block)
+            cont_uids.append(u["uid"])
+        if saw_kw:
+            break
+    if not saw_kw or not cont_lines:
+        return text, uids, False
+    new_lines = [x for x in original_lines if not _is_kci_footer_line(x.strip())] + cont_lines
+    new_uids = list(dict.fromkeys(kept_uids + cont_uids))
+    return "\n".join(new_lines).strip(), new_uids, True
+
+
 def extract_abstracts(doc, out_root):
     doc_dir = os.path.join(out_root, doc)
     pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
@@ -440,6 +554,7 @@ def extract_abstracts(doc, out_root):
     hko = _head(pdata, [0], ABS_HEAD_KO) or _head_marked_korean(pdata)
     if hko is not None:
         text, uids = _collect_abstract(pdata, [0], hko, max_pages=1)
+        text, uids, _ = _korean_abstract_cross_page(pdata, pages, hko, text, uids)
         result["abstract"] = {"value": text or None, "page": 1, "box": hko["box"],
                               "confidence": {"level": "high", "source": "layoutx_header",
                                              "uid_head": hko["uid"], "body_uids": uids}}

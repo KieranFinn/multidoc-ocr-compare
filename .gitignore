@@ -3,8 +3,8 @@ out/
 uploads/
 inbox/
 examples/demo/
-# 离线 demo 的合成 PDF 由 make_demo.py 现场生成, CI 每次重建
-_attic/examples/demo/samples/
+# 离线 demo 的输入和产物由 CI 现场生成
+tests/fixtures/offline_ocr/demo/
 out_llm_trial/
 # 归档(已确认文献的原件+产物+索引), 与 out/ 同性质: 含文档内容, 不入库
 archive/

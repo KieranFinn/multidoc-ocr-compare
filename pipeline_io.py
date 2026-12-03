@@ -8,6 +8,7 @@ import os, re, io, json, shutil, subprocess, datetime, time, sys
 ROOT = os.path.dirname(os.path.abspath(__file__))
 INBOX = os.path.join(ROOT, "inbox")
 CFG = None
+EXPLICIT_CFG = None
 DPI = 150
 TMAP_MINERU = {"title":"Section-header","text":"Text","paragraph":"Text","list":"Text","image":"Picture","chart":"Picture",
                "image_caption":"Caption","page_header":"Page-header","page_footer":"Page-footer",
@@ -448,17 +449,20 @@ def _cin(a, b):
     return b[0]-5 <= cx <= b[2]+5 and b[1]-5 <= cy <= b[3]+5
 
 # ========== ② 渠道获取(自动命令 / inbox 投放) ==========
-def scan_inbox(doc=None):
+def scan_inbox(doc=None, *, inbox=None):
     """严格按文档名归配: 渠道产物只属于同名文档, 禁止跨文档兜底(曾因此把旧文档块画到新文档上)"""
     found = {}
-    if not os.path.isdir(INBOX): return found
+    inbox = inbox or INBOX
+    if not os.path.isdir(inbox): return found
     docl = (doc or "").lower()
     best = {}  # ch -> (isdir, path); 目录优先
-    for name in sorted(os.listdir(INBOX)):
-        p = os.path.join(INBOX, name)
+    for name in sorted(os.listdir(inbox)):
+        p = os.path.join(inbox, name)
         nl = name.lower()
-        if docl and not nl.startswith(docl): continue  # 非本文档产物一律不收
         isd = 1 if os.path.isdir(p) else 0
+        stem = nl if isd else os.path.splitext(nl)[0]
+        if docl and stem != docl and not stem.startswith(docl + "__"):
+            continue
         ch = None
         if "__mineru" in nl: ch = "mineru"
         elif "__dots" in nl: ch = "dots"
@@ -500,7 +504,7 @@ def _out_rel(src, out):
 def preserve_raw(src, rawd):
     """把渠道源目录/文件原样复制到 out/<doc>/raw/<渠道>/(不解析, 仅归档)。
     src 本身已是 raw/<渠道>_api(API 缓存目录)时跳过孪生复制——全读者(merge_out 等, 含 _attic 归档的
-    analyze/caption_audit)均有 _api 兜底, 不再产生双份; 只有 out 之外的真实外部来源(inbox 导出等)才归档复制。"""
+    回放工具)均有 _api 兜底, 不再产生双份; 只有 out 之外的真实外部来源(inbox 导出等)才归档复制。"""
     if os.path.abspath(src) == os.path.abspath(rawd + "_api"):
         return sum(len(fs) for _, _, fs in os.walk(src))
     os.makedirs(rawd, exist_ok=True)
@@ -881,6 +885,8 @@ def load_cfg(fp=None, use_env=True, use_local=True):
     每次调用都重读, 改标定/token 即生效, 不重启进程。
     fp 显式给出(命令行 --channels / webapp 指定)时视为最终配置: 不再叠加 local 与环境变量,
     避免"离线 demo 意外读到本机真实 token"。"""
+    if fp is None and EXPLICIT_CFG is not None:
+        return EXPLICIT_CFG
     explicit = (fp is not None) or (not use_local)
     fp = fp or globals().get("CFG_FP") or os.path.join(ROOT, "channels.json")
     base = {}

@@ -609,7 +609,7 @@ def _selftest():
 
 
 # ---------------------------------------------------------------- CLI
-def _cli(argv):
+def _cli(argv, *, out_root=None, up_root=None, arch_root=None):
     import argparse
     ap = argparse.ArgumentParser(prog="archive.py", description="KCI 文档归档与判重")
     ap.add_argument("docs", nargs="*", help="doc id(可多个)")
@@ -626,14 +626,14 @@ def _cli(argv):
     if a.selftest:
         return 0 if _selftest() else 1
     if a.check:
-        hits = check_pdf(a.check)
+        hits = check_pdf(a.check, arch_root=arch_root)
         if not hits:
             print("干净: 未命中任何归档记录")
         for h in hits:
             print("[%s] %s — %s" % (h["level"], h["doc"], h["reason"]))
         return 0
     if a.export:
-        items = list_items()
+        items = list_items(arch_root=arch_root)
         body = export_csv(items) if a.export.lower().endswith(".csv") else export_markdown(items)
         with io.open(a.export, "w", encoding="utf-8-sig" if a.export.lower().endswith(".csv") else "utf-8") as fh:
             fh.write(body)
@@ -641,11 +641,12 @@ def _cli(argv):
         return 0
     if a.restore:
         for d in a.docs:
-            ok, msg = restore_doc(d)
+            ok, msg = restore_doc(d, out_root=out_root, up_root=up_root, arch_root=arch_root)
             print(("  OK  " if ok else "  SKIP") + " %s: %s" % (d, msg))
         return 0
     if a.add and a.docs:
-        r = archive_docs(a.docs, note=a.note, reason=a.reason)
+        r = archive_docs(a.docs, note=a.note, reason=a.reason,
+                         out_root=out_root, up_root=up_root, arch_root=arch_root)
         print("归档 %d 篇" % len(r["ok"]))
         for d in r["ok"]:
             print("  OK   " + d)
@@ -655,9 +656,9 @@ def _cli(argv):
             print("  WARN %s: %s" % (d, why))
         return 0
     # 默认 --list
-    items = list_items()
+    items = list_items(arch_root=arch_root)
     if not items:
-        print("归档为空 (%s)" % ARCH_DIR)
+        print("归档为空 (%s)" % _arch_root(arch_root))
         return 0
     print("%-28s %-6s %-22s %s" % ("doc", "质检", "归档时间", "标题"))
     for it in items:

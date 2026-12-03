@@ -39,7 +39,9 @@ from metapy.common import _foldv                        # 折叠口径与管线�
 from metapy.llmrep import _json_objs
 
 OUT = os.path.join(HERE, "out")
-DST = os.path.join(HERE, "out_llm_trial", "fds_extract", "ner_lite")
+from workspaces import entity_output
+
+DST = entity_output(OUT)
 # 无 unified 层的散装文档: paddle 原始 JSON(相对 pipeline/)
 PADDLE_ONLY_DOCS = {"13564165": os.path.join(HERE, "..", "OCR", "13564165",
                                              "13564165.pdf_by_PaddleOCR-VL-1.5.json")}
@@ -266,6 +268,12 @@ def _env_key(name):
         except OSError:
             pass
     return os.environ.get(name or "")
+
+
+def has_configured_channel(cfg):
+    return any(channel.get("endpoint") and channel.get("model")
+               and (channel.get("api_key") or _env_key(channel.get("api_key_env")))
+               for channel in iter_channels(cfg))
 
 
 def _post(channel, prompt):

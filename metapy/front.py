@@ -658,6 +658,25 @@ _PUBLISHER_WORD = re.compile(u"(?i)éditions|editions|presses|cairn|universit(é
                              u"издательств|publishing| university press")
 
 
+def _korean_byline_with_affil(line):
+    """1124-F2: 首页单行署名"韩名 + 空格 + 机构"(13587030 u0_2
+    '윤승비 소상공인시장진흥공단 정책연구실')在 _parse_author_line 里被整行当一句
+    拒收。只在作者全空的兜底路径启用: 名字限 2-4 字韩名, 尾段须过机构词表/机构头,
+    且不是句子形态。刊名/题名行(13611178 '미래음악교육연구 제10권 2호')名字段超长/尾段
+    无机构证据, 落闸外。"""
+    m = re.match(u"^([가-힣]{2,4})\\s+(.+)$", (line or "").strip())
+    if not m:
+        return None
+    tail = m.group(2).strip()
+    if not (AFFIL_HEAD.search(tail) or _looks_affil(tail)):
+        return None
+    if re.search(r"(?:는|은|을|를|에서|에게|으로)\s", tail) or re.search(u"다$", tail):
+        return None
+    if _is_noise_author_line(line) or len(_fold(line)) > 200:
+        return None
+    return m.group(1)
+
+
 def _rescue_empty_authors(authors, doc_dir):
     """作者被清空时的最后兜底(2026-11-25, 13569720 单篇): 邮箱行被挡后,
     '김지영, 제1저자 | ... | (email)' 这类署名整行解析出的真名丢了。
@@ -677,6 +696,11 @@ def _rescue_empty_authors(authors, doc_dir):
                 continue
             names = [a.get("name") for a in _parse_author_line(line, None, {})]
             names = [n for n in names if re.fullmatch(u"[가-힣]{2,5}", n or "")]
+            if not names:
+                # 1124-F2: 署名与机构同行的韩文短署名行兜底(13587030 实证)。
+                _ko = _korean_byline_with_affil(line)
+                if _ko:
+                    names = [_ko]
             if not names:
                 continue
             if first_names is None:
@@ -1161,6 +1185,32 @@ def _footnote_affil(doc_dir):
         if got:
             return got, ln.strip()
     return _email_zone_affil(lines)
+
+
+def _byline_inline_affil(doc_dir):
+    """1124-F3: 署名行内粘连机构(13588808 u0_3
+    'Bongchul Kim**· Minsub Shim*** Hankuk University of Foreign Studies')。
+    仅在机构三源全空时兜底: 行首必须是带星标的拉丁署名(_latin_byline_lead),
+    机构须由 _parse_author_line 从署名段剥出并过机构词形/_org_ok;
+    摘要句、题名行、页眉 DOI 行都不具备这个结构。"""
+    fp = os.path.join(doc_dir, "unified", "page_0.json")
+    if not os.path.isfile(fp):
+        return None
+    try:
+        j = json.load(io.open(fp, encoding="utf-8"))
+    except Exception:
+        return None
+    lines = [ln.strip() for u in (j.get("unified") or [])
+             for ln in (u.get("main_text") or "").splitlines() if ln.strip()]
+    for ln in lines:
+        if not _latin_byline_lead(ln) or len(ln) > 200 or "@" in ln \
+                or re.search(r"https?://|\bDOI\b|Abstract|Keywords", ln, re.I):
+            continue
+        for a in _parse_author_line(ln, None, {}):
+            aff = (a.get("affiliation") or "").strip()
+            if aff and _LATIN_ORG_WORD.search(aff) and _org_ok(aff):
+                return aff
+    return None
 
 
 def _xpage_affils(doc_dir):
@@ -2205,6 +2255,16 @@ def front_doc(doc, out_root):
             ch_front["affiliations"] = (_got[0], _got_ch)
 
     _fa_note = None
+    # 1124-F3: 署名行整行被渠道当机构(13588808 'Bongchul Kim**· Minsub Shim***
+    # Hankuk University of Foreign Studies'), 后面的拉丁机构归一化会把整行滤成空。
+    # 在兜底之前换成从署名段剥出的机构, 不动其它来源。
+    if affils and any(_latin_byline_lead(v) for v in affils):
+        _bi = _byline_inline_affil(doc_dir)
+        if _bi:
+            affils = [v for v in affils if not _latin_byline_lead(v)]
+            if _bi not in affils:
+                affils.append(_bi)
+            ch_front["affiliations"] = (_bi, "byline_inline_affil")
     if not affils:
         # 作者脚注机构行兜底(2026-11-17): "*기관 직위, email" 体例, 见 _footnote_affil。
         # 只在以上全部来源都空时启用; 有机构的篇一律不触发。
@@ -2213,6 +2273,12 @@ def front_doc(doc, out_root):
             affils = [_fa[0]]
             ch_front["affiliations"] = (_fa[0], "footnote_email")
             _fa_note = _fa[1]
+        else:
+            # 1124-F3: 机构三源外的署名行内粘连机构(13588808 实证)。
+            _bi = _byline_inline_affil(doc_dir)
+            if _bi:
+                affils = [_bi]
+                ch_front["affiliations"] = (_bi, "byline_inline_affil")
     if t_ko or t_en:
         # 扫描锚点: 兜底题名是频道行合成品(uid/box=None, 见体例兜底)——锚不到块就
         # 退取 t_en 的真块; 全缺时窗口从页顶起(2026-11-19 JAMS 英文刊实证: 合成锚点使

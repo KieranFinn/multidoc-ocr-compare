@@ -11,10 +11,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = os.path.dirname(HERE)
 sys.path.insert(0, PIPE)
 sys.path.insert(0, os.path.join(PIPE, "layoutx"))
+from workspaces import layout_mirror
 from metapy import front
 from fingerprint import title_candidate
 ROOT = os.path.join(PIPE, "out")
-NEW = os.path.join(PIPE, "out_layout")
+NEW = layout_mirror(ROOT)
 FIELDS = ("title", "title_en", "authors", "affiliations", "keywords", "keywords_en")
 MANUAL_PATH = os.path.join(HERE, "manual_review.json")
 
@@ -1238,22 +1239,29 @@ def verdict(doc, old, new):
 
 
 def main():
+    from layoutx.extended import read_baseline
+
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default=ROOT, help="数据集 out 目录（旧版元数据）")
-    ap.add_argument("--new", default=NEW, help="新版元数据目录")
-    ap.add_argument("--manual", default=MANUAL_PATH, help="人工裁定表；'-' 表示不载入")
-    ap.add_argument("--diff", default=os.path.join(HERE, "diff.jsonl"))
-    ap.add_argument("--summary", default=os.path.join(HERE, "comparison_summary.json"))
+    ap.add_argument("--root", default=ROOT, help="数据集 out 目录，从文档中读取留存基线")
+    ap.add_argument("--new", help="新版元数据目录，默认使用该工作区的镜像")
+    ap.add_argument("--manual", default="-", help="人工裁定表；默认不载入")
+    ap.add_argument("--diff", required=True)
+    ap.add_argument("--summary", required=True)
     args = ap.parse_args()
-    configure(args.root, args.new, args.manual)
-    docs = sorted(n for n in os.listdir(ROOT) if n.isdigit() and os.path.isdir(os.path.join(ROOT, n)))
+    configure(args.root, args.new or layout_mirror(args.root), args.manual)
+    docs = sorted(n for n in os.listdir(ROOT) if not n.startswith("_")
+                  and os.path.isdir(os.path.join(ROOT, n)))
     records = []
+    missing_baseline = 0
     for doc in docs:
-        old_path = os.path.join(ROOT, doc, "metadata.json")
         new_path = os.path.join(NEW, doc, "metadata.json")
-        if not os.path.exists(old_path) or not os.path.exists(new_path):
+        if not os.path.isfile(new_path):
             continue
-        records.append(verdict(doc, load(old_path), load(new_path)))
+        old = read_baseline(os.path.join(ROOT, doc))
+        if not old:
+            missing_baseline += 1
+            continue
+        records.append(verdict(doc, old, load(new_path)))
     with open(args.diff, "w", encoding="utf-8") as f:
         for r in records:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -1262,7 +1270,8 @@ def main():
     for r in records:
         for f, v in r["fields"].items():
             fc[(f, "same" if v["same"] else v.get("assessment", "same"))] += 1
-    summary = {"total": len(records), "categories": dict(counts), "fields": {f: dict(collections.Counter({k[1]: n for k, n in fc.items() if k[0] == f})) for f in FIELDS}}
+    summary = {"total": len(records), "missing_baseline": missing_baseline, "categories": dict(counts),
+               "fields": {f: dict(collections.Counter({k[1]: n for k, n in fc.items() if k[0] == f})) for f in FIELDS}}
     with open(args.summary, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(json.dumps(summary, ensure_ascii=False, indent=2))

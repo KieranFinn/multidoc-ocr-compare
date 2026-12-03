@@ -1,6 +1,6 @@
 # 架构
 
-一个文档从 PDF 到"可对照的查看器 + 归一化层"要过六步。每一步的产物都落盘, 因此可以中断、重跑、
+下图概述从 PDF 生成查看器和归一化层的主流程。每一步的产物都落盘, 因此可以中断、重跑、
 单渠道替换, 而不必把整条链路重算一遍。
 
 ```
@@ -9,8 +9,7 @@ input.pdf
   ├─① render_pages()       pages/page_N.jpg (150dpi) + .src_mtime
   │
   ├─② 获取(三路并行)      mineru / dots / paddle 各拿一份"引擎原生产物"
-  │      缓存优先: out/<doc>/raw/<渠道>_api
-  │      缺失才调云端 API(enabled 为假则跳过)
+  │      优先使用显式输入、inbox 和自动命令，其余复用缓存或调用已启用的 API
   │
   ├─③ adapt_*()            统一中间表示 {页号: [{"cat","box","text","img"}]}
   │      box 一律换算到 150dpi 页图像素(见 docs/calibration.md)
@@ -20,7 +19,6 @@ input.pdf
   ├─⑤ unify.py             跨渠道对齐成"归并组" -> unified/page_N.json + _unified_summary.json
   │
   └─⑥ build_viewer()       viewer_<渠道>.html / viewer_compare.html / index.html
-          analyze.py        跨文档指标 + 归因报告(单独运行)
 ```
 
 ④⑤⑥ 都在 `pipeline.main` 内按顺序调用, 任一步失败只记日志、不阻断后续查看器
@@ -52,15 +50,17 @@ out/<文档名>/
 ├── viewer_dots.html
 ├── viewer_paddle.html
 ├── viewer_compare.html        1:3 对照: 每页四栏, 渠道分色, 仅同渠道联动
-├── pages/page_N.jpg           150dpi 页图(渲染缓存) + page_N.jpg.src_mtime
+├── pages/                     page_N.jpg (150dpi) + .src_mtime
 ├── raw/
 │   ├── mineru_api/            引擎原生产物(缓存; 也是重跑复用的唯一依据)
 │   ├── dots_api/
 │   ├── paddle_api/
 │   ├── mineru/                归档副本(仅当源不在 raw/ 下时才建, 见下)
-│   └── <渠道>_calib_key       该目录用的是哪套标定(避免同字节被两套坐标解读)
-├── merged/                    page_N.json + merged.json + merged.md
-├── merged.md
+│   └── <来源目录>/_calib_key  有标记时记录实际坐标标定
+├── merged/                    page_N.json
+├── merged.json / merged.md
+├── metadata.json              正式元数据
+├── metadata_audit.json        正式审计
 └── unified/                   page_N.json + _unified_summary.json
 ```
 
@@ -79,7 +79,7 @@ out/<文档名>/
 MinerU 现在只从云端 API 产(1017x1008 空间), 但历史目录里存在桌面版产物(1034x1012 空间),
 而 `raw/mineru` 这个目录名在两种来源下都出现过。若靠目录名猜, 复制/改名就会让几何整体错位, 所以:
 
-1. 获取/归档时把实际来源写进 `raw/<渠道>_calib_key`(`write_calib_marker`);
+1. 获取/归档时把实际来源写进 `raw/<来源目录>/_calib_key`(`write_calib_marker`);
 2. 读取时 `mineru_calib_key(src)` 先读该标记, 再退回目录名启发式, 最后默认 mineru(历史桌面版);
 3. 查看器、`merge_out.py`、`unify.py` 走同一函数 —— 同一份字节不会得到两套坐标。
 
@@ -91,28 +91,17 @@ MinerU 现在只从云端 API 产(1017x1008 空间), 但历史目录里存在桌
   完整块, 并在日志里写明"经抢救"。
 - U+FFFD 计数进总览表: 它是"文本完整性"的信号, 不是渲染问题。
 - `merge` / `unify` 失败不阻断查看器; 但若 `unified/` 是老产物(本次没重算), main 会用
-  `_unified_summary.json` 的 mtime 与本次启动时刻比对, 过期即`rmtree` 并记日志, 避免查看器
-  读到上一轮的归一化结论。
+  `_unified_summary.json` 的 mtime 与本次启动时刻比对, 过期则保留在磁盘。初版和终版查看器在本次运行中跳过这份旧归一化层。
 
-## 元数据层(可选, 在 unify 之后)
+## 元数据层
 
-`metadata.py` 不在 `pipeline.main` 的六步里: 它是**独立的一次事后收敛**, 只消费 `merged/` 与 `unified/`,
-把"三家都读到了什么"整理成字段级结论, 写出 `metadata.json` + `_metadata_report.html`。
+自动入库和桌面工作台都在归一化后运行 `m3 → layoutx_live`。跨页拼接回写 `unified/`。layoutx 使用 `merged/` 和 `unified/`，发布工作台元数据与审计，同时写入 `out/_layoutx/` 镜像。实体结果保存在 `out/_ner/`。已有外部工作区仍可使用原来的平级目录。
 
-```
-unify.py  ->  out/<doc>/unified/page_N.json
-metadata.py --stage m3     跨页拼接(四信号全满足才拼), 结果写回 unified/page_N.json
-           --stage refs     ①参考文献条目
-           --stage front    ②标题 / 作者 / 机构(韩 + 罗马拼音)
-           --stage abs      ③韩文摘要 + 英文摘要
-           --stage llm      ④只对正则失败/低置信字段提问(默认关闭, 密钥走环境变量)
-           --stage report   落 metadata.json + _metadata_report.html
-           --viewer         用现有 merged/unified 重建 viewer_compare.html
+```sh
+python stages.py <doc> m3,layoutx_live,viewer,index
 ```
 
-顺序是硬约束: `--stage m3` 把标记写进 `unified/`, 而重跑 `pipeline.py` 会重跑 `unify` 把它们冲掉。
-实现放在 `metapy/`(`common` 共享阈值与工具, `m3` / `refs` / `front` / `abs` / `llmrep` 各一层),
-`metadata.py` 只是 CLI 入口; 它不改 `pipeline.py` / `merge_out.py` / `unify.py` 的任何行为。
+layoutx 复用 `metapy/` 的解析规则和校验。工作台首次发布前会把原有元数据和审计保存在文档的 `_legacy_metadata/` 下。
 
 ## 并发
 

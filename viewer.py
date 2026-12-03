@@ -901,13 +901,11 @@ def _cspan_sentence_groups(cspans):
     return list(groups.values())
 
 
-def _meta_cell(meta, pno, audit=None, choices=None, evidence=None):
+def _meta_cell(meta, pno, audit=None, evidence=None):
     """metadata 面板(方案A): 只列落在本页(pno, 1 基)的字段——原图×本页字段对照。
     每行 lv 色条=置信, data-u=unified uid(点击钉住该块的证据遮罩/闪共识框)。
     组: 题录(标题/作者/机构) → 摘要(折叠全文) → 文献(表格行 + 本页编号连续徽标)。
-    §38 双读: review_comment 与编号连续徽标(L1)取自 audit sidecar(按 uid join, 产品 meta 只有 level/source)。
-    批次4d: choices(out_llm_trial/_choice.json)=双渠道人工选择, 文献行尾回显徽标; 匹配优先级
-    (kind,raw_head) 精确 → uid → index 兜底(兜底加 ? 提示漂移)——index 重跑即漂移, uid 有 §45 漂移前科。"""
+    §38 双读: review_comment 与编号连续徽标(L1)取自 audit sidecar(按 uid join, 产品 meta 只有 level/source)。"""
     if not meta:
         return ""
     grp = []
@@ -916,13 +914,6 @@ def _meta_cell(meta, pno, audit=None, choices=None, evidence=None):
     def _uid(value, current=None, page=None):
         return current or (evidence(value, page) if evidence else None)
 
-    # 批次4d 双渠道选择映射(raw_head 优先, uid/index 兜底)
-    ch_by_rh, ch_by_uid, ch_by_idx = {}, {}, {}
-    for c in (choices or []):
-        ch_by_rh[(c.get("kind"), c.get("raw_head"))] = c
-        ch_by_uid.setdefault((c.get("kind"), c.get("uid")), c)
-        ch_by_idx.setdefault((c.get("kind"), c.get("index")), c)
-    # —— 题录 ——
     t = meta.get("title") or {}
     if t.get("value") and (t.get("page") or 1) == pno:
         grp.append(("题录", _mf_row((t.get("confidence") or {}).get("level", "mid"), _uid(t["value"], t.get("uid")),
@@ -962,11 +953,7 @@ def _meta_cell(meta, pno, audit=None, choices=None, evidence=None):
                 inner += _texesc(v)
             grp.append(("摘要", _mf_row((f.get("confidence") or {}).get("level", "mid"),
                                     _uid(v, (f.get("confidence") or {}).get("uid_head"), f.get("page") or 1), inner)))
-    # —— 文献(本页条目) + 脚注引文(本页, --stage frefs 独立键 footnote_refs) ——
-    def _raw_head(s):
-        from metapy.common import RAW_HEAD_LEN, _foldv
-        return _foldv(s or "")[:RAW_HEAD_LEN]
-
+    # —— 本页文献和脚注引文（footnote_refs） ——
     def _ref_rows(refs_list, au_map, kind):
         trs = []
         for r in refs_list:
@@ -986,17 +973,6 @@ def _meta_cell(meta, pno, audit=None, choices=None, evidence=None):
                 tags += '<span class="mftag">et_al</span>'
             if r.get("notice_no"):
                 tags += '<span class="mftag">Notice No.%s</span>' % esc(r["notice_no"])
-            c = ch_by_rh.get((kind, _raw_head(r.get("raw")))) \
-                or ch_by_uid.get((kind, r.get("uid"))) \
-                or ch_by_idx.get((kind, r.get("index")))
-            if c:
-                pick = c.get("pick")
-                other = c.get("llm_value") if pick == "regex" else c.get("regex_value")
-                disp = u"已选LLM" if pick == "llm" else u"已选正则"
-                if not ch_by_rh.get((kind, _raw_head(r.get("raw")))):
-                    disp += "?"   # 兜底匹配(可能漂移)
-                tip2 = html.escape(json.dumps(other, ensure_ascii=False)[:300], quote=True)
-                tags += '<span class="mftag" title="舍弃值: %s">%s</span>' % (tip2, disp)
             if r.get("title"):
                 ti_d = tags + _texesc(ti)
             elif kind == "fref":
@@ -1340,11 +1316,12 @@ _ANN_ZH = {"multi_block": u"多块", "multi_occurrence": u"块内多次", "exten
 
 
 def _load_ner_lite(out_fp):
-    """ner_lite 实体(2026-11-10 换代, RULES §6): 读 out_llm_trial 产物, 索引 {page1基: {uid: [条目]}}。
+    """读当前工作区的 ner_lite 产物，索引 {page1基: {uid: [条目]}}。
     文件缺失/损坏 = 无实体(None), viewer 行为不变。"""
     doc_dir = os.path.dirname(os.path.abspath(out_fp))
-    fp = os.path.join(os.path.dirname(os.path.dirname(doc_dir)), "out_llm_trial",
-                      "fds_extract", "ner_lite", os.path.basename(doc_dir), "ner_lite.json")
+    from workspaces import entity_output
+
+    fp = os.path.join(entity_output(os.path.dirname(doc_dir)), os.path.basename(doc_dir), "ner_lite.json")
     if not os.path.isfile(fp):
         return None
     try:
@@ -1382,7 +1359,7 @@ def _entity_cell(by_uid):
             u'（本页 · 点击行=定位源块）</div>%s</div>' % u"".join(rows))
 
 
-def build_compare_viewer(out_fp, title, sizes, per_ch, src_dirs=None, unified_pages=None, unified_driven=False, meta=None, audit=None, choices=None):
+def build_compare_viewer(out_fp, title, sizes, per_ch, src_dirs=None, unified_pages=None, unified_driven=False, meta=None, audit=None):
     """1:3 对照查看器: 每页 左原图(叠全部块框) + 右三栏各渠道块列表。
     per_ch = {"mineru": per_page|md字符串|None, ...}; 块 id 带渠道前缀, 同渠道内 rect<->文本联动, 无跨渠道联动。
     src_dirs = {ch: raw 目录 basename} 供引擎抽取图按实际来源目录引用(不再硬编码 raw/<ch>/, API 文档源是 <ch>_api)。
@@ -1521,7 +1498,7 @@ def build_compare_viewer(out_fp, title, sizes, per_ch, src_dirs=None, unified_pa
                 _body = qc.body_text_chars(u for _us in (unified_pages or {}).values()
                                            for u in _us)
                 ov_cell = _meta_overview(meta, audit, ents, _body, meta_evidence) or ""   # 实体并入总览带"实体"分组(RULES §6), 不另起横带
-            ch_cells += _meta_cell(meta, p + 1, audit, choices, meta_evidence) or ""
+            ch_cells += _meta_cell(meta, p + 1, audit, meta_evidence) or ""
         ch_cells += _entity_cell((ents or {}).get(p + 1)) or ""
         flag = ""
         if nffd:

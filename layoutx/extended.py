@@ -383,9 +383,23 @@ def complete_metadata(doc, out_root, layout_meta, source_root, *, issue_root=Non
         if issue_root is not None:
             _apply_source_review(merged, source_dir, work_dir)
         merged["generated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        _write(dest_dir, merged)
         audit = os.path.join(work_dir, "metadata_audit.json")
+        audit_dest = os.path.join(dest_dir, "metadata_audit.json")
+        previous = None
         if os.path.isfile(audit):
+            os.makedirs(dest_dir, exist_ok=True)
+            if os.path.isfile(audit_dest):
+                with open(audit_dest, "rb") as fh:
+                    previous = fh.read()
             with open(audit, "rb") as fh:
-                _replace_bytes(os.path.join(dest_dir, "metadata_audit.json"), fh.read())
+                _replace_bytes(audit_dest, fh.read())
+        try:
+            _write(dest_dir, merged)
+        except BaseException:
+            if os.path.isfile(audit):
+                if previous is None:
+                    os.unlink(audit_dest)
+                else:
+                    _replace_bytes(audit_dest, previous)
+            raise
     return merged

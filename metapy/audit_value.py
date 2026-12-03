@@ -165,9 +165,10 @@ class Ctx(object):
     def ner_orgs(self):
         if self._ner is None:
             self._ner = []
-            fp = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                              "out_llm_trial", "fds_extract", "ner_lite", self.doc or "",
-                              "ner_lite.json")
+            from workspaces import entity_output
+
+            root = os.path.dirname(self.dd) if self.dd else OUT
+            fp = os.path.join(entity_output(root), self.doc or "", "ner_lite.json")
             if os.path.isfile(fp):
                 try:
                     recs = json.load(io.open(fp, encoding="utf-8")).get("records") or []
@@ -945,7 +946,8 @@ def _selftest():
 # CLI
 # ---------------------------------------------------------------------------
 
-def _main(argv):
+def _main(argv, *, out_root=None):
+    out_root = out_root or OUT
     if "--selftest" in argv:
         return _selftest()
     min_sev = "note" if "--all" in argv else "warn"
@@ -956,8 +958,8 @@ def _main(argv):
         if _i + 1 < len(argv) and not argv[_i + 1].startswith("-"):
             _drop.add(argv[_i + 1])
     docs = [a for a in argv if not a.startswith("-") and a not in _drop]
-    rows = ([audit_doc(d, OUT, min_sev) for d in docs] if docs
-            else audit_all(OUT, min_sev))
+    rows = ([audit_doc(d, out_root, min_sev) for d in docs] if docs
+            else audit_all(out_root, min_sev))
     if "--json" in argv:
         print(json.dumps(rows, ensure_ascii=False, indent=1))
     else:
@@ -975,7 +977,7 @@ def _main(argv):
                                      sorted(s["by_code"].items(), key=lambda x: -x[1])))
     if "--html" in argv:
         fp = argv[argv.index("--html") + 1] if len(argv) > argv.index("--html") + 1 \
-            else os.path.join(OUT, "_value_audit.html")
+            else os.path.join(out_root, "_value_audit.html")
         write_html(rows, fp)
         print("报告: %s" % fp)
     return 0

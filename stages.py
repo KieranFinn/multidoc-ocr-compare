@@ -1,21 +1,12 @@
 # -*- coding: utf-8 -*-
 """stages.py — 按阶段独立重跑(工作台二级菜单的执行端)。
 
-为什么要有这一层(2026-11-12):
-  原来"重跑"只有两种粒度: pipeline.main 全链, 或跳过 NER 的全链。改一行 refs.py 的判据
-  也得重跑 OCR 三渠道(分钟级), 而 refs/NER/查看器 本来就只读 unified/, 秒级可完成。
-  这里把链路拆成 17 个阶段, 每个阶段只依赖磁盘上已存在的产物, 因此可以任意勾选子集重跑。
-
-设计约束:
-  单一实现 — 前段(render/acquire/adapt/merge/unify/index)全部调用 pipeline / merge_out /
-             unify 里的既有函数, 不复制逻辑; 后链复用 metapy.*_doc 与 ner_lite, 与 CLI 同源。
-  依赖显式 — 每阶段声明 requires(产物键), 缺产物即拒跑并报"缺什么", 不做静默降级;
-             GUI 置灰只是提示, 真正的闸门在 run() 里(防绕过)。
-  按序执行 — 传入集合按 ORDER 排序执行, 与 pipeline.main 的原有顺序一致。
+工作台和命令行共用阶段注册表。执行器按固定顺序检查输入并运行所选阶段。
+元数据链为跨页拼接（m3）和 layoutx 发布（layoutx_live）。
 
 用法:
   python stages.py list                        # 阶段表 + 当前文档可用性
-  python stages.py <doc> refs,front            # 只跑后链两段
+  python stages.py <doc> m3,layoutx_live            # 只跑后链两段
   python stages.py <doc> all                   # 全链
   python stages.py <doc> all --pdf uploads/x.pdf
   python stages.py --batch a,b,c all --workers 5   # 5 篇并发(一篇一子进程)
@@ -61,7 +52,6 @@ def _has(d, pattern=None):
 
 _PAGE_RE = re.compile(r"page_\d+\.jpg$")
 _MERGED_RE = re.compile(r"page_\d+\.json$")
-_NER_REL = os.path.join("out_llm_trial", "fds_extract", "ner_lite")
 
 ARTIFACTS = {
     "pages":   lambda dd: _has(os.path.join(dd, "pages"), _PAGE_RE),
@@ -71,7 +61,7 @@ ARTIFACTS = {
     "unified": lambda dd: _has(os.path.join(dd, "unified"), _MERGED_RE),
     "metadata": lambda dd: os.path.isfile(os.path.join(dd, "metadata.json")),
     "ner":     lambda dd: os.path.isfile(os.path.join(
-                   HERE, _NER_REL, os.path.basename(dd), "ner_lite.json")),
+                   workspaces.entity_output(os.path.dirname(dd)), os.path.basename(dd), "ner_lite.json")),
 }
 ARTIFACT_ZH = {"pages": "页图 pages/*.jpg", "raw": "渠道原始产物 raw/<ch>",
                "merged": "合并产物 merged/", "unified": "归一化层 unified/",
@@ -111,7 +101,8 @@ def _st_acquire(ctx):
     pipeline.CFG = pipeline.ensure_cfg() if pipeline.CFG is None else pipeline.CFG
     chans, src = pipeline.fetch_channels(ctx["doc"], ctx["pdf"], ctx["doc_dir"],
                                          {"mineru": None, "dots": None, "paddle": None},
-                                         echo=ctx["log"])
+                                         echo=ctx["log"],
+                                         workspace_root=os.path.dirname(os.path.abspath(ctx["out_root"])))
     got = [c for c in CH if chans.get(c)]
     ctx["chans"] = chans
     return "已获取: " + (", ".join("%s(%s)" % (c, src.get(c, "?")) for c in got) or "无")
@@ -163,45 +154,23 @@ def _st_unify(ctx):
     return str(st)[:160] if st else "unify 无返回"
 
 
-def _meta_stage(name):
-    fname = META_FN[name]
+def _st_m3(ctx):
+    from metapy.m3 import m3_doc
 
-    def _run(ctx):
-        import metapy
-        fn = getattr(metapy, fname, None)
-        if fn is None:                       # 注册表与包出口不同步时, 报名字而不是 AttributeError 原文
-            raise RuntimeError("metapy 缺入口 %s(阶段 %s)" % (fname, name))
-        fn(ctx["doc"], ctx["out_root"])
-        msg = "%s 完成" % name
-        if name == "refs":
-            # 早退(无文献区)不会抛异常, 但产物是空的——把守卫状态带进阶段结果,
-            # 否则"跑完了 0 条"和"跑出 46 条"在菜单里长得一样(13563525 教训)。
-            fp = os.path.join(ctx["doc_dir"], "metadata_audit.json")
-            if os.path.isfile(fp):
-                g = (_read_json(fp).get("ref_yield_guard") or {})
-                # 守卫是三态 PASS/RED/AMBER(见 metapy/refs.py:_yield_guard), PASS 是健康态。
-                if g.get("state") in ("RED", "AMBER"):
-                    ctx["warn"] = "ref_yield_guard=%s: %s" % (g["state"], g.get("reason") or "")
-                    msg = u"%s 完成 ⚠ 守卫 %s" % (name, g["state"])
-        return msg
-    return _run
+    m3_doc(ctx["doc"], ctx["out_root"])
+    return "m3 完成"
 
 
 def _st_ner(ctx):
     import ner_lite
     import pipeline
     cfg = (pipeline.load_cfg().get("llm") or {})
-    # 钥匙判空走 _env_key(注册表直读, 免进程环境旧快照 2026-11-19);
-    # 产物落 out_llm_trial/fds_extract/ner_lite —— 与 ner_lite.DST / GUI 判定(_ner_done) /
-    # 实体视图(entview.cells_for) 同一抽屉。旧 dst=out_llm_trial 平铺, 判定/视图看深层目录,
-    # 造成"NER 跑了却显示未跑"(KCI11_17 826 篇实录)。
-    if not (ner_lite._env_key("KCI_ZJLAB_KEY") or ner_lite._env_key("KCI_LLM_KEY")):
-        raise RuntimeError("缺 KCI_LLM_KEY / KCI_ZJLAB_KEY")
+    if not ner_lite.has_configured_channel(cfg):
+        raise RuntimeError("NER 未配置可用渠道或凭证")
     model = ner_lite.make_model(cfg)
     product, audit = ner_lite.run_doc(ctx["doc"], model, echo=ctx["log"],
                                 out_root=ctx["out_root"])
-    ner_root = os.path.join(os.path.dirname(os.path.abspath(ctx["out_root"])),
-                            "out_llm_trial", "fds_extract", "ner_lite")
+    ner_root = workspaces.entity_output(ctx["out_root"])
     ner_lite.write_outputs(ctx["doc"], product, audit, dst=ner_root)
     c = audit["counts"]
     ctx["ner_counts"] = c
@@ -258,12 +227,6 @@ STAGES = [
     ("merge",   "② 归一", "跨渠道合并",   "merged/ + merged.json + .md",   ("pages", "raw"), False),
     ("unify",   "② 归一", "归一化层",     "merged/ → unified/",            ("merged",), False),
     ("m3",      "③ 元数据", "跨页拼接",   "unified 跨页块拼接(会写回)",      ("unified",), False),
-    ("refs",    "③ 元数据", "参考文献",   "references[] + 条目校验",        ("unified",), False),
-    ("frefs",   "③ 元数据", "脚注引文",   "footnote_refs[]",               ("unified",), False),
-    ("front",   "③ 元数据", "题名作者机构", "title/author/affiliations",     ("unified",), False),
-    ("abs",     "③ 元数据", "摘要关键词", "abstract/keywords",             ("unified",), False),
-    ("issue",   "③ 元数据", "期刊年卷期", "journal/year/volume/issue",     ("unified", "metadata"), False),
-    ("cspan",   "③ 元数据", "引文句",     "citation_spans[]",              ("unified", "metadata"), False),
     ("layoutx_live", "③ 元数据", "layoutx 元数据", "抽取并发布到工作台", ("unified", "merged"), False),
     ("ner",     "④ 实体/呈现", "实体抽取", "ner_lite.json(需 LLM key)",     ("unified",), False),
     ("viewer",  "④ 实体/呈现", "对照查看器", "viewer_compare.html 重建",     ("merged",), False),
@@ -271,24 +234,9 @@ STAGES = [
 ]
 
 BY_ID = {s[0]: s for s in STAGES}
-LEGACY_META_IDS = ("refs", "frefs", "front", "abs", "issue", "cspan")
 ACTIVE_METADATA_ID = "layoutx_live"
-ORDER = [s[0] for s in STAGES if s[0] not in LEGACY_META_IDS]
+ORDER = [s[0] for s in STAGES]
 META_IDS = ("m3", ACTIVE_METADATA_ID)
-LEGACY_ORDER = [s[0] for s in STAGES if s[0] != ACTIVE_METADATA_ID]
-
-
-def layoutx_active(out_root=None):
-    workspace = os.path.dirname(os.path.abspath(out_root or OUT))
-    return os.path.isfile(os.path.join(workspace, ".layoutx-active"))
-
-
-def workbench_meta_ids(out_root=None):
-    return META_IDS if layoutx_active(out_root) else ("m3", *LEGACY_META_IDS)
-
-
-def workbench_ids(out_root=None):
-    return ORDER if layoutx_active(out_root) else LEGACY_ORDER
 # 收敛链: 只重跑“会改 metadata/查看器”的后段。取数(render/acquire)、单渠道查看器(adapt)、
 # LLM实体(ner)都不是规则收敛的必要输入; 默认快速重跑走这条, 需要补渠道时再显式勾选全链。
 LEAN_IDS = list(META_IDS) + ["viewer", "index"]
@@ -300,13 +248,8 @@ def _stage_missing(sid, dd, have, pdf=None):
         miss.append("uploads/%s.pdf" % os.path.basename(dd))
     return miss
 
-# 阶段 id -> metapy 入口函数名。不能靠 "<id>_doc" 拼: abs 的入口是 abstract_doc
-# (2026-11-12 实跑踩过: 全链跑到 abs 抛 module 'metapy' has no attribute 'abs_doc')。
-META_FN = {"m3": "m3_doc", "refs": "refs_doc", "frefs": "frefs_doc", "front": "front_doc",
-           "abs": "abstract_doc", "issue": "issue_doc", "cspan": "cspan_doc"}
-
 def extract_layoutx_candidate(doc, out_root, dest, *, issue_root=None):
-    """Compute a complete candidate from current OCR without activating it."""
+    """Compute the workbench candidate from current OCR without activating it."""
     import layoutx.compare  # Sets the direct-script imports used by layoutx.extract.
     import layoutx.extract as lx
     import layoutx.extended as lx_extended
@@ -327,27 +270,30 @@ def extract_layoutx_candidate(doc, out_root, dest, *, issue_root=None):
     with io.open(os.path.join(HERE, "layoutx", "clusters.json"), encoding="utf-8") as fh:
         clusters = json.load(fh)["cluster_list"]
     meta = lx.extract(fp, clusters)
-    options = {"issue_root": issue_root} if issue_root is not None else {}
-    return fp, lx_extended.complete_metadata(doc, dest, meta, out_root, **options)
+    return fp, lx_extended.complete_metadata(doc, dest, meta, out_root,
+                                             issue_root=issue_root if issue_root is not None else out_root)
 
 
-def _st_layoutx(ctx, publish=False):
+def _st_layoutx(ctx):
     import layoutx.compare as lx_cmp
     import layoutx.extended as lx_extended
 
     doc = ctx["doc"]
     out_root = os.path.abspath(ctx["out_root"])
     ws_root = os.path.dirname(out_root)
-    dest = os.path.join(ws_root, "out_layout")
-    issue_root = ctx.get("issue_root", out_root) if publish else None
+    dest = workspaces.layout_mirror(out_root)
+    issue_root = ctx.get("issue_root", out_root)
     fp, meta = extract_layoutx_candidate(doc, out_root, dest, issue_root=issue_root)
+    audit = lx_extended.load_audit(os.path.join(dest, doc))
+    guard = audit.get("ref_yield_guard") or {}
+    if guard.get("state") in ("RED", "AMBER"):
+        ctx["warn"] = "ref_yield_guard=%s: %s" % (guard["state"], guard.get("reason") or "")
 
     old = lx_extended.read_baseline(os.path.join(out_root, doc))
     # manual='-' : 禁止跨库复用人工裁定表（1124 的裁定不能套到 KCI11_17）
     lx_cmp.configure(out_root, dest, manual="-")
     verdict = lx_cmp.verdict(doc, old, meta)
-    if publish:
-        lx_extended.publish_active(doc, out_root, dest, meta)
+    lx_extended.publish_active(doc, out_root, dest, meta)
     changed = [f for f, v in (verdict.get("fields") or {}).items() if not v.get("same")]
     signal_note = ""
     try:
@@ -362,9 +308,8 @@ def _st_layoutx(ctx, publish=False):
                 action, summary.get("open_records", "?"), summary.get("llm_candidate_groups", "?"))
     except Exception as exc:
         signal_note = "｜版面信号记录失败=%s" % str(exc)[:100]
-    active_root = out_root if publish else dest
     return ("layoutx → %s/%s/metadata.json｜对比=%s｜差异字段=%s%s" % (
-        os.path.basename(active_root), doc, verdict.get("category") or "?",
+        os.path.relpath(out_root, ws_root).replace(os.sep, "/"), doc, verdict.get("category") or "?",
         "、".join(changed) if changed else "无", signal_note))
 
 
@@ -372,22 +317,14 @@ RUNNERS = {
     "render": _st_render, "acquire": _st_acquire, "adapt": _st_adapt,
     "merge": _st_merge, "unify": _st_unify, "ner": _st_ner,
     "viewer": _st_viewer, "index": _st_index,
-    ACTIVE_METADATA_ID: lambda ctx: _st_layoutx(ctx, publish=True),
+    "m3": _st_m3,
+    ACTIVE_METADATA_ID: _st_layoutx,
 }
-for _m in META_FN:
-    RUNNERS[_m] = _meta_stage(_m)
 
 # 第二种抽取方式（工作台独立按钮专用）：刻意不进 ORDER，因此不进 DEFAULT_IDS
 # / PRESETS / 阶段菜单；"一键重跑"调用发布入口，独立入口继续提供对照。
-LAYOUTX_ID = "layoutx"
-EXTRA_IDS = (LAYOUTX_ID,)
-ALL_IDS = [s[0] for s in STAGES] + list(EXTRA_IDS)
-BY_ID[LAYOUTX_ID] = (LAYOUTX_ID, "③ 元数据", "layoutx 抽取",
-                     "完整元数据：版面候选 + 专用解析（输出到 out_layout，不覆盖原始）", ("unified", "merged"), False)
-RUNNERS[LAYOUTX_ID] = _st_layoutx
-
 PRESETS = [
-    ("全链(等价一键重跑)", list(ORDER)),
+    ("全链", list(ORDER)),
     ("收敛链(元数据+呈现,不取数/不跑NER)", list(LEAN_IDS)),
     ("只后链(元数据+实体)", list(META_IDS) + ["ner"]),
     ("只重建呈现(查看器+总览)", ["viewer", "index"]),
@@ -400,18 +337,10 @@ DEFAULT_IDS = list(ORDER)
 
 
 def _check_registry():
-    """注册表自检: 每段都要有执行函数, 每个元数据阶段都要在 metapy 里有入口。
-
-    这类错(如把 abstract_doc 拼成 abs_doc)原本只在跑到那一段时才炸, 而那时前 9 段
-    已经改过磁盘了(2026-11-12 全链实跑实证)。开跑前先查, 出错点=0 次写盘。
-    """
-    miss = [s for s in ALL_IDS if s not in RUNNERS]
+    """Validate registered runners before executing any stage."""
+    miss = [s for s in ORDER if s not in RUNNERS]
     if miss:
         raise RuntimeError("阶段缺执行函数: %s" % ", ".join(miss))
-    import metapy
-    bad = ["%s->%s" % (k, v) for k, v in META_FN.items() if not hasattr(metapy, v)]
-    if bad:
-        raise RuntimeError("metapy 缺入口: %s" % ", ".join(bad))
 
 
 def doc_dir_of(doc, out_root=None):
@@ -433,19 +362,20 @@ def availability(doc, out_root=None):
     dd = doc_dir_of(doc, out_root)
     have = {k: bool(f(dd)) for k, f in ARTIFACTS.items()}
     res = {}
-    for sid in ALL_IDS:   # 含独立段 layoutx；GUI 菜单仍只列 STAGES 的 15 段
+    for sid in ORDER:
         need_pdf = BY_ID[sid][5]
-        pdf = _find_pdf(doc) if need_pdf else None
+        pdf = _find_pdf(doc, out_root) if need_pdf else None
         miss = _stage_missing(sid, dd, have, pdf)
         res[sid] = (not miss, miss, pdf)
     return res
 
 
-def _find_pdf(doc):
-    if os.path.isdir(UP):
-        for f in sorted(os.listdir(UP)):
+def _find_pdf(doc, out_root=None):
+    uploads = os.path.join(os.path.dirname(os.path.abspath(out_root)), "uploads") if out_root else UP
+    if os.path.isdir(uploads):
+        for f in sorted(os.listdir(uploads)):
             if f.lower().endswith(".pdf") and re.sub(r"\.pdf$", "", f, flags=re.I) == doc:
-                return os.path.join(UP, f)
+                return os.path.join(uploads, f)
     return None
 
 
@@ -453,7 +383,7 @@ def plan(ids, doc, out_root=None):
     """当前产物快照下的 (按序 id 列表, 错误列表)，供菜单和命令行预览。"""
     avail = availability(doc, out_root)
     bad_meta = [i for i in ids if i not in BY_ID]
-    ordered = [i for i in ALL_IDS if i in set(ids)]
+    ordered = [i for i in ORDER if i in set(ids)]
     errs, ok = [], []
     for i in ordered:
         miss = avail[i][1]
@@ -476,7 +406,7 @@ def run(doc, ids, pdf=None, out_root=None, log=print):
     dd = doc_dir_of(doc, out_root)
     _check_registry()
     ids = list(ids)
-    todo = [i for i in ALL_IDS if i in set(ids)]
+    todo = [i for i in ORDER if i in set(ids)]
     unknown = [i for i in ids if i not in BY_ID]
     results = {}
     if unknown:
@@ -484,12 +414,9 @@ def run(doc, ids, pdf=None, out_root=None, log=print):
             log("[阶段] 拒绝 未知阶段: " + sid)
         return {"doc": doc, "results": results, "ok": False,
                 "error": "未知阶段: " + ", ".join(unknown)}
-    if layoutx_active(out_root) and set(ids).intersection(LEGACY_META_IDS):
-        return {"doc": doc, "results": results, "ok": False,
-                "error": "工作区已切换 layoutx，请使用 layoutx_live 重算元数据"}
     if not todo:
         return {"doc": doc, "results": results, "ok": False, "error": "无可执行阶段: 未选择"}
-    pdf = pdf or _find_pdf(doc)
+    pdf = pdf or _find_pdf(doc, out_root)
     ctx = {"doc": doc, "doc_dir": dd, "out_root": out_root, "pdf": pdf,
            "log": log, "sizes": _sizes(dd) if ARTIFACTS["pages"](dd) else []}
     for pos, sid in enumerate(todo):
@@ -649,18 +576,10 @@ def run_one_child(job, log=print, out_root=None):
     return run_batch([job], workers=1, log=log, out_root=out_root)[job["doc"]]
 
 
-def find_pdf(doc):
-    return _find_pdf(doc)
-
-
 # ---------- CLI ----------
 
 def _main(argv):
-    """唯一的命令行入口(2026-11-13 收口)。
-
-    历史上"跑一次"有 5 个命令: pipeline.py(全链) / stages.py(分段) / metadata.py(元数据) /
-    unify.py / merge_out.py。它们跑的是同一条链的不同切片, 用户得先记住"这次该用哪个"。
-    现在统一到本入口的子命令, 其余文件保留 CLI 只为向后兼容(且各自 import 本模块转发):
+    """工作台命令行入口。
 
         python stages.py list [doc]                 阶段表 + 该文档哪些能跑
         python stages.py <doc> <stage[,stage...]>   跑阶段(旧语法, 保持不变)
@@ -670,12 +589,6 @@ def _main(argv):
         python stages.py serve                     起浏览器工作台
         python stages.py ui                        起桌面工作台
     """
-    # --ws 工作区(2026-11-24): --ws > KCI_WS_ROOT > .gui_prefs.json 当前 > 主库, 口径与
-    # failures/meta_diff 相同(workspaces.resolve_ws_root)。只在 CLI 入口解析, GUI 导入
-    # 本模块不受影响。
-    # 台账 ws 键必须斜杠归一(E:/x 与 E:\x 同库): 环比按字符串相等, 环境变量时代
-    # 手敲正斜杠, resolve 的 abspath 返回反斜杠, 不归一的话同一库会被当两个工作区
-    # (2026-11-24 round 12 "首轮记录无对比" 实锤)。
     ws_val = None
     if "--ws" in argv:
         i = argv.index("--ws")
@@ -684,19 +597,22 @@ def _main(argv):
             return 2
         ws_val = argv[i + 1]
         del argv[i:i + 2]
+    if argv and argv[0] in ("serve", "web") and ws_val is None and not os.environ.get("KCI_WS_ROOT"):
+        ws_val = "main"
     try:
         _root, _name, _src = workspaces.resolve_ws_root(explicit=ws_val, here=HERE)
     except ValueError as e:
         print(str(e))
         return 2
+    _apply_ws(_root)
+    ws = workspaces.custom_workspace(_root) if _root else workspaces.get_workspace(HERE)
     if ws_val is not None or _root:
-        _apply_ws(_root)
         print("[工作区] %s (%s) · 来源 %s" % (_name, _root or os.path.join(HERE), _src))
 
     if not argv or argv[0] in ("list", "-l"):
         doc = argv[1] if len(argv) > 1 else None
         avail = availability(doc) if doc else {}
-        available_stages = set(workbench_ids())
+        available_stages = set(ORDER)
         for sid, group, label, hint, req, npdf in STAGES:
             if sid not in available_stages:
                 continue
@@ -733,11 +649,11 @@ def _main(argv):
             return 2
         docs = [x for x in re.split(r"[,\s]+", argv[1]) if x]
         spec = argv[2] if len(argv) > 2 and not str(argv[2]).startswith("-") else "all"
-        ids = workbench_ids() if spec == "all" else [x.strip() for x in spec.split(",") if x.strip()]
+        ids = ORDER if spec == "all" else [x.strip() for x in spec.split(",") if x.strip()]
         import archive
         jobs, skipped = [], []
         for d in docs:
-            if archive.is_archived(d):
+            if archive.is_archived(d, arch_root=ws.archive):
                 skipped.append("%s(已归档)" % d)
                 continue
             jobs.append({"doc": d, "ids": ids, "pdf": _find_pdf(d)})
@@ -765,31 +681,37 @@ def _main(argv):
     app = argv[0]
     if app == "archive":
         import archive
-        return archive._cli(argv[1:])
+        options = argv[1:]
+        if options and options[0] in ("add", "list", "check", "restore", "export"):
+            options = ["--" + options[0], *options[1:]]
+        return archive._cli(options, out_root=ws.out, up_root=ws.uploads, arch_root=ws.archive)
     if app == "audit":
         from metapy import audit_value
-        return audit_value._main(argv[1:])
+        return audit_value._main(argv[1:], out_root=ws.out)
     if app in ("serve", "web"):
+        if os.path.normcase(os.path.realpath(ws.root)) != os.path.normcase(os.path.realpath(HERE)):
+            print("浏览器工作台只服务主库。外部工作区请用 stages.py --ws <工作区> ui。")
+            return 2
         import subprocess, sys as _sys
         return subprocess.call([_sys.executable,
                                 os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp.py")])
     if app in ("ui", "gui"):
         import subprocess, sys as _sys
-        return subprocess.call([_sys.executable,
-                                os.path.join(os.path.dirname(os.path.abspath(__file__)), "gui.py")])
+        return subprocess.call([_sys.executable, os.path.join(HERE, "gui.py"),
+                                "--workspace-root", ws.root])
 
     doc = argv[0]
     # 已归档的文档不该再从命令行重跑: 产物在 archive/ 里, 再跑一遍会在 out/ 分裂出一份同名产物,
     # 之后归档清单与工作台各有一份, 恢复时还会撞"目标已存在"。要重跑先 --restore。
     import archive
-    if "--force" not in argv and archive.is_archived(doc):
+    if "--force" not in argv and archive.is_archived(doc, arch_root=ws.archive):
         print("拒绝: %s 已在归档中 (archive/%s)。\n"
-              "  恢复: python archive.py --restore %s\n"
+              "  恢复: python stages.py --ws \"%s\" archive restore %s\n"
               "  或加 --force 强行重跑(会在 out/ 另生一份产物)"
-              % (doc, doc, doc))
+              % (doc, doc, ws.root, doc))
         return 2
     spec = argv[1] if len(argv) > 1 else "all"
-    ids = workbench_ids() if spec == "all" else [x.strip() for x in spec.split(",") if x.strip()]
+    ids = ORDER if spec == "all" else [x.strip() for x in spec.split(",") if x.strip()]
     pdf = None
     if "--pdf" in argv:
         pdf = argv[argv.index("--pdf") + 1]

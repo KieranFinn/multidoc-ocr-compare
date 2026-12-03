@@ -2,7 +2,7 @@
 """三渠道 OCR 主链路编排。
 
 pipeline_io.py 负责获取/归档/标定/适配，viewer.py 负责查看器与元数据面板。
-本模块保留原有函数与常量 re-export，兼容 merge_out/unify/metapy/_attic 的旧 import。
+本模块保留原有函数与常量 re-export，兼容 merge_out/unify/metapy 的旧 import。
 """
 import os, re, io, json, argparse, datetime, time
 import pipeline_io as _io
@@ -135,11 +135,11 @@ def _cached_channel_dir(out, ch):
     return None
 
 
-def fetch_channels(doc, pdf, out, chans_in, echo=None):
+def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None):
     """② 渠道获取(独立可跑, stages.py 与 main 共用一份实现)。
 
     返回 (chans, SRC_KIND)。chans_in 里已给的渠道(命令行/inbox 指定)原样保留不再获取;
-    其余走 API/缓存/inbox 兜底。产物只落 out/raw/<ch>(_api), 无 PDF 就无法重取。
+    其余依次查 inbox、自动命令、缓存和已启用的 API。无 PDF 就无法重取。
 
     MinerU 只走云端 API(2026-11-13 移除桌面版 CDP 驱动): API 失败就是这一路失败,
     不再回落到驱动本地 App。理由见 README「渠道获取」——桌面驱动的成功依赖窗口焦点、
@@ -148,7 +148,7 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None):
     log_ = echo or log
     chans = dict(chans_in)
     SRC_KIND = {k: "命令行参数" for k, v in chans.items() if v}  # 渠道来源标注, 末尾汇总一目了然
-    found = scan_inbox(doc)
+    found = scan_inbox(doc, inbox=os.path.join(workspace_root, "inbox")) if workspace_root else scan_inbox(doc)
     for k, v in chans.items():
         if not v and k in found:
             chans[k] = found[k]; SRC_KIND[k] = "inbox"
@@ -289,14 +289,20 @@ def main(argv=None):
     ap.add_argument("--no-unify", action="store_true", help="不跑归一化层(unify.py), 只出单渠道+1:3 对照")
     ap.add_argument("--no-merge", action="store_true", help=r"不出跨渠道合并产物 merged\page_N.json / merged.json / merged.md")
     a = ap.parse_args(argv)
-    global CFG, CFG_FP
+    global CFG
     _io.CFG_FP = CFG_FP
-    CFG = ensure_cfg()   # 惰性配置入位(模块导入时已不再读盘)
-    if a.channels:  # 显式 --channels: 全配置读取改走该文件(demo/CI 用), 不叠加 channels.local.json 与环境变量
-        CFG_FP = os.path.abspath(a.channels)
-        _io.CFG_FP = CFG_FP
-        CFG = load_cfg(a.channels, use_env=False, use_local=False)
-        _io.CFG = CFG
+    if not a.channels:
+        CFG = _io.CFG = load_cfg()
+        return _run(a)
+    saved = CFG, _io.CFG, _io.EXPLICIT_CFG
+    CFG = _io.CFG = _io.EXPLICIT_CFG = load_cfg(a.channels, use_env=False, use_local=False)
+    try:
+        return _run(a)
+    finally:
+        CFG, _io.CFG, _io.EXPLICIT_CFG = saved
+
+
+def _run(a):
     doc = doc_of(a.pdf)     # "xxx (1).pdf" -> "xxx"; 归一化复制后缀, 防 inbox 匹配失败
     out = a.out or os.path.join(ROOT, "out", doc)
     _start_ms = int(time.time() * 1000)
@@ -306,8 +312,10 @@ def main(argv=None):
 
     sizes = render_pages(a.pdf, pages_dir)
 
+    workspace_root = os.path.dirname(os.path.dirname(os.path.abspath(out)))
     chans, SRC_KIND = fetch_channels(doc, a.pdf, out,
-                                     {"mineru": a.mineru, "dots": a.dots, "paddle": a.paddle})
+                                     {"mineru": a.mineru, "dots": a.dots, "paddle": a.paddle},
+                                     workspace_root=workspace_root)
 
     jobs = [
         ("mineru", "MinerU（云端 API·非OCR）", lambda s: adapt_mineru(s, sizes, mineru_calib_key(s),
@@ -376,6 +384,7 @@ def main(argv=None):
 
     cmp_fp = os.path.join(out, "viewer_compare.html")
     unified_driven = False
+    merged_this_run = False
     if any(v is not None for v in per_ch.values()):
         udir = os.path.join(out, "unified")
         # 跨渠道合并产物: 复用 merge_out 的 merge_doc(与独立 CLI 同一实现, 不再要求手工另跑)
@@ -383,6 +392,7 @@ def main(argv=None):
             try:
                 import merge_out
                 info = merge_out.merge_doc(doc, out, sizes=sizes, in_memory=per_ch)
+                merged_this_run = True
                 log("④ 合并产物: merged\\page_N.json x%d + merged.json + merged.md (%d 块)" % (info["pages"], info["blocks"]))
             except Exception as e:
                 log("④ 合并产物失败(不阻断查看器): %s" % e)
@@ -394,7 +404,7 @@ def main(argv=None):
                 log("④ 归一化层: %s" % (ustat if isinstance(ustat, str) else json.dumps(ustat, ensure_ascii=False)[:400]))
             except Exception as e:
                 log("④ 归一化层失败(👁 退回临时聚组): %s" % e)
-        upages, unified_driven = _load_fresh_unified(udir, t0)
+        upages, unified_driven = (None, False) if a.no_unify else _load_fresh_unified(udir, t0)
         # ④ 中间查看器也带 metadata: 本轮 ⑥ 尚未跑, 挂盘上上一轮的总览——重跑中途刷新页面不再"总览消失"
         meta4 = None
         mfp4 = os.path.join(out, "metadata.json")
@@ -415,12 +425,12 @@ def main(argv=None):
 
     # ⑥ 后链(2026-11-11 接线): 元数据阶段链 → ner_lite → 终版对照查看器(带元数据带+实体面板)。
     # 放一篇新 PDF 即全自动产出全部产物; webapp 拖入走同一 main, 一处接线两端生效。
-    # 各步失败只记日志不阻断; ner_lite 烧 LLM token, 开关 channels.json llm.ner_lite_auto(默认开)+KCI_LLM_KEY。
+    # 各步失败只记日志不阻断；NER 使用本轮配置的模型和凭证。
     _out_root = os.path.dirname(os.path.abspath(out))
     import stages as _stages
     _chain_fails = []
     if unified_driven:
-        processed = _stages.run(doc, _stages.workbench_meta_ids(_out_root),
+        processed = _stages.run(doc, _stages.META_IDS,
                                 pdf=a.pdf, out_root=_out_root, log=lambda _s: None)
         for name, result in processed["results"].items():
             if result["skipped"]:
@@ -435,16 +445,16 @@ def main(argv=None):
     elif not a.no_unify:
         _chain_fails.append("unify")
         log(u"⑥ 元数据失败: 本轮没有生成可用的归一化层")
-    _llm_cfg = (load_cfg().get("llm") or {})
-    # KCI_SKIP_NER=1: 本次调用跳过 ner 阶段(GUI "快速重跑" 用; 元数据/查看器照出, 只是不烧 LLM)
-    if _llm_cfg.get("ner_lite_auto", True) and os.environ.get("KCI_LLM_KEY") \
-            and not os.environ.get("KCI_SKIP_NER"):
+    import ner_lite as _nl
+    _llm_cfg = CFG.get("llm") or {}
+    if (_llm_cfg.get("ner_lite_auto", True) and not os.environ.get("KCI_SKIP_NER")
+            and _nl.has_configured_channel(_llm_cfg)):
         try:
-            import ner_lite as _nl
             _model = _nl.make_model(_llm_cfg)
             _product, _audit = _nl.run_doc(doc, _model,
                     echo=lambda s: log(u"  ner_lite| %s" % s), out_root=_out_root)
-            _nl.write_outputs(doc, _product, _audit)
+            from workspaces import entity_output
+            _nl.write_outputs(doc, _product, _audit, dst=entity_output(_out_root))
             log(u"⑥ ner_lite: 提名 %d 准入 %d 记录 %d" % (
                 _audit["counts"]["nominations"], _audit["counts"]["admitted"],
                 _audit["counts"]["records"]))
@@ -452,11 +462,12 @@ def main(argv=None):
             _chain_fails.append(u"ner")
             log(u"⑥ ner_lite 失败(不阻断): %s" % str(e)[:150])
     else:
-        log(u"⑥ ner_lite 跳过(ner_lite_auto 关 / KCI_LLM_KEY 缺 / 本次跳 NER)")
+        log(u"⑥ ner_lite 跳过(未启用或没有可用的模型配置和凭证)")
     try:
         from metapy.llmrep import rebuild_viewer
-        rebuild_viewer(doc, _out_root)
-        log(u"⑥ 终版对照查看器已重建(元数据带+实体面板)")
+        if merged_this_run:
+            rebuild_viewer(doc, _out_root, use_unified=unified_driven)
+            log(u"⑥ 终版对照查看器已重建(元数据带+实体面板)")
     except Exception as e:
         _chain_fails.append(u"viewer")
         log(u"⑥ 终版查看器重建失败(不阻断): %s" % str(e)[:120])

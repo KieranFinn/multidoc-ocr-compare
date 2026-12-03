@@ -18,6 +18,10 @@ ORG_WORDS = (r"대학교|대학원|대학|연구소|연구원|학과|학부|센�
              r"|진흥원|교육원|고등학교|중학교|초등학교|학교|병원|재단|학회|기관"
              r"|University|College|Institute|Department")
 
+# KO-02a 本 parser 专用机构词表: 在全局 ORG_WORDS 之上补中小学英文 'School',
+# 不改全局以免波及 parse_org_paren 等其它 parser(1124 12 篇小学署名实证)。
+NAME_PAREN_ORG_WORDS = ORG_WORDS + r"|School|Elementary|Secondary|High\s*School"
+
 RULES = {
     "pipe_sep": ("署名行含竖线：single/multi + pipe_sep",
                  "merged/unified 同一行的竖线两侧文本 + 框坐标",
@@ -28,6 +32,9 @@ RULES = {
     "roman_comma_star": ("长行逗号倒置署名：Surname, Given* 中点并列",
                          "长行由中点分隔且每段为 'Surname, Given' + 星标",
                          "长行超过短署名行的长度门槛，旧 roman_star 弃权、roman_plain 不接受逗号"),
+    "name_paren_org": ("姓名+括号机构职称：'<姓名> (<机构>, <职称>)' 单行",
+                       "整行一个括号块、括号内 ORG_WORDS、名字为韩文逐字分写或拉丁 Surname, Given",
+                       "1124 미래음악교육연구 87 篇：尾部括号使 roman_star fullmatch 失败, 逐字韩文名又不被 org_paren 连续 2-5 字接受"),
     "org_paren": ("韩文名后紧跟括号机构：org_inline",
                   "行文本 '人名(机构 职称)' 形态",
                   "KCI11_17 有大量 '人名(机构 职称)' 形态，机构在括号内而非独立行"),
@@ -161,6 +168,17 @@ def dispatch(line, labels=None):
     labels = set(labels or [])
     if re.search(r"[|｜┃]", s):
         return "pipe_sep"
+    # 2026-12-02 KO-02a: '<姓名> (<机构 职称>)' 单行形态优先于 roman_star / spaced_role,
+    # 否则尾部括号会让二者的 fullmatch 失败而漏抽。必须与 parser 同一判据。
+    _np = re.fullmatch(r"(.{2,60}?)\s*\(([^()]{3,90})\)\s*" + STAR + r"*\s*", s)
+    if _np and len(s) <= 120 and re.search(NAME_PAREN_ORG_WORDS, _np.group(2), re.I):
+        _n = _np.group(1).strip()
+        # 连续 2-5 字韩文名由 org_paren 处理(不得抢); 只接逐字分写韩文或拉丁名
+        _spaced_ko = bool(re.search(r"\s", _n)) and re.fullmatch(r"(?:[가-힣]{1,2}\s*){2,5}", _n)
+        _latin = re.fullmatch(r"[A-Z][A-Za-z'.\-]{1,30}\s*,\s*[A-Z][A-Za-z' .\-]{1,49}", _n) \
+            or re.fullmatch(r"[A-Z][A-Za-z'.\-]{1,20}(?:\s+[A-Z][A-Za-z'.\-]{1,20}){1,3}", _n)
+        if _spaced_ko or _latin:
+            return "name_paren_org"
     if len(s) <= 80 and re.search(r"[A-Z][A-Za-z'.-]{1,30}\s*,\s*[A-Z][A-Za-z' .-]{1,50}", s):
         return "roman_star"
     if roman_comma_star_parts(s):
@@ -254,6 +272,54 @@ def parse_roman_plain(line, u, ctx):
         if a:
             out.append(a)
     return out
+
+
+@register("name_paren_org")
+def parse_name_paren_org(line, u, ctx):
+    """署名行 '<姓名> (<机构>, <职称>)' 形态(2026-12-02 KO-02a)。
+
+    两种实证体例(1124 미래음악교육연구 87 篇):
+      英文 'Kim, Gi Su (Chinju National University of Education, Professor)'
+      韩文 '박 지 영(수원대학교 특임교수)' / '김 기 수(진주교육대학 교수)**'
+    既有 parse_roman_star 的 fullmatch 不接受尾部括号, parse_org_paren 要求连续
+    [가-힣]{2,5}, parse_spaced_role 要求角色词在名字前 —— 三处都不覆盖本形态。
+    只认整行一个括号块 + 括号内 ORG_WORDS 证据; 投稿/基金/标题行不进。
+    """
+    s = clean_line(line)
+    if len(s) > 120:
+        return []
+    m = re.fullmatch(r"(.{2,60}?)\s*\(([^()]{3,90})\)\s*(" + STAR + r"*)\s*", s)
+    if not m:
+        return []
+    name_raw, inner, marks = m.group(1).strip(), m.group(2).strip(), m.group(3)
+    if not re.search(NAME_PAREN_ORG_WORDS, inner, re.I):
+        return []
+    # 姓名守卫: 韩文=2-5 个单字(允许空格)/拉丁=2-4 词或 'Surname, Given'
+    ko = bool(re.search(r"\s", name_raw)) and re.fullmatch(r"(?:[가-힣]{1,2}\s*){2,5}", name_raw)
+    latin = re.fullmatch(r"[A-Z][A-Za-z'.\-]{1,30}\s*,\s*[A-Z][A-Za-z' .\-]{1,49}", name_raw) \
+        or re.fullmatch(r"[A-Z][A-Za-z'.\-]{1,20}(?:\s+[A-Z][A-Za-z'.\-]{1,20}){1,3}", name_raw)
+    if not (ko or latin):
+        return []
+    name = re.sub(r"\s+", "", name_raw) if ko else name_raw
+    if len(name) > 40 or re.search(r"\d|@|https?://|www\.", name):
+        return []
+    # 括号内末段若为职称词则剥出 role, 其余作机构(本 parser 局部词表, 不改全局 ROLE_WORDS)
+    role_rx = re.compile(r"(?:" + ROLE_WORDS + r"|특임교수|초빙교수|겸임교수|객원교수|명예교수|"
+                         r"전임교수|부교수|조교수|대학원생|석사과정|박사과정|교사|"
+                         r"Professor|Lecturer|Associate\s+Professor|Assistant\s+Professor|"
+                         r"Researcher|Director|Doctor\s+course|Teacher)", re.I)
+    parts = [p.strip() for p in re.split(r"[,，]", inner) if p.strip()]
+    affiliation, role = inner, None
+    if len(parts) >= 2 and role_rx.fullmatch(parts[-1]):
+        affiliation = ", ".join(parts[:-1])
+        role = parts[-1]
+    elif len(parts) == 1:
+        m_role = re.search(r"\s+(" + role_rx.pattern + r")\s*$", inner)
+        if m_role:
+            affiliation, role = inner[:m_role.start()].strip(), m_role.group(1)
+    a = author(name, markers=marks, affiliation=affiliation, role=role, line=s, u=u,
+               parser="name_paren_org", votes=ctx["votes"](s))
+    return [a] if a else []
 
 
 @register("org_paren")

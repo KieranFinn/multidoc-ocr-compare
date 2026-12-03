@@ -139,6 +139,18 @@ _MANUAL = {
                       "note": u"2026-11-24 KCI11_17 刊头/DOI 双实证; OCR 粘连变体由 issue._latin_jname 归一"},
     "10.22957/mses": {"journal": u"다문화사회와 교육연구", "journal_en": None, "source": "manual",
                       "note": u"2026-11-24 13573745 DOI 前缀+页脚 '다문화사회와 교육연구 10집' 双实证"},
+    # 2026-12-02 收敛轮(T03): 1124 工作区 DOI 前缀 → 刊名, 均从同前缀已修好篇目的
+    # metadata.journal 反查得到(页眉亦印同名), 只填空不覆盖。
+    "10.20926/etpiyc": {"journal": u"영유아교육: 이론과 실천", "journal_en": None,
+                        "source": "manual", "note": u"2026-12-02 1124 前缀 150 次; 页眉 '영유아교육: 이론과 실천 제N권' 实证"},
+    "10.23214/kura": {"journal": u"도시재생", "journal_en": None,
+                      "source": "manual", "note": u"2026-12-02 1124 前缀 63 篇; 页眉 '도시재생 N권 M호' 实证"},
+    "10.31216/bdl": {"journal": "Brain, Digital, & Learning", "journal_en": None,
+                     "source": "manual", "note": u"2026-12-02 1124 前缀 45 篇; 页眉同名 4 篇已修好反查"},
+    "10.30902/jrea": {"journal": "Journal of Real Estate Analysis", "journal_en": None,
+                      "source": "manual", "note": u"2026-12-02 1124 页眉仅剩 DOI 的 2 篇; 同前缀 136 篇佐证"},
+    "10.22874/kaba": {"journal": u"행동분석·지원연구", "journal_en": "Journal of Behavior Analysis and Support",
+                      "source": "manual", "note": u"2026-12-02 1124 前缀; 同刊已修好 54 篇反查"},
 }
 _REGISTRY_CACHE = None
 
@@ -195,6 +207,109 @@ def journal_from_name(text):
             if len(name) >= 8 and name in folded:
                 return row.get("journal"), row.get("journal_en")
     return None, None
+
+
+# ---- 同刊异名注册表(JX-03, 2026-12-03) ----
+# 只登记"主名 + 末尾 (括注别名)"结构。证据来自只读 KCI 工作簿"ODPS原库条目"的
+# journal_kci_id / j_issn(_p/_e) / a_doi: 同一 (主名,括注) 组全为单一 KCI 刊号、
+# 单一 ISSN 与一致的 DOI 前缀, 即同刊注册记录; cross=工作簿内 ODPS 主名无括注、
+# 同 KCI 刊号且同 DOI 前缀的行数(交叉印证 ODPS 自身亦用主名)。
+# years 为该别名适用的出版年闭区间; 区间外或年份缺失一律不判同刊异名。
+# 证据不足者(如 n=1 且 cross=0 的 현대유럽철학연구|RCEP)不入表, 留 diff 待核。
+JOURNAL_ALIASES = [
+    dict(main="한국과 국제사회", tail="코발소",
+         kci="SER000004888", issn="2508-8300", eissn="2671-5694", doi_prefix="10.22718/kga",
+         years=("2021", "2025"), cross=5, n=775,
+         evidence="KCI SER000004888; pISSN 2508-8300 / eISSN 2671-5694; DOI 10.22718/kga; "
+                  "5 行 ODPS 主名无括注同 ID 同前缀交叉印证"),
+    dict(main="한국과 세계", tail="코아셈스",
+         kci="SER000005440", issn="2671-7875", eissn="2714-0709", doi_prefix="10.22743/kwr",
+         years=("2023", "2025"), cross=6, n=421,
+         evidence="KCI SER000005440; pISSN 2671-7875 / eISSN 2714-0709; DOI 10.22743/kwr; "
+                  "6 行 ODPS 主名无括注同 ID 同前缀交叉印证; 亦见 _MANUAL kwr 族"),
+    dict(main="사물인터넷융복합논문지", tail="JKIOTS",
+         kci="SER000005386", issn="2466-0078", eissn="", doi_prefix="10.20465/kiots",
+         years=("2021", "2025"), cross=3, n=380,
+         evidence="KCI SER000005386; pISSN 2466-0078; DOI 10.20465/kiots; "
+                  "3 行 ODPS 主名无括注同 ID 同前缀交叉印证"),
+    dict(main="한국진로창업경영학회지", tail="KCEBA",
+         kci="SER000005632", issn="2586-5242", eissn="", doi_prefix="10.48206/kceba",
+         years=("2022", "2025"), cross=0, n=196,
+         evidence="KCI SER000005632; pISSN 2586-5242; DOI 10.48206/kceba; "
+                  "196 行同 ID 同 ISSN; 无主名无括注行, 靠注册 ID 确认"),
+    dict(main="IDEC Journal of Integrated Circuits and Systems", tail="JICAS",
+         kci="SER000005201", issn="", eissn="2384-2113", doi_prefix="10.23075/jicas",
+         years=("2022", "2025"), cross=0, n=138,
+         evidence="KCI SER000005201; eISSN 2384-2113; DOI 10.23075/jicas; "
+                  "138 行同 ID 同 eISSN"),
+    dict(main="Journal of North Korea Studies", tail="JNKS",
+         kci="SER000004406", issn="2384-3624", eissn="", doi_prefix="10.34266/jnks",
+         years=("2019", "2025"), cross=0, n=72,
+         evidence="KCI SER000004406; pISSN 2384-3624; DOI 10.34266/jnks; 72 行同 ID 同 ISSN"),
+    dict(main="인권연구", tail="JHRS",
+         kci="SER000005606", issn="2635-4632", eissn="2765-6748", doi_prefix="10.22976/jhrs",
+         years=("2022", "2025"), cross=1, n=57,
+         evidence="KCI SER000005606; pISSN 2635-4632 / eISSN 2765-6748; DOI 10.22976/jhrs; "
+                  "1 行 ODPS 主名无括注同 ID 同前缀交叉印证"),
+    dict(main="구성주의유아교육연구", tail="scece",
+         kci="SER000004863", issn="2384-0048", eissn="", doi_prefix="10.23197/scece",
+         years=("2023", "2025"), cross=0, n=57,
+         evidence="KCI SER000004863; pISSN 2384-0048; DOI 10.23197/scece; 57 行同 ID 同 ISSN"),
+    dict(main="생명, 윤리와 정책", tail="Bio, Ethics and Policy",
+         kci="SER000004878", issn="2508-8750", eissn="2508-9153", doi_prefix="10.23183/konibp",
+         years=("2021", "2025"), cross=0, n=54,
+         evidence="KCI SER000004878; pISSN 2508-8750 / eISSN 2508-9153; DOI 10.23183/konibp; "
+                  "54 行同 ID 同 ISSN; 括注为英译刊名"),
+    dict(main="국방품질연구논집", tail="JDQS",
+         kci="SER000005888", issn="2671-4744", eissn="2671-9673", doi_prefix="10.23199/jdqs",
+         years=("2024", "2025"), cross=0, n=53,
+         evidence="KCI SER000005888; pISSN 2671-4744 / eISSN 2671-9673; DOI 10.23199/jdqs; "
+                  "亦见 _MANUAL/FAMILIES jdqs 族"),
+    dict(main="생태환경과 역사", tail="JEEH",
+         kci="SER000005525", issn="2466-0310", eissn="", doi_prefix="10.23202/jeeh",
+         years=("2023", "2025"), cross=3, n=28,
+         evidence="KCI SER000005525; pISSN 2466-0310; DOI 10.23202/jeeh; "
+                  "3 行 ODPS 主名无括注同 ID 同前缀交叉印证"),
+    dict(main="중국사회과학논총", tail="KJCSS",
+         kci="SER000005439", issn="2671-4035", eissn="2671-4035", doi_prefix="10.23192/kjcss",
+         years=("2023", "2025"), cross=0, n=26,
+         evidence="KCI SER000005439; ISSN 2671-4035; DOI 10.23192/kjcss; "
+                  "亦见 _MANUAL/FAMILIES kjcss 族"),
+    dict(main="기록과 정보·문화 연구", tail="The Korean Journal of Archival, Information and Cultural Studies",
+         kci="SER000004725", issn="2465-9266", eissn="", doi_prefix="10.23035/kaics",
+         years=("2023", "2023"), cross=1, n=1,
+         evidence="KCI SER000004725; pISSN 2465-9266; DOI 10.23035/kaics; "
+                  "1 行 ODPS 主名无括注同 ID 同前缀交叉印证; 括注为英译刊名"),
+]
+
+
+def _alias_norm(value):
+    """刊名别名比对键: NFKC 无关, 仅去所有空白 + casefold, 保留标点结构。"""
+    return re.sub(r"\s+", "", str(value or "")).casefold()
+
+
+def journal_alias(local, odps, year=None):
+    """严格匹配 ``主名`` vs ``主名 (别名)`` 且别名已注册、年份适用时返回登记行。
+
+    仅末尾单尾括号参与; 括号内容等于主名(OD-02 重复同名)或别名未注册、
+    年份缺失/越界都返回 None, 由调用方保留 diff。
+    """
+    for plain, extended in ((local, odps), (odps, local)):
+        p = _alias_norm(plain)
+        e = _alias_norm(extended)
+        m = re.search(r"\(([^()]*)\)$", e)
+        if not m:
+            continue
+        body, tail = e[:m.start()], m.group(1)
+        if not body or _alias_norm(body) != p or not tail:
+            continue
+        for row in JOURNAL_ALIASES:
+            if _alias_norm(row["main"]) == p and _alias_norm(row["tail"]) == _alias_norm(tail):
+                years = row.get("years") or ()
+                if years and (year is None or not (str(years[0]) <= str(year) <= str(years[-1]))):
+                    return None
+                return row
+    return None
 
 
 def build_registry(out_root="out", write=True):
@@ -277,6 +392,30 @@ def issue_ledger(out_root="out"):
     _ILL_CACHE["sig"] = sig
     _ILL_CACHE["ledger"] = ledger
     return ledger
+
+
+def year_by_volume(journal, volume, ledger):
+    """同刊同卷 → 唯一出版年; 多年份冲突或无佐证返回 None(不臆造)。
+
+    2026-12-02 收敛轮(T04): 1124 单缺出版年 201 篇中 128 篇可由同刊同卷的
+    ≥2 篇已修好篇目反查到唯一年份(如 기술경영 vol.10 → 2025, 9 篇佐证)。
+    ledger 复用 issue_ledger(out_root), 不另建台账。
+    """
+    if journal is None or volume is None:
+        return None
+    # 刊名污染守卫: ISSN 串/数字残片不能当同刊匹配键(1124 1 篇实证)。
+    if re.search(r"(?i)ISSN|pISSN|eISSN|\d{4}-\d{4}", str(journal)):
+        return None
+    ent = ledger.get(_FOLD(str(journal)))
+    if not ent:
+        return None
+    years = set()
+    for (year, vol, _iss), docs in ent.get("issues", {}).items():
+        if year is not None and str(vol) == str(volume) and docs:
+            years.add(year)
+    if len(years) == 1:
+        return years.pop()
+    return None
 
 
 def fit_issue(journal, year, pages, ledger, *, exclude_doc=None):

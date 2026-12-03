@@ -30,8 +30,7 @@ x/y 各用各的缩放比 —— 这一点很关键: MinerU 的源空间是**横
 
 `cal()` 允许该渠道的 `src_w/src_h` 缺省或写成 `null`: 此时返回
 `(page_w, page_h, x_off|0, y_off|0)`, 即**按原样使用**引擎坐标(公式退化为 `x_page = x_engine`)。
-离线 demo 与 CI 就靠这个免标定 —— `examples/demo/channels.json` 里三渠道全是 `null`,
-而 demo 的输入 JSON 用的是 150dpi 页图像素坐标, 所以两者直接对齐。
+运行 `python tests/fixtures/offline_ocr/make_demo.py` 生成离线夹具和 `demo/channels.json`。MinerU 使用 521×688 页图像素，dots 和 Paddle 使用归一化坐标。
 真实引擎不要用 identity, 除非你确认它导出的就是页图像素。
 
 ## 怎么重校
@@ -44,8 +43,6 @@ x/y 各用各的缩放比 —— 这一点很关键: MinerU 的源空间是**横
 5. 改完直接刷新查看器重跑 `pipeline.py` 即可, 运行期每次 `cal()` 都重读配置, 不用重启服务。
 
 校准质量用 IoU 量化: 把 mineru 块与 dots 归一化块按文本前缀配对, 逐块算 IoU 取均值。
-本仓库自带的 13 篇实测: 标定正确时单篇平均 IoU 0.55–0.82; 少一段 `mineru_api` 就掉到 0.01 量级
-(`caption_audit.py` 也走同一套标定, 题注对齐同样能当校准验证)。
 `> 0.5` 基本可认为是"同一块被正确对齐", `< 0.05` 则是坐标系整体错位, 不是精度问题。
 
 ## 已废弃的做法(留档)

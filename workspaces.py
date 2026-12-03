@@ -5,6 +5,25 @@ import os
 import re
 
 
+def _artifact_root(out, subdir, previous):
+    out = os.path.abspath(out)
+    current = os.path.join(out, subdir)
+    old = os.path.join(os.path.dirname(out), previous)
+    return old if not os.path.isdir(current) and os.path.isdir(old) else current
+
+
+def layout_mirror(out):
+    return _artifact_root(out, "_layoutx", "out_layout")
+
+
+def entity_root(out):
+    return _artifact_root(out, "_ner", "out_llm_trial")
+
+
+def entity_output(out):
+    return os.path.join(entity_root(out), "fds_extract", "ner_lite")
+
+
 class Workspace(object):
     def __init__(self, name, root, uploads, out, ner_root, history, notes):
         self.name = name
@@ -33,7 +52,7 @@ def get_workspace(root, name="main"):
     if name == "main":
         return Workspace("main", root,
                          os.path.join(root, "uploads"), os.path.join(root, "out"),
-                         os.path.join(root, "out_llm_trial"),
+                         entity_root(os.path.join(root, "out")),
                          os.path.join(root, "gui_runs.jsonl"),
                          os.path.join(root, "gui_notes.json"))
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", name or ""):
@@ -41,7 +60,7 @@ def get_workspace(root, name="main"):
     base = os.path.join(root, "workspaces", name)
     return Workspace(name, base,
                      os.path.join(base, "uploads"), os.path.join(base, "out"),
-                     os.path.join(base, "out_llm_trial"),
+                     entity_root(os.path.join(base, "out")),
                      os.path.join(base, "gui_runs.jsonl"),
                      os.path.join(base, "gui_notes.json"))
 
@@ -50,7 +69,7 @@ def custom_workspace(path):
     path = os.path.abspath(path)
     name = os.path.basename(path.rstrip(os.sep)) or "workspace"
     return Workspace(name, path, os.path.join(path, "uploads"), os.path.join(path, "out"),
-                     os.path.join(path, "out_llm_trial"), os.path.join(path, "gui_runs.jsonl"),
+                     entity_root(os.path.join(path, "out")), os.path.join(path, "gui_runs.jsonl"),
                      os.path.join(path, "gui_notes.json"))
 
 
@@ -65,7 +84,7 @@ def list_workspaces(root, custom=None):
 
 
 def resolve_ws_root(explicit=None, here=None, prefs_fp=None):
-    """工作区根解析(2026-11-24 起 stages/failures/meta_diff 三 CLI 共用口径):
+    """解析阶段入口、ODPS 工具等 CLI 共用的工作区根目录。
       --ws 显式值 > 环境变量 KCI_WS_ROOT > GUI 当前工作区(.gui_prefs.json) > 主库(空串)。
     返回 (root, name, source): root 为绝对路径(空串=主库); source 是决策出处,
     CLI 开跑前打印一行 —— "以为在跑 KCI11_17 其实在跑主库"这类口径错已实锤过

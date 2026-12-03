@@ -9,13 +9,14 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = os.path.dirname(HERE)
 sys.path.insert(0, PIPE)
+from workspaces import layout_mirror
 from metapy import front, langid
 from fingerprint import clean, is_abstract, is_keywords, listed_byline, load, margin, title_candidate
 import profile as layout_profile
 import signature
 
 ROOT = os.path.join(PIPE, "out")
-NEW = os.path.join(PIPE, "out_layout")
+NEW = layout_mirror(ROOT)
 
 
 def configure(root=None, out=None):
@@ -2106,6 +2107,137 @@ def template_for_fingerprint(key):
     return None
 
 
+# --- 尾页英文署名证据（作者列表确定后的只读后处理，OD-05） ---
+# 只认"可信英文题名 -> 摘要正文"之间的整行署名结构；不猜罗马化、不按文档 ID 特判。
+_TAIL_ORG = re.compile(
+    r"\b(?:University|College|Institute|Department|School|Center|Centre|Laboratory|Academy|"
+    r"Hospital|Agency|Ministry|Faculty|Programme|Program|Professor|Researcher|Lecturer|"
+    r"Associate|Assistant|Emeritus|Visiting|Corresponding|Author|Studies|Journal|Review|"
+    r"Society|Education|Dissertation|Thesis|"
+    r"대학교|대학원|대학|연구소|연구원|학과|학부|센터|협회|병원|재단)\b", re.I)
+_TAIL_STOP = re.compile(
+    r"^\s*(?:<[^>]*>\s*)?(?:abstract|keywords?|key[\s-]*words?|references?|"
+    r"참고문헌|주제어|키워드|핵심어)\b", re.I)
+_TAIL_PROSE = re.compile(
+    r"^\s*(?:This|The|In|We|Our|Using|Based|Results|Findings|Methods|Conclusion|Overall)\b", re.I)
+_TAIL_NAME_COMMA = re.compile(r"([A-Z][A-Za-z'’.\-]{1,30})\s*,\s*([A-Z][A-Za-z'’.\- ]{1,49}?)\s*")
+_TAIL_NAME_TOKEN = re.compile(r"[A-Z][A-Za-z'’.\-]*")
+
+
+def _tail_name_surname(name):
+    """仅用于歧义检测：逗号形取姓，空格形取末词；不做任何罗马化。"""
+    return (name.split(",", 1)[0] if "," in name else name.split()[-1]).strip().casefold()
+
+
+def tail_roman_names(line):
+    """整行拉丁署名 -> [(原文拼写), ...]；含机构/正文/引文则整行弃权。"""
+    s = norm_spaces(line or "").strip()
+    s = re.sub(r"^[*#●○•▪※\s]+", "", s)
+    if not s or len(s) > 160:
+        return []
+    # 尾部括号机构与逗号机构从句都不属于姓名；连同竖线机构一起剥离。
+    while True:
+        m = re.search(r"\s*\(([^()]{2,120})\)\s*$", s)
+        if not (m and _TAIL_ORG.search(m.group(1))):
+            break
+        s = s[:m.start()].strip()
+    segments = [x.strip() for x in re.split(r"[|｜┃]", s) if x.strip()]
+    s = segments[0] if segments else s
+    while True:
+        m = re.search(r",\s*([^,]*)$", s)
+        if not (m and _TAIL_ORG.search(m.group(1))):
+            break
+        s = s[:m.start()]  # 保留姓名部分原有逗号与空格拼写
+    s = re.sub(r"\s*[*†‡¹²³⁴⁵⁶⁷⁸⁹]+\s*$", "", s).strip(" ,;.")
+    if not s or re.search(r"[가-힣]", s):
+        return []  # 姓名部分必须是拉丁字母，韩文机构已在上面剥离
+    names = []
+    for part in re.split(MID_DOTS + r"|∙", s):
+        part = re.sub(r"\s*[*†‡¹²³⁴⁵⁶⁷⁸⁹]+\s*$", "", part).strip(" ,;.")
+        if not part or _TAIL_ORG.search(part):
+            return []
+        if "," in part:
+            m = _TAIL_NAME_COMMA.fullmatch(part)
+            if not m or not re.search(r"[a-z]", m.group(2)):
+                return []
+        else:
+            tokens = part.split()
+            if not 2 <= len(tokens) <= 3 or not all(_TAIL_NAME_TOKEN.fullmatch(t) for t in tokens):
+                return []
+            if not any(re.search(r"[a-z]", t[1:]) for t in tokens):
+                return []
+        names.append(part)
+    return names
+
+
+def tail_byline_evidence(ps, title_en):
+    """在尾页英文题名与摘要正文之间找署名行，返回原文锚点；证据不足返回 None。"""
+    val = (title_en or {}).get("value")
+    if not val or re.search(r"[가-힣]", val) or len(re.findall(r"[A-Za-z]", val)) < 12:
+        return None
+    key = title_fold(val)
+    if not key:
+        return None
+    for p in sorted(ps or [], key=lambda z: z.get("page") or 0):
+        if int(p.get("page") or 0) <= 1:
+            continue
+        units = p.get("unified") or []
+        h, w = float(p.get("h") or 1), float(p.get("w") or 1)
+        for title_u in units:
+            text = norm_spaces(title_u.get("main_text") or "")
+            if (not text or re.search(r"[가-힣]", text)
+                    or title_u.get("type") not in ("Section-header", "Text")):
+                continue
+            folded = title_fold(text)
+            if folded != key and not (folded.startswith(key) and len(folded) - len(key) <= 20):
+                continue
+            box = title_u.get("box") or [0, 0, 0, 0]
+            lines = [(x, title_u) for x in text.splitlines()
+                     if x.strip() and not title_fold(x).startswith(key)]
+            for u in units:
+                if (u is title_u or u.get("type") in ("Page-header", "Page-footer", "Page-number")):
+                    continue
+                ub = u.get("box") or [0, 0, 0, 0]
+                if not (box[3] - 4 <= ub[1] <= box[3] + .35 * h):
+                    continue
+                if not (ub[2] > box[0] - .12 * w and ub[0] < box[2] + .12 * w):
+                    continue
+                for line in (norm_spaces(u.get("main_text") or "")).splitlines():
+                    lines.append((line, u))
+            for line, u in sorted(lines, key=lambda z: ((z[1].get("box") or [0])[1],
+                                                         (z[1].get("box") or [0, 0])[0])):
+                s = norm_spaces(line).strip()
+                if not s:
+                    continue
+                if _TAIL_STOP.match(s) or (len(s) >= 70 and _TAIL_PROSE.match(s)):
+                    break
+                names = tail_roman_names(s)
+                if names:
+                    return {"line": s, "uid": u.get("uid"), "box": u.get("box"),
+                            "page": int(p.get("page") or 0), "names": names,
+                            "title_uid": title_u.get("uid")}
+    return None
+
+
+def bind_tail_roman_byline(doc, ps, title_en, authors):
+    """仅给全部 roman 为空、人数一一对应的作者补写尾页印刷英文名。"""
+    if not authors or any((a.get("roman") or "").strip() for a in authors):
+        return authors
+    ev = tail_byline_evidence(ps, title_en)
+    if not ev or len(ev["names"]) != len(authors):
+        return authors
+    names = ev["names"]
+    if len(names) > 1 and (len(set(names)) != len(names)
+                           or len({_tail_name_surname(n) for n in names}) != len(names)):
+        return authors  # 同名/同姓无法排除错配，宁可留空
+    for author, name in zip(authors, names):
+        author["roman"] = name
+        author.setdefault("evidence", {})["tail_byline"] = {
+            "uid": ev["uid"], "page": ev["page"], "box": ev["box"],
+            "line": ev["line"], "title_uid": ev["title_uid"]}
+    return authors
+
+
 def extract(fp, clusters):
     key = tuple(fp["cluster_key"])
     observed_cluster_id = next((c["cluster_id"] for c in clusters if tuple(c["key"]) == key), None)
@@ -2240,6 +2372,8 @@ def extract(fp, clusters):
                  "affiliations": (extract_affiliations(p0, fp["title"], authors, fp["doc"])
                                   or front._xpage_affils(os.path.dirname(folder))), "keywords": ko_kw, "keywords_en": en_kw,
                  "abstain": abstain, "abstain_reason": abstain_reason})
+    # 作者/题名/机构都已定稿后再补写 roman：不改人数、顺序和其它字段，也不影响题名去污。
+    bind_tail_roman_byline(fp["doc"], ps, base.get("title_en"), base["authors"])
     # 低置信兜底：新路径完全没产出，且旧值多数项仍有渠道原文支持时保留旧值。
     # 这是画像未覆盖体例的保守回退，不改变任何已有新值，也不引入跨篇状态。
     prior = prior_metadata(fp["doc"])
@@ -2263,16 +2397,22 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--docs", nargs="*")
     ap.add_argument("--root", default=ROOT, help="数据集 out 目录（含 <doc>/unified 与 <doc>/merged）")
-    ap.add_argument("--out", default=NEW, help="本轮元数据输出目录")
+    ap.add_argument("--out", required=True, help="独立实验输出目录")
     ap.add_argument("--clusters", default=os.path.join(HERE, "clusters.json"))
     ap.add_argument("--fingerprints", default=os.path.join(HERE, "fingerprints.jsonl"))
     ap.add_argument("--disable-signature-rules", nargs="*", default=(),
                     help="A/B 开关：关闭指定署名 parser（规则 id 见 signature.RULES）")
     args = ap.parse_args()
+    output = os.path.normcase(os.path.realpath(args.out))
+    for path in (args.root, ROOT, layout_mirror(args.root), layout_mirror(ROOT)):
+        protected = os.path.normcase(os.path.realpath(path))
+        if output == protected or output.startswith(protected + os.sep):
+            ap.error("--out 必须是独立输出目录，不能指向正式产物或工作台镜像")
     configure(args.root, args.out)
     signature.configure_rules(args.disable_signature_rules)
     clusters = load(args.clusters)["cluster_list"]
-    fps = [json.loads(x) for x in open(args.fingerprints, encoding="utf-8")]
+    with open(args.fingerprints, encoding="utf-8") as fh:
+        fps = [json.loads(x) for x in fh if x.strip()]
     wanted = set(args.docs or [])
     count = 0
     for fp in fps:
@@ -2280,10 +2420,6 @@ def main():
             continue
         doc = fp["doc"]
         meta = extract(fp, clusters)
-        folder = os.path.join(NEW, doc)
-        os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, "metadata.json"), "w", encoding="utf-8") as f:
-            json.dump(meta, f, ensure_ascii=False, indent=1)
         try:
             from . import extended
         except ImportError:

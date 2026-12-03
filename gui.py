@@ -34,7 +34,6 @@ NOTES_FP = os.path.join(ROOT, "gui_notes.json")
 SINGLE_PORT = 8790   # 单实例互斥端口: bind 由内核原子完成, 无文件锁的 check-then-act 竞态窗
 CH = ("mineru", "dots", "paddle")
 CH_ZH = {"mineru": "MinerU", "dots": "dots.ocr", "paddle": "PaddleOCR"}
-NER_ROOT = os.path.join(ROOT, "out_llm_trial")   # ner_lite 产物, 仅用于"机构"的口径对齐
 
 # 质检口径已抽到 qc.py(2026-11-13): 归档要在**搬走产物之前**把质检状态快照进索引,
 # 而归档是 CLI 也能跑的路径, 不能为此把 tkinter 拖进依赖链。
@@ -188,8 +187,8 @@ def _ch_map(doc, out_dir=None):
 
 
 def _ner_done(dd, ner_root=None):
-    return os.path.isfile(os.path.join(ner_root or NER_ROOT, "fds_extract", "ner_lite",
-                                      os.path.basename(dd), "ner_lite.json"))
+    return os.path.isfile(os.path.join(ner_root or workspaces.entity_root(os.path.dirname(dd)),
+                                      "fds_extract", "ner_lite", os.path.basename(dd), "ner_lite.json"))
 
 
 def scan_docs(up=None, out_dir=None, ner_root=None, include_archived=True, arch_root=None):
@@ -199,7 +198,8 @@ def scan_docs(up=None, out_dir=None, ner_root=None, include_archived=True, arch_
     已归档的文档不出现在工作台(2026-11-13): 归档把 PDF 与 out/ 都移走了, 但索引是权威凭据,
     所以先按索引过滤一遍——否则手工把产物挪回来、或只归档了 PDF, 就会漏成一条"无PDF"的僵尸行。
     """
-    up, out_dir, ner_root = up or UP, out_dir or OUT, ner_root or NER_ROOT
+    up, out_dir = up or UP, out_dir or OUT
+    ner_root = ner_root or workspaces.entity_root(out_dir)
     try:
         done_docs = archive.archived_set(arch_root) if include_archived else set()
     except ValueError:
@@ -486,7 +486,7 @@ class Runner(object):
             append_history(rec, history_fp)
         # 不替用户补跑未勾选的阶段(2026-11-12 用户定: 耦合的地方不要一起重跑)。
         # 元数据/NER 变了而没勾 viewer, 只在日志里提醒一句, 由人决定要不要补一段。
-        if "viewer" not in ids and any(i in ids for i in stages.workbench_meta_ids(out_root) + ("ner",)):
+        if "viewer" not in ids and any(i in ids for i in stages.META_IDS + ("ner",)):
             self.log("[提示] %s 元数据/实体已变但未勾选「对照查看器」段, HTML 仍是上一版" % doc)
         self.log("[完成] %s %s (总耗时 %ds · OCR %ds · LLM %ds · %d 段)%s" % (
             doc, "成功" if ok else "失败", rec["elapsed_s"], ocr_s, llm_s, len(ids),
@@ -594,7 +594,7 @@ class ApiConfigWindow(tk.Toplevel):
 
 
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, workspace=None):
         tk.Tk.__init__(self)
         self.title("KCI 解析工作台")
         self.geometry("980x640")
@@ -619,6 +619,8 @@ class App(tk.Tk):
         current = self._prefs.get("workspace", "main")
         self.workspace = workspaces.custom_workspace(self._workspace_paths[current]) \
             if current in self._workspace_paths else workspaces.get_workspace(ROOT, current)
+        if workspace is not None:
+            self.workspace = workspace
         self._notes = load_notes(self.workspace.notes)
         self._runners = {}
         self._log_views = {}
@@ -699,7 +701,7 @@ class App(tk.Tk):
         ttk.Label(viewbar, text="状态").pack(side="left")
         self.filter_var = tk.StringVar(value="全部")
         filter_box = ttk.Combobox(viewbar, textvariable=self.filter_var, width=8, state="readonly",
-                                  values=("全部", "运行中", "异常", "未通过", "非正规", "未跑", "未跑NER", "完成"))
+                                  values=("全部", "运行中", "异常", "未通过", "特殊", "未跑", "未跑NER", "完成"))
         filter_box.pack(side="left", padx=4)
         filter_box.bind("<<ComboboxSelected>>", lambda _ev: self._apply_view())
         ttk.Label(viewbar, text="语言").pack(side="left", padx=(8, 0))
@@ -732,7 +734,8 @@ class App(tk.Tk):
                                  selectmode="extended")
         # 列规格(列名, 基准宽, 表头, 对齐)——文档视图 9 列; 实体视图 4 列(entview.KINDS 顺序)
         self._doc_colspec = (("state", 64, "状态", "center"), ("qc", 190, "质检 · 必抽项", "w"),
-                             ("language", 58, "语言", "center"), ("channels", 58, "渠道", "center"),
+                             # 渠道列 = '✔ ✔ —' 三个标识(channel_display), 58px 会被截掉末位
+                             ("language", 58, "语言", "center"), ("channels", 92, "渠道", "center"),
                              ("ner", 54, "NER", "center"), ("timing", 104, "时间分析(OCR:LLM)", "center"),
                              ("done_at", 100, "上次完成", "center"), ("runs", 64, "历史", "center"),
                              ("note", 220, "备注", "w"))
@@ -740,8 +743,7 @@ class App(tk.Tk):
         self._ent_colspec = tuple((k, w, zh, "w") for k, zh, w in entview.COLUMNS)
         self._set_columns(self._doc_colspec)
         self.tree.tag_configure("qc_bad", foreground="#b03030")
-        self.tree.tag_configure("qc_nonregular", foreground="#2563eb")
-        self.tree.tag_configure("qc_novol", foreground="#7c3aed")   # 免卷期刊: 紫
+        self.tree.tag_configure("doc_special", foreground="#7c3aed")
         self.tree.tag_configure("state_complete", foreground="#000000")
         self.tree.tag_configure("state_running", foreground="#1d4ed8")
         self.tree.tag_configure("state_unrun", foreground="#6b7280")
@@ -762,7 +764,7 @@ class App(tk.Tk):
         self.tree.configure(xscrollcommand=hsb.set)
         hsb.grid(row=1, column=0, sticky="ew")
         self._column_base = {"#0": 150, "state": 64, "qc": 190, "language": 58,
-                             "channels": 58, "ner": 54, "timing": 104,
+                             "channels": 92, "ner": 54, "timing": 104,
                              "done_at": 100, "runs": 64, "note": 220}
         wrap.bind("<Configure>", lambda _ev: self._fit_tree_columns())
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._sync_buttons())
@@ -775,7 +777,7 @@ class App(tk.Tk):
         # 操作条(对选中文档)
         act = ttk.Frame(mid)
         self.stage_vars = {}
-        defaults = stages.workbench_ids(self.workspace.out)
+        defaults = stages.ORDER
         for sid, *_ in stages.STAGES:
             self.stage_vars[sid] = tk.BooleanVar(value=(sid in defaults))
         # 一个键两个热区(2026-11-12 用户定):
@@ -791,10 +793,8 @@ class App(tk.Tk):
         self.btn_rerun.bind("<ButtonPress-1>", self._note_click_x)
         self.btn_quick = ttk.Button(grp, text="快速重跑(收敛链)", command=self._rerun_fast)
         self.btn_quick.pack(side="left", padx=(4, 0))
-        # 第二种抽取方式: 独立键、点击即执行, 不弹菜单也不二次确认。
-        # 结果写同级 out_layout, 不覆盖原始方案产物; 日志里直接给出字段级对比。
-        self.btn_layoutx = ttk.Button(grp, text="layoutx 抽取", command=self._run_layoutx)
-        self.btn_layoutx.pack(side="left", padx=(4, 0))
+        # 2026-12-02: 原「layoutx 抽取」独立键已移除 —— layoutx_live 现为 ACTIVE_METADATA_ID,
+        # 默认进 ORDER(一键重跑) 与 LEAN_IDS(快速重跑), 不再是"第二种抽取方式"。
         self.stage_menu = tk.Menu(self, tearoff=0, postcommand=self._build_stage_menu)
         self.btn_stop = ttk.Button(act, text="停止", command=self._stop_batch, state="disabled")
         self.btn_stop.pack(side="left", padx=(0, 4))
@@ -840,13 +840,9 @@ class App(tk.Tk):
         name = self.workspace_var.get()
         if name == self.workspace.name:
             return
-        previous_defaults = stages.workbench_ids(self.workspace.out)
         self._save_log_view()
         self.workspace = workspaces.custom_workspace(self._workspace_paths[name]).ensure() \
             if name in self._workspace_paths else workspaces.get_workspace(ROOT, name).ensure()
-        new_defaults = stages.workbench_ids(self.workspace.out)
-        if new_defaults != previous_defaults:
-            self._set_stages(new_defaults)
         self.runner = self._runner_for(self.workspace)
         self._restore_log_view()
         self._notes = load_notes(self.workspace.notes)
@@ -917,17 +913,14 @@ class App(tk.Tk):
         avail = stages.availability(probe, self.workspace.out) if probe else {}
 
         pre = tk.Menu(m, tearoff=0)
-        defaults = stages.workbench_ids(self.workspace.out)
-        metadata = list(stages.workbench_meta_ids(self.workspace.out))
-        presets = (defaults, metadata + ["viewer", "index"], metadata + ["ner"],
-                   *[ids for _, ids in stages.PRESETS[3:]])
-        for (name, _), ids in zip(stages.PRESETS, presets):
+        metadata = list(stages.META_IDS)
+        for name, ids in stages.PRESETS:
             pre.add_command(label=name, command=lambda i=list(ids), n=name: self._run_stages(i, n))
         m.add_cascade(label="预设", menu=pre)
         m.add_separator()
 
         groups = []
-        stage_menu = [stage for stage in stages.STAGES if stage[0] in defaults]
+        stage_menu = stages.STAGES
         for sid, group, label, hint, req, npdf in stage_menu:
             if group not in groups:
                 groups.append(group)
@@ -952,7 +945,7 @@ class App(tk.Tk):
                       command=lambda: self._set_stages(metadata + ["ner"]))
 
     def _set_all_stages(self, on):
-        selected = stages.workbench_ids(self.workspace.out) if on else ()
+        selected = stages.ORDER if on else ()
         self._set_stages(selected)
 
     def _set_stages(self, ids):
@@ -961,7 +954,7 @@ class App(tk.Tk):
             variable.set(sid in ids)
 
     def _checked_stages(self):
-        return [sid for sid in stages.workbench_ids(self.workspace.out) if self.stage_vars[sid].get()]
+        return [sid for sid in stages.ORDER if self.stage_vars[sid].get()]
 
     # ---------- 数据 ----------
     def _show_webapp_conflict(self):
@@ -1048,9 +1041,10 @@ class App(tk.Tk):
             self._filling = False
             return
         sels = set(self.tree.selection())
-        for doc, state, qr in self._fill_queue[:200]:
+        for doc, state, _ in self._fill_queue[:200]:
             if self.tree.exists(doc):
                 continue
+            qr = self._qc_results.get(doc)
             d = self.docs[doc]
             h = self.hist.get(doc, [])
             runs = "%d 次%s" % (len(h), "(末次失败)" if (h and not h[-1]["ok"]) else "")
@@ -1068,7 +1062,7 @@ class App(tk.Tk):
                         timing_display(h),
                         time.strftime("%m-%d %H:%M", time.localtime(d["done_at"])) if d["done_at"] else "-",
                         runs,
-                        self._notes.get(doc, ""))
+                        self._display_note(doc, qr))
             self.tree.insert("", "end", iid=doc, text=doc,
                              tags=(self._row_tag(doc, qr),), values=vals)
         del self._fill_queue[:200]
@@ -1095,12 +1089,10 @@ class App(tk.Tk):
         return self.docs[doc]["state"]
 
     def _row_tag(self, doc, qr=None):
+        if qr and qr.get("special_type"):
+            return "doc_special"
         if qr and qr.get("level") == "bad":
             return "qc_bad"
-        if qr and qr.get("level") == "novol":
-            return "qc_novol"
-        if qr and qr.get("level") == "nonregular":
-            return "qc_nonregular"
         state = self._display_state(doc)
         if state in ("运行中", "排队"):
             return "state_running"
@@ -1216,7 +1208,7 @@ class App(tk.Tk):
                 continue
             if mode == "未通过" and not (qr and qr.get("level") == "bad"):
                 continue
-            if mode == "非正规" and not (qr and qr.get("level") == "nonregular"):
+            if mode == "特殊" and not (qr and qr.get("special_type")):
                 continue
             if mode == "未跑" and state != "未跑":
                 continue
@@ -1250,7 +1242,7 @@ class App(tk.Tk):
                     timing_display(h),
                     time.strftime("%m-%d %H:%M", time.localtime(d["done_at"])) if d["done_at"] else "-",
                     runs,
-                    self._notes.get(doc, ""))
+                    self._display_note(doc, qr))
             self.tree.insert("", "end", iid=doc, text=doc, tags=(self._row_tag(doc, qr),), values=_vals)
         visible = [d for d in sels if self.tree.exists(d)]
         if visible:
@@ -1299,12 +1291,11 @@ class App(tk.Tk):
                     if not self.entity_view.get():
                         values[1] = qc_display(qr)
                         values[2] = qr.get("language", "未知")
-                    if len(values) >= 9:
-                        values[8] = self._notes.get(doc, "")
+                        values[8] = self._display_note(doc, qr)
                     self.tree.item(doc, values=values, tags=(self._row_tag(doc, qr),))
         except queue.Empty:
             pass
-        if got and (self.filter_var.get() in ("异常", "未通过", "非正规")
+        if got and (self.filter_var.get() in ("异常", "未通过", "特殊")
                     or self.lang_filter_var.get() != "全部"):
             # 2026-11-30: 旧逻辑每 50ms 收到一条质检就重建近千行表格，全库加载期间
             # 每秒重绘 20 次。节流到最多 2 次/秒，末尾用 _qc_rebuild_later 兜底。
@@ -1323,7 +1314,7 @@ class App(tk.Tk):
         """节流兜底：保证最后一批质检结果也能触发一次筛选表重排。"""
         self._qc_rebuild_scheduled = False
         self._last_qc_rebuild = time.time()
-        if (self.filter_var.get() in ("异常", "未通过", "非正规")
+        if (self.filter_var.get() in ("异常", "未通过", "特殊")
                 or self.lang_filter_var.get() != "全部"):
             self._apply_view()
 
@@ -1356,8 +1347,6 @@ class App(tk.Tk):
         self.btn_rerun.configure(state="normal" if runnable else "disabled",
                                  text="一键重跑（%d） ▾" % len(docs) if docs else "一键重跑 ▾")
         self.btn_quick.configure(state="normal" if runnable else "disabled")
-        self.btn_layoutx.configure(state="normal" if runnable else "disabled",
-                                   text="layoutx 抽取（%d）" % len(docs) if docs else "layoutx 抽取")
         self.btn_retry.configure(state="normal" if retry_count else "disabled",
                                  text="重试全部缺失渠道（%d篇）" % retry_count)
         self.btn_view.configure(state="normal" if has else "disabled")
@@ -1394,7 +1383,7 @@ class App(tk.Tk):
 
     def _run_stages(self, ids, trigger=None):
         """按给定阶段子集批量提交(预设/自定义走同一入口)。"""
-        ids = [i for i in stages.workbench_ids(self.workspace.out) if i in set(ids)]
+        ids = [i for i in stages.ORDER if i in set(ids)]
         if not ids:
             self._log("[阶段] 未选择任何阶段")
             return
@@ -1426,26 +1415,8 @@ class App(tk.Tk):
         会让他下一次"执行选中阶段"跑出没预期的集合。
         """
         # 快速重跑语义 = stages.LEAN_IDS(元数据+呈现), 不再默认重取数/单渠道查看器/NER。
-        ids = list(stages.workbench_meta_ids(self.workspace.out)) + ["viewer", "index"]
+        ids = list(stages.META_IDS) + ["viewer", "index"]
         self._run_stages(ids, "快速重跑(收敛链)")
-
-    def _run_layoutx(self):
-        """用现有版面产物重算选中文档的工作台元数据。"""
-        docs = self._selected()
-        if not docs:
-            return
-        self.runner.out_root = self.workspace.out
-        self.runner.history_fp = self.workspace.history
-        active = stages.layoutx_active(self.workspace.out)
-        stage = stages.ACTIVE_METADATA_ID if active else stages.LAYOUTX_ID
-        n = 0
-        for doc in docs:
-            if self.runner.submit(doc, self.docs.get(doc, {}).get("pdf"),
-                                  (stage,), "layoutx 抽取"):
-                n += 1
-        if n:
-            self._log("[批量] layoutx 抽取已提交 %d 篇 · %s" % (
-                n, "成功后更新工作台元数据" if active else "结果写入 out_layout"))
 
     def _retry_missing(self):
         jobs = [(doc, self.docs[doc]) for doc in sorted(self.docs)
@@ -1471,7 +1442,7 @@ class App(tk.Tk):
                                       parent=self):
             return
         n = 0
-        ids = [sid for sid in stages.workbench_ids(self.workspace.out) if sid != "ner"]
+        ids = [sid for sid in stages.ORDER if sid != "ner"]
         self.runner.out_root = self.workspace.out
         self.runner.history_fp = self.workspace.history
         for doc, d in jobs:
@@ -1488,6 +1459,13 @@ class App(tk.Tk):
             self._edit_note()
         else:
             self._open_viewer()
+
+    def _display_note(self, doc, qr):
+        special_type = (qr or {}).get("special_type")
+        note = self._notes.get(doc, "")
+        if special_type:
+            return "特殊 · %s%s" % (special_type, " ｜ " + note if note else "")
+        return note
 
     def _edit_note(self):
         doc = self.tree.focus() or (self._selected()[0] if self._selected() else None)
@@ -1582,7 +1560,7 @@ class App(tk.Tk):
             return
         rows, bad = [], []
         for d in docs:
-            q = qc_of(d)
+            q = qc_of(d, out_dir=self.workspace.out, ner_root=self.workspace.ner_root)
             if q["issues"]:
                 bad.append(d)
                 rows.append("· %s    ✘ 缺 %s" % (d, "/".join(q["issues"])))
@@ -1697,7 +1675,8 @@ class App(tk.Tk):
         # ④ 拉新进程
         import subprocess, sys
         try:
-            subprocess.Popen([sys.executable, os.path.abspath(__file__)],
+            subprocess.Popen([sys.executable, os.path.abspath(__file__),
+                              "--workspace-root", self.workspace.root],
                              close_fds=True,
                              creationflags=getattr(subprocess, "DETACHED_PROCESS", 0)
                              | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
@@ -2026,13 +2005,23 @@ def app_open(path):
         webbrowser.open("file://" + path)
 
 
-def main():
-    os.makedirs(UP, exist_ok=True)
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="KCI 桌面工作台")
+    parser.add_argument("--workspace-root")
+    root = parser.parse_args(argv).workspace_root
+    workspace = None
+    if root:
+        workspace = (workspaces.get_workspace(ROOT)
+                     if os.path.normcase(os.path.realpath(root)) == os.path.normcase(os.path.realpath(ROOT))
+                     else workspaces.custom_workspace(root))
     sock = _acquire_instance_sock()
     if sock is None:
         print("GUI 已在运行(见任务栏另一个窗口), 请勿重复启动。")
         return
-    app = App()
+    app = App(workspace=workspace)
+    os.makedirs(app.workspace.uploads, exist_ok=True)
     app._instance_sock = sock   # 重启时由 App._restart 提前 close, 交接端口给新进程
     app.mainloop()   # sock 随进程存活, 退出即释放端口
 

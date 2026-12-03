@@ -771,32 +771,41 @@ def _footnote_blocks(pdata, pages, ref_pages):
     blocks, colb = [], {}
     umap = {u["uid"]: u for p in pages for u in pdata[p]["unified"]}
     for p in pages:
-        if p in ref_pages:
-            continue
         page = pdata[p]
         for u in page["unified"]:
-            cp = u.get("cross_page") or {}
-            if cp.get("role") == "head":
-                target = umap.get(cp.get("merged_into"))
-                if u["type"] != "Footnote" or (target or {}).get("type") == "Footnote":
+            if p in ref_pages:
+                # 1124-F1: 编号文献条目被判进 in_ref 页的 Text 块时, 旧逻辑整页跳过,
+                # footnote_refs 全空。只补"行首编号 + 文献证据"的行, strict 块不并散文;
+                # Section-header(目录/章节编号标题)不收。
+                if u["type"] != "Text":
                     continue
-            text = _mixed_footnote_text(u)
-            strict = False
-            if u["type"] != "Footnote":
-                cats = {m.get("cat") for units in (u.get("members") or {}).values() for m in units}
-                if "Footnote" in cats and "Text" in cats and text:
-                    strict = True
-                elif u["type"] in ("Page-footer", "Page-number"):
-                    text = _marked_footer(u)
-                    strict = True
-                else:
+                text = "\n".join(grammar._inref_biblio_lines(u))
+                if not text:
                     continue
-            if not text or (strict and not any(grammar.FN_CITE_X.match(line.strip())
-                                               for line in text.splitlines() if line.strip())):
-                continue
-            if (strict or u["type"] in ("Page-footer", "Page-number")) \
-                    and _margin_noise(text, pdata, pages):
-                continue
+                strict = True
+            else:
+                cp = u.get("cross_page") or {}
+                if cp.get("role") == "head":
+                    target = umap.get(cp.get("merged_into"))
+                    if u["type"] != "Footnote" or (target or {}).get("type") == "Footnote":
+                        continue
+                text = _mixed_footnote_text(u)
+                strict = False
+                if u["type"] != "Footnote":
+                    cats = {m.get("cat") for units in (u.get("members") or {}).values() for m in units}
+                    if "Footnote" in cats and "Text" in cats and text:
+                        strict = True
+                    elif u["type"] in ("Page-footer", "Page-number"):
+                        text = _marked_footer(u)
+                        strict = True
+                    else:
+                        continue
+                if not text or (strict and not any(grammar.FN_CITE_X.match(line.strip())
+                                                   for line in text.splitlines() if line.strip())):
+                    continue
+                if (strict or u["type"] in ("Page-footer", "Page-number")) \
+                        and _margin_noise(text, pdata, pages):
+                    continue
             if p not in colb:
                 colb[p] = grammar._page_col_boundary(page)
             blocks.append({"p": p, "col": grammar._col_of_b(u, colb[p], page["w"]),

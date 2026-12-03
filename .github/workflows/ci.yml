@@ -25,25 +25,25 @@ jobs:
         run: |
           python - <<PY
           import pipeline, pipeline_io, viewer, unify, merge_out, regress
-          import metadata, ner_lite
+          import ner_lite
           import stages, qc, archive, crossproc, docid, workspaces
+          from layoutx import compare, extract  # Same import order as the stages entry point.
           import metapy
-          from metapy import m3_doc, refs_doc, front_doc, abstract_doc, llm_apply, report_meta, rebuild_viewer
+          from metapy import m3_doc, refs_doc, front_doc, abstract_doc, rebuild_viewer
           from metapy import audit_value, audit_invariant
           print("config layers:", sorted(pipeline.load_cfg()))
           PY
-      - name: Unified data-safety regression
+      - name: Workbench and layoutx regression
         run: |
           # 有 xvfb 就真跑 GUI 用例(工作台建表/日志); 没有则测试内部自行跳过无显示器的那一例
           if command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run -a python -W error::ResourceWarning -m unittest -v test_pipeline.py
+            xvfb-run -a python -W error::ResourceWarning -m unittest discover -s tests -v
           else
-            python -W error::ResourceWarning -m unittest -v test_pipeline.py
+            python -W error::ResourceWarning -m unittest discover -s tests -v
           fi
       - name: Entity gate selfcheck (offline mock model, no network)
         run: |
           # 合成块 + MockModel: 锚定/外延/跨块/著录脚注/去重的契约, 不调用任何 API。
-          # 产物写进 out_llm_trial/, 与本 job 的其它步骤无关。
           python ner_lite.py selfcheck
 
   demo:
@@ -63,8 +63,8 @@ jobs:
       - run: pip install -r requirements.txt
       - name: Generate demo inputs (synthetic PDF + 3 mock channel outputs)
         run: |
-          python _attic/examples/make_demo.py
-          ls -R _attic/examples/demo | head -40
+          python tests/fixtures/offline_ocr/make_demo.py
+          ls -R tests/fixtures/offline_ocr/demo | head -40
       - name: Run pipeline end to end (known pixel calibration, no network)
         run: |
           set -x
@@ -73,19 +73,19 @@ jobs:
           import pipeline, unify
           print("pipeline imports OK")
           PY
-          python pipeline.py _attic/examples/demo/samples/demo_kr.pdf \
-            --mineru _attic/examples/demo/inbox/demo_kr__mineru \
-            --dots   _attic/examples/demo/inbox/demo_kr__dots \
-            --paddle _attic/examples/demo/inbox/demo_kr__paddle \
-            --channels _attic/examples/demo/channels.json \
-            --out _attic/examples/demo/out/demo_kr
+          python pipeline.py tests/fixtures/offline_ocr/demo/samples/demo_kr.pdf \
+            --mineru tests/fixtures/offline_ocr/demo/inbox/demo_kr__mineru \
+            --dots   tests/fixtures/offline_ocr/demo/inbox/demo_kr__dots \
+            --paddle tests/fixtures/offline_ocr/demo/inbox/demo_kr__paddle \
+            --channels tests/fixtures/offline_ocr/demo/channels.json \
+            --out tests/fixtures/offline_ocr/demo/out/demo_kr
       - name: Assert artifacts exist
         run: |
           set -e
-          O=_attic/examples/demo/out/demo_kr
+          O=tests/fixtures/offline_ocr/demo/out/demo_kr
           for f in index.html viewer_mineru.html viewer_dots.html viewer_paddle.html \
                    viewer_compare.html merged.json merged.md merged/page_0.json \
-                   unified/page_0.json unified/_unified_summary.json pages/page_0.jpg; do
+                   unified/page_0.json unified/_unified_summary.json pages/page_0.jpg metadata.json; do
             test -s "$O/$f" || { echo "MISSING $O/$f"; exit 1; }
           done
           echo "artifacts OK"
@@ -93,7 +93,7 @@ jobs:
         run: |
           python - <<PY
           import json
-          p = "_attic/examples/demo/out/demo_kr"
+          p = "tests/fixtures/offline_ocr/demo/out/demo_kr"
           d = json.load(open(p + "/merged.json", encoding="utf-8"))
           ch = d["channels"]
           assert set(ch) == {"mineru", "dots", "paddle"}, ch
@@ -108,4 +108,4 @@ jobs:
         if: always()
         with:
           name: demo-out-py${{ matrix.python }}
-          path: _attic/examples/demo/out
+          path: tests/fixtures/offline_ocr/demo/out

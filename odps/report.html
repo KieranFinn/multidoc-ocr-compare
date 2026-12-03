@@ -1,0 +1,683 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KCI 本地 vs ODPS · 分类差异报告</title>
+<style>
+
+:root{--bg:#0d1117;--surface:#161b22;--surface2:#1c2128;--surface3:#21262d;--line:#30363d;
+--text:#e6edf3;--muted:#8b949e;--blue:#58a6ff;--green:#3fb950;--amber:#d29922;--red:#f85149;}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+header{padding:20px 32px 16px;border-bottom:1px solid var(--line);background:var(--surface)}
+h1{margin:0;font-size:19px;font-weight:500;letter-spacing:.3px}
+h1 span{color:var(--muted);font-size:13px;font-weight:400;margin-left:10px}
+.overview{padding:18px 32px;background:var(--surface);border-bottom:1px solid var(--line)}
+.ov-label{color:var(--muted);font-size:12px;margin-bottom:10px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:10px}
+.card{background:var(--surface2);border:1px solid var(--line);border-radius:10px;padding:12px 14px;
+text-align:left;color:var(--text);cursor:pointer;transition:border-color .15s,background .15s}
+.card:hover{border-color:var(--blue);background:var(--surface3)}
+.card.off{opacity:.35}
+.card-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.card-name{font-size:14px;font-weight:500}
+.card-n{font-size:21px;font-weight:500;color:var(--blue);font-variant-numeric:tabular-nums}
+.segbar{display:flex;height:4px;border-radius:2px;overflow:hidden;margin:9px 0 8px;background:var(--line)}
+.seg.c-blue{background:var(--blue)}.seg.c-green{background:var(--green)}
+.seg.c-amber{background:var(--amber)}.seg.c-red{background:var(--red)}
+.card-mini{display:flex;gap:5px;flex-wrap:wrap}
+.mini{font-size:11px;color:var(--muted)}
+.mini.c-blue{border-bottom:2px solid var(--blue)}
+.mini.c-green{border-bottom:2px solid var(--green)}
+.mini.c-amber{border-bottom:2px solid var(--amber)}
+.mini.c-red{border-bottom:2px solid var(--red)}
+.bar{position:sticky;top:0;z-index:40;padding:10px 32px;border-bottom:1px solid var(--line);
+background:var(--surface);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.search{width:240px;background:var(--bg);border:1px solid var(--line);color:var(--text);
+padding:7px 11px;border-radius:6px;font-size:12px;outline:none}
+.search:focus{border-color:var(--blue)}
+.btn{background:transparent;color:var(--muted);border:1px solid var(--line);border-radius:6px;
+padding:6px 11px;cursor:pointer;font-size:12px}
+.btn:hover{color:var(--text);border-color:var(--muted)}
+.ghost{margin-left:auto;color:var(--muted);font-size:12px}
+.wrap{padding:18px 32px 40px}
+.grp{margin-bottom:16px;border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden}
+.grp-head{padding:12px 18px;background:var(--surface2);cursor:pointer;display:flex;align-items:center;gap:10px;
+border-left:3px solid var(--blue);user-select:none}
+.grp-head:hover{background:var(--surface3)}
+.chev{color:var(--muted);transition:transform .15s;display:inline-block;font-size:11px}
+.grp.closed .chev{transform:rotate(-90deg)}
+.grp-name{font-size:15px;font-weight:500}
+.grp-n{color:var(--muted);font-size:12px;margin-left:auto}
+.grp.closed .grp-inner{display:none}
+.analysis{padding:14px 18px;background:var(--bg);border-bottom:1px solid var(--line)}
+.an-label{color:var(--blue);font-size:11px;font-weight:500;letter-spacing:1px;margin-bottom:5px}
+.an-label.small{margin-top:12px;color:var(--muted)}
+.an-text{color:var(--text);font-size:13px;line-height:1.7}
+.an-roots{display:flex;gap:6px;flex-wrap:wrap}
+.rf{background:var(--surface2);color:var(--muted);border:1px solid var(--line);border-radius:5px;
+padding:4px 9px;cursor:pointer;font-size:12px;display:inline-flex;align-items:center;gap:6px}
+.rf:hover{color:var(--text);border-color:var(--muted)}
+.rf.on{background:var(--surface3);color:var(--text)}
+.rf i{width:7px;height:7px;border-radius:50%;background:var(--muted)}
+.rf.bug i{background:var(--red)}.rf.format i{background:var(--muted)}.rf.caliber i{background:var(--blue)}
+.rf b{color:var(--muted);font-weight:400}
+.grp-sub{padding:10px 18px;border-bottom:1px solid var(--line);display:flex;gap:6px;flex-wrap:wrap}
+.subfilter{background:transparent;color:var(--muted);border:1px solid var(--line);border-radius:5px;
+padding:3px 9px;cursor:pointer;font-size:11px}
+.subfilter:hover{color:var(--text)}
+.subfilter.on{background:var(--blue);color:#0d1117;border-color:var(--blue)}
+table{width:100%;border-collapse:collapse}
+th{color:var(--muted);text-align:left;padding:9px 18px;font-weight:500;font-size:12px;
+background:var(--surface2);border-bottom:1px solid var(--line);
+position:sticky;top:47px;z-index:30;box-shadow:0 2px 8px rgba(0,0,0,.3)}
+td{padding:7px 18px;border-bottom:1px solid var(--line);vertical-align:top}
+tbody tr:nth-child(even){background:rgba(255,255,255,.02)}
+tbody tr:hover{background:var(--surface3)}
+.num{color:var(--muted);width:44px;font-variant-numeric:tabular-nums}
+.doc{font-family:ui-monospace,Consolas,monospace;color:var(--blue);width:150px}
+.art{font-family:ui-monospace,Consolas,monospace;color:var(--muted);width:122px;font-size:11px}
+.lv,.ov{max-width:400px;word-break:break-word;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+.lv{color:var(--green)}.ov{color:var(--amber)}
+.pill{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;border:1px solid var(--line)}
+.pill.c-blue{color:var(--blue);border-color:#1f3a5f}
+.pill.c-green{color:var(--green);border-color:#1f4230}
+.pill.c-amber{color:var(--amber);border-color:#4a3a17}
+.pill.c-red{color:var(--red);border-color:#5a2626}
+.note{padding:16px 32px 30px;color:var(--muted);font-size:12px;line-height:1.7}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}
+
+details.evidence{margin-top:12px;border:1px solid var(--line);border-radius:6px;background:var(--surface2);padding:8px 12px}
+details.evidence summary{cursor:pointer;color:var(--blue);font-size:12px;font-weight:500;list-style:none}
+details.evidence summary::-webkit-details-marker{display:none}
+details.evidence summary::before{content:'\25B8 ';color:var(--dim)}
+details.evidence[open] summary::before{content:'\25BE '}
+.ev-body{margin-top:10px;font-size:12px;line-height:1.8;color:var(--text)}
+.ev-row{margin-bottom:8px}
+.ev-k{color:var(--muted);display:inline-block;min-width:76px}
+.ev-body a{color:var(--blue);text-decoration:none;border-bottom:1px dotted var(--blue)}
+.ev-chain{margin:10px 0;padding:10px 14px;background:var(--bg);border-left:2px solid var(--blue);
+border-radius:0 4px 4px 0;font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.9;white-space:pre-line}
+
+:root{color-scheme:dark;--violet:#b69cf0;--teal:#56d4c4}
+button,select,input{font-family:inherit}
+button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible,a:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+button:disabled{opacity:.43;cursor:default}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1 span{white-space:normal}
+.workspace{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.workspace .btn{padding:4px 9px}
+.workspace .on,.btn.on{color:var(--text);border-color:var(--blue);background:#1f3047}
+.card.on{border-color:var(--blue);background:#1f2937}
+.card-mini{gap:4px 6px;min-height:28px;align-content:start}
+.mini{white-space:nowrap}
+.seg.c-violet{background:var(--violet)}
+.mini.c-violet{border-bottom:2px solid var(--violet)}
+.pill.c-violet{color:var(--violet);border-color:#4c3a67}
+.seg.c-teal{background:var(--teal)}
+.mini.c-teal{border-bottom:2px solid var(--teal)}
+.pill.c-teal{color:var(--teal);border-color:#275f59}
+.pill.c-gray{color:var(--muted)}
+.search::placeholder{color:var(--muted)}
+.select{padding:6px 8px;background:var(--bg)}
+.count-line{color:var(--muted);font-size:12px;margin:0 0 12px;font-variant-numeric:tabular-nums}
+.grp-head{appearance:none;width:100%;border:0;border-left:3px solid var(--blue);color:var(--text);text-align:left}
+.grp-n{font-variant-numeric:tabular-nums}
+.an-text{font-variant-numeric:tabular-nums}
+.grp-body{overflow:auto}
+.grp-body table{min-width:840px;table-layout:fixed}
+.grp-body col:first-child{width:3.2%}
+.grp-body col:nth-child(2){width:9%}
+.grp-body col:nth-child(3){width:9%}
+.grp-body col:nth-child(4){width:15%}
+.grp-body col:nth-child(5),.grp-body col:nth-child(6){width:25.4%}
+.grp-body col:nth-child(7){width:13%}
+.grp-body th{position:static;box-shadow:none;z-index:auto}
+.grp-body td,.grp-body th{overflow-wrap:anywhere}
+.grp-body .doc-button{background:none;border:0;padding:0;font:inherit;color:inherit;text-align:left;cursor:pointer}
+.doc-button:hover{text-decoration:underline}
+.ws-tag{display:inline-block;margin-left:6px;color:var(--muted);font-size:10px;white-space:nowrap}
+.cell-value,.full{white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+.blank,.remarks{color:var(--muted);font-size:11px}
+.remarks p{margin:0}
+.remarks .detail-link{margin-top:2px}
+.detail-link{border:0;padding:0;background:none;color:var(--blue);font:inherit;cursor:pointer}
+.detail-link:hover{text-decoration:underline}
+.pager{padding:7px 18px;display:flex;gap:8px;align-items:center;justify-content:flex-end;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+.pager .btn{padding:3px 9px}
+.empty-state{padding:18px;border:1px solid var(--line);border-radius:6px;color:var(--muted)}
+.source-panel{margin:0 0 10px;border:1px solid var(--line);border-radius:7px;background:var(--surface);padding:8px 12px}
+.source-panel>summary{cursor:pointer;color:var(--blue)}
+.source-panel p{color:var(--muted);margin:8px 0;max-width:110ch}
+.source-panel th{position:static;box-shadow:none;z-index:auto}
+.source-panel .grp-body{margin-top:8px}
+.source-panel .grp-body td{padding:5px 12px}
+.sources-select{margin-top:8px;display:flex;gap:8px;align-items:center}
+dialog{max-height:89vh;width:min(1070px,95vw);background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:0}
+dialog::backdrop{background:#03070bc9}
+.dialog-head{position:sticky;top:0;z-index:2;display:flex;justify-content:space-between;align-items:start;gap:10px;padding:11px 15px;background:var(--surface2);border-bottom:1px solid var(--line)}
+.dialog-head h2{font-size:16px;margin:0}
+.dialog-head p{margin:1px 0 0;color:var(--muted)}
+.dialog-body{padding:13px 15px}
+.dialog-fields{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:9px}
+.dialog-status{margin:4px 0 9px}
+.dialog-status .pill{margin-right:4px}
+.dialog-columns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.dialog-columns section{min-width:0;padding:10px 12px;border:1px solid var(--line);border-radius:7px;background:var(--surface2)}
+.dialog-columns h3{font-size:14px;margin:0}
+.dialog-columns code{display:block;color:var(--muted);margin:2px 0 6px}
+.dialog-columns .full{line-height:1.65}
+.ref-table td,.ref-table th{padding:5px 8px;font-size:12px}
+.ref-table .ref-raw{max-width:520px;word-break:break-word;font-family:ui-monospace,Consolas,monospace}
+.ref-evidence summary{color:var(--blue)}
+@media(max-width:780px){
+  header,.overview,.bar,.wrap,.note{padding-left:14px;padding-right:14px}
+  .cards{grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:6px}
+  .card{padding:7px 8px}
+  .card-name{font-size:13px}
+  .card-n{font-size:17px}
+  .card-mini{min-height:19px}
+  .segbar{margin:5px 0}
+  .bar{gap:5px;position:static}
+  .search{width:min(180px,100%)}
+  .ghost{margin-left:0}
+}
+@media(max-width:600px){
+  .dialog-columns{grid-template-columns:1fr}
+  .grp-body.comp-table table{display:block;min-width:0}
+  .comp-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .comp-table colgroup{display:none}
+  .comp-table tbody{display:block}
+  .comp-table tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 8px;padding:8px 11px;border-bottom:1px solid var(--line)}
+  .comp-table td{padding:0;border:0;width:auto;max-width:none}
+  .comp-table .num{display:none}
+  .comp-table .lv,.comp-table .ov,.comp-table .remarks{grid-column:1/-1;padding:4px 6px}
+  .comp-table .lv,.comp-table .ov{background:var(--bg);border-radius:4px}
+  .comp-table .lv::before,.comp-table .ov::before{display:block;color:var(--muted);font-size:11px}
+  .comp-table .lv::before{content:"本地值"}
+  .comp-table .ov::before{content:"ODPS 值"}
+}
+</style>
+</head>
+<body>
+<header><h1>本地 vs ODPS<span id="subtitle"></span></h1><nav class="workspace" id="workspace" aria-label="工作区"></nav></header>
+<div class="overview" id="overview">
+<div class="ov-label" id="overview-label">字段总览 · 点击卡片只看该字段 · 色条为差异类型构成</div>
+<div class="cards" id="cards"></div>
+</div>
+<div class="bar" id="filters" aria-label="筛选">
+<input id="q" type="search" class="search" placeholder="搜索文档、ART 或题名" aria-label="搜索文档、ART 或题名">
+<button class="btn" type="button" id="reset">重置</button>
+<button class="btn" type="button" id="fold-all">全部折叠</button>
+<button class="btn" type="button" id="open-all">全部展开</button>
+<select id="status" class="btn select" aria-label="对比结果"></select>
+<select id="language" class="btn select" aria-label="语种提示"></select>
+<span class="ghost" id="scope"></span>
+</div>
+<main class="wrap">
+<div class="count-line" id="counts" role="status" aria-live="polite"></div>
+<div id="groups"></div>
+<details class="source-panel" id="coverage-info"><summary>工作区覆盖与统计口径</summary>
+<div class="grp-body"><table><thead><tr><th>工作区</th><th>正式元数据</th><th>本地产物</th><th>ODPS ART</th><th>已配对</th><th>本地快照时间</th></tr></thead><tbody id="coverage-table"></tbody></table></div>
+<p>本地侧读取各工作区的抽取镜像；「正式元数据」统计工作台文档目录下 metadata.json 的存在数。报表更新未重跑抽取。按工作区与文件 ID 关联 ODPS ART，部分非数字文件名用 FI 编号、年份及题名交叉核对。未配对文档列在「整篇匹配」，不计入字段差异。</p>
+<p>韩英题名和摘要各自对比。格式检查忽略常见排版标签、大小写、空白及部分标点。包含关系提示可能有主副题差或截断，语种提示依据文字特征及英文兜底标记。参考文献按条目文本与顺序比较，页数按本地记录的首尾页推算。ODPS 著录用作对照。</p>
+</details>
+<details class="source-panel" id="inventory"><summary id="inventory-label">源字段覆盖</summary>
+<label class="sources-select">数据侧 <select class="btn select" id="inventory-side"><option value="local">本地</option><option>ODPS</option></select><span class="ghost" id="inventory-scope"></span></label>
+<div class="grp-body"><table><thead><tr><th>字段</th><th>含字段的记录</th><th>有值</th><th>用途</th></tr></thead><tbody id="inventory-table"></tbody></table></div>
+</details>
+</main>
+<dialog id="detail" aria-labelledby="detail-title">
+<div class="dialog-head"><div><h2 id="detail-title"></h2><p id="detail-meta"></p></div><form method="dialog"><button class="btn">关闭</button></form></div>
+<div class="dialog-body" id="detail-body"></div>
+</dialog>
+<script type="application/json" id="payload"><!-- KCI_DATA --></script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("payload").textContent);
+const $ = id => document.getElementById(id);
+const fieldKeys = Object.keys(data.fields);
+const displayOrder = ["journal", "title_en", "keywords", "authors", "issue", "volume", "pages", "year", "coverage",
+                      "title", "affiliations", "abstract", "abstract_en", "journal_en", "keywords_en", "references",
+                      "authors_en", "page_count"];
+const fieldOrder = [...new Set([...displayOrder, ...fieldKeys])];
+const summaryStates = ["odps", "layout", "diff", "format", "alias"];
+const colors = {odps:"c-blue", layout:"c-green", diff:"c-amber", format:"c-violet",
+                alias:"c-teal", same:"c-gray", empty:"c-gray", missing_layout:"c-blue", missing_odps:"c-red",
+                unmatched:"c-red", ambiguous:"c-amber"};
+const fmt = n => n.toLocaleString("zh-CN");
+const isDifference = state => state !== "same" && state !== "empty";
+const fieldLabel = key => data.fields[key]?.label || "整篇匹配";
+const statusSelect = $("status");
+const languageSelect = $("language");
+const groupOptions = new Map();
+let workspace = "", selected = "", searchTimer, openDetailRecord;
+
+function el(tag, label, cls) {
+  const n = document.createElement(tag);
+  if (label !== undefined) n.textContent = label;
+  if (cls) n.className = cls;
+  return n;
+}
+function button(label, cls, handler) {
+  const n = el("button", label, cls);
+  n.type = "button";
+  n.addEventListener("click", handler);
+  return n;
+}
+function fillSelect(select, entries, fallback) {
+  const prior = select.value;
+  select.replaceChildren(...entries.map(([value, label]) => {
+    const n = el("option", label);
+    n.value = value;
+    return n;
+  }));
+  select.value = entries.some(([value]) => value === prior) ? prior : fallback;
+}
+function pressed(n, on) {
+  n.classList.toggle("on", Boolean(on));
+  n.setAttribute("aria-pressed", String(Boolean(on)));
+}
+function coverageMode() {
+  return selected === "coverage" || data.coverage.some(row => row.ws === workspace && row.layout === 0);
+}
+function wsRows() {
+  return data.records.filter(row => !workspace || row[0] === workspace);
+}
+function wsGaps() {
+  return data.gaps.filter(row => !workspace || row[0] === workspace);
+}
+function tally(rows, select, wanted) {
+  const counts = Object.fromEntries(wanted.map(item => [item, 0]));
+  for (const row of rows) {
+    const key = select(row);
+    if (key in counts) counts[key]++;
+  }
+  return counts;
+}
+function accumulation(counts, keys) {
+  return keys.reduce((sum, key) => sum + (counts[key] || 0), 0);
+}
+function createTabs() {
+  for (const ws of ["", ...data.workspaces]) {
+    const row = data.coverage.find(item => item.ws === ws);
+    const count = row ? (row.matched ? fmt(row.matched) + " 篇" : (row.layout ? "无配对" : "无本地产物")) : fmt(data.records.length) + " 篇";
+    const tab = button((ws || "全部") + " · " + count, "btn", () => {
+      if (workspace === ws) return;
+      const wasCoverage = coverageMode();
+      workspace = ws;
+      if (row && !row.layout) selected = "coverage";
+      else if (selected === "coverage" && wasCoverage) selected = "";
+      groupOptions.forEach(opt => { opt.page = 1; opt.status = ""; opt.shape = ""; });
+      statusSelect.value = coverageMode() ? "all" : "differences";
+      render();
+    });
+    tab.dataset.workspace = ws;
+    $("workspace").append(tab);
+  }
+}
+function reset() {
+  selected = "";
+  $("q").value = "";
+  groupOptions.clear();
+  statusSelect.value = coverageMode() ? "all" : "differences";
+  languageSelect.value = "";
+  render();
+}
+function card(key, counts, states, labels) {
+  const total = accumulation(counts, states);
+  const btn = button(undefined, "card", () => {
+    const before = coverageMode();
+    selected = selected === key ? "" : key;
+    if (selected) entryOptions(selected).closed = false;
+    if (coverageMode() !== before) statusSelect.value = coverageMode() ? "all" : "differences";
+    render();
+    $("cards").querySelector('[data-field="' + key + '"]')?.focus({preventScroll:true});
+  });
+  btn.dataset.field = key;
+  btn.disabled = key !== "coverage" && !data.coverage.some(row => (!workspace || row.ws === workspace) && row.matched);
+  pressed(btn, selected === key);
+  btn.classList.toggle("off", Boolean(selected && selected !== key && !btn.disabled));
+  const top = el("div", undefined, "card-top");
+  top.append(el("span", fieldLabel(key), "card-name"), el("span", fmt(total), "card-n"));
+  const bar = el("div", undefined, "segbar");
+  const small = el("div", undefined, "card-mini");
+  for (const state of states.filter(state => counts[state])) {
+    const segment = el("span", undefined, "seg " + colors[state]);
+    segment.style.flex = String(counts[state]);
+    segment.title = labels[state] + " " + fmt(counts[state]);
+    bar.append(segment);
+    small.append(el("span", labels[state] + " " + fmt(counts[state]), "mini " + colors[state]));
+  }
+  if (!total) small.append(el("span", "无差异", "mini"));
+  btn.append(top, bar, small);
+  return btn;
+}
+function entryOptions(key) {
+  if (!groupOptions.has(key)) groupOptions.set(key, {closed:false, page:1, status:"", shape:""});
+  return groupOptions.get(key);
+}
+function searchMatches(values, normalized) {
+  return !normalized || values.some(value => (value || "").normalize("NFKC").toLowerCase().includes(normalized));
+}
+function entriesFor(rows, gaps, key, matchingIDs, q) {
+  if (key === "coverage") {
+    return gaps.filter(row => searchMatches([row[1],row[2],row[4]], q)).map(gap => ({
+      gap, state:gap[3], shape:""
+    }));
+  }
+  const i = fieldKeys.indexOf(key);
+  return rows.filter(row => !q || matchingIDs.has(row)).map(row => {
+    const value = row[6][i];
+    return {row, i, state:value[0], shape:value[1], flags:value[2], left:value[3], right:value[4], sizes:value[5], detail:value[6]};
+  });
+}
+function optionChips(options, labels, counts, set, mode) {
+  return options.filter(key => counts[key]).map(key => {
+    const label = labels[key] + " " + fmt(counts[key]);
+    const n = button(undefined, mode === "status" ? "subfilter" : "rf " + (key === "contained" ? "caliber" : "format"), () => set(key));
+    if (mode !== "status") n.append(el("i"));
+    n.append(el("span", label));
+    return n;
+  });
+}
+function cell(value, cls) {
+  const n = el("td", undefined, cls);
+  if (value) n.append(el("p", value, "cell-value"));
+  else n.append(el("span", "（空）", "blank"));
+  return n;
+}
+function resultRow(entry, n) {
+  const tr = el("tr");
+  const cat = entry.state;
+  const isGap = Boolean(entry.gap);
+  const [ws, doc, art] = isGap ? entry.gap : entry.row;
+  tr.dataset.workspace = ws;
+  tr.dataset.status = cat;
+  const docCell = el("td", undefined, "doc");
+  const notes = el("td", undefined, "remarks");
+  if (isGap) {
+    docCell.append(el("span", doc));
+    if (entry.gap[5]) notes.append(el("p", entry.gap[5]));
+  } else {
+    const start = () => openDetail(entry.row, entry.i);
+    const key = button(doc, "doc-button", start);
+    key.title = "并排查看原值";
+    docCell.append(key);
+    if (entry.shape) notes.append(el("p", data.shapes[entry.shape]));
+    for (const flag of entry.flags || []) notes.append(el("p", data.flags[flag]));
+    if (entry.sizes) notes.append(el("p", "本地 " + fmt(entry.sizes[0]) + " / ODPS " + fmt(entry.sizes[1]) + " 条"));
+    if (entry.detail?.summary) {
+      const s = entry.detail.summary;
+      notes.append(el("p", "逐条对齐 " + fmt(s.matched) + " · 无法判定 " + fmt(s.undecided)
+        + " · 仅本地 " + fmt(s.localOnly) + " · 仅 ODPS " + fmt(s.odpsOnly)));
+    } else if (entry.detail?.kind === "alias") {
+      notes.append(el("p", "同刊异名 · " + entry.detail.kci + " / "
+        + (entry.detail.issn || entry.detail.eissn || "—") + " · "
+        + (entry.detail.doiPrefix || "—") + " · " + entry.detail.years.join("–")));
+    }
+    if (entry.flags.length || entry.sizes || entry.detail || (entry.left || "").length > 120 || (entry.right || "").length > 120)
+      notes.append(button("并排全文", "detail-link", start));
+  }
+  if (!workspace) docCell.append(el("span", ws, "ws-tag"));
+  const type = el("td");
+  type.append(el("span", (isGap ? data.gapStates : data.states)[cat], "pill " + colors[cat]));
+  const lv = isGap ? (cat === "missing_layout" ? "" : entry.gap[4]) : entry.left;
+  const ov = isGap ? (cat === "missing_layout" ? entry.gap[4] : "") : entry.right;
+  tr.append(el("td", fmt(n), "num"), docCell, el("td", art || "—", "art"), type,
+            cell(lv, "lv"), cell(ov, "ov"), notes);
+  return tr;
+}
+function resultTable(entries, from) {
+  const box = el("div", undefined, "grp-body comp-table");
+  const table = el("table");
+  const columns = el("colgroup");
+  const top = el("tr");
+  for (const label of ["#", "文档", "article_kci_id", "差异类型", "本地值", "ODPS 值", "备注"]) {
+    columns.append(el("col"));
+    const th = el("th", label);
+    th.scope = "col";
+    top.append(th);
+  }
+  const head = el("thead"), body = el("tbody");
+  head.append(top);
+  for (let i=0; i<entries.length; i++) body.append(resultRow(entries[i], from+i+1));
+  table.append(columns,head,body);
+  box.append(table);
+  return box;
+}
+function groupData(entries, key, toolbarStatus, lang) {
+  const isGap = key === "coverage";
+  const labels = isGap ? data.gapStates : data.states;
+  const stateKeys = Object.keys(labels);
+  const shapekeys = Object.keys(data.shapes);
+  const opt = entryOptions(key);
+  const mode = state => toolbarStatus === "all" || toolbarStatus === state || toolbarStatus === "differences" && isDifference(state);
+  const available = entries.filter(e => mode(e.state) && (!lang || (lang === "flagged" ? e.flags?.length : e.flags?.includes(lang))));
+  const stateCount = tally(available, e => e.state, stateKeys);
+  const shapeCount = tally(available.filter(e => !opt.status || opt.status === e.state), e => e.shape, shapekeys);
+  const chosen = available.filter(e => (!opt.status || e.state === opt.status) && (!opt.shape || e.shape === opt.shape));
+  return {key, labels, opt, chosen, stateCount, shapeCount, stateKeys, shapekeys, isGap};
+}
+function renderGroup(g, nScope, replace) {
+  const {chosen,key,opt,labels,isGap} = g;
+  const section = el("section", undefined, "grp");
+  section.dataset.field = key;
+  section.classList.toggle("closed", opt.closed);
+  const head = button(undefined, "grp-head", () => {
+    opt.closed = !opt.closed;
+    drawContent();
+  });
+  head.append(el("span","▾","chev"), el("span",fieldLabel(key),"grp-name"), el("span",fmt(chosen.length)+" 条","grp-n"));
+  const body = el("div", undefined, "grp-inner");
+  section.append(head,body);
+  function drawContent() {
+    head.setAttribute("aria-expanded", String(!opt.closed));
+    section.classList.toggle("closed", opt.closed);
+    if (opt.closed) {
+      body.replaceChildren();
+      return;
+    }
+    const summary = el("div",undefined,"analysis");
+    summary.append(el("div", isGap ? "匹配说明" : "差异形态说明", "an-label"));
+    const items = g.stateKeys.filter(k => g.stateCount[k]).map(k => labels[k] + " " + fmt(g.stateCount[k]));
+    const lead = isGap ? "未配对或缺少本地产物。" : "当前工作区 " + fmt(nScope) + " 篇可比。" ;
+    const mapping = isGap ? "" : " · " + data.fields[key].local + " ↔ " + data.fields[key].odps;
+    summary.append(el("div",lead + (items.length ? " " + items.join(" · ") : "") + mapping,"an-text"));
+    if (!isGap && g.shapekeys.some(k => g.shapeCount[k])) {
+      summary.append(el("div","按差异形态筛选","an-label small"));
+      const controls=el("div",undefined,"an-roots");
+      const keys = g.shapekeys.filter(k=>g.shapeCount[k]);
+      const chips = optionChips(keys,data.shapes,g.shapeCount,k=>{
+        opt.shape = opt.shape === k ? "" : k;
+        opt.page=1;
+        replace(key, section);
+      },"shape");
+      chips.forEach((item,i)=>pressed(item, opt.shape===keys[i]));
+      controls.append(...chips);
+      summary.append(controls);
+    }
+    const sub=el("div",undefined,"grp-sub");
+    const keys = g.stateKeys.filter(k=>g.stateCount[k]);
+    const chips = optionChips(keys,labels,g.stateCount,k=>{
+      opt.status=opt.status===k?"":k;
+      opt.shape="";
+      opt.page=1;
+      replace(key,section);
+    },"status");
+    chips.forEach((item,i)=>pressed(item,opt.status===keys[i]));
+    sub.append(...chips);
+    body.replaceChildren(summary);
+    if (chips.length) body.append(sub);
+    if (!chosen.length) {
+      const empty = el("div","没有符合当前条件的记录。","analysis");
+      body.append(empty);
+      return;
+    }
+    const size=25;
+    const maxPage=Math.max(1,Math.ceil(chosen.length/size));
+    opt.page=Math.min(opt.page,maxPage);
+    const from=(opt.page-1)*size;
+    body.append(resultTable(chosen.slice(from,from+size),from));
+    if(maxPage>1){
+      const pager=el("div",undefined,"pager");
+      const prev=button("上一页","btn",()=>{opt.page--;drawContent();});
+      const next=button("下一页","btn",()=>{opt.page++;drawContent();});
+      prev.disabled=opt.page===1;
+      next.disabled=opt.page===maxPage;
+      pager.append(prev,el("span",fmt(opt.page)+" / "+fmt(maxPage)+" 页"),next);
+      body.append(pager);
+    }
+  }
+  drawContent();
+  return section;
+}
+function openDetail(row, index) {
+  openDetailRecord = row;
+  showDetail(index);
+  $("detail").showModal();
+}
+function showDetail(i) {
+  const r=openDetailRecord;
+  const field=fieldKeys[i], [state,shape,flags,lv,ov,sizes]=r[6][i];
+  $("detail-title").textContent=fieldLabel(field)+" · "+r[1];
+  $("detail-meta").textContent=r[0]+" · "+r[2]+" · "+r[4]+(r[5]?" · 快照 "+r[5]:"");
+  const bar=el("div",undefined,"dialog-fields");
+  const select=el("select",undefined,"btn select");
+  select.setAttribute("aria-label","全文对照字段");
+  fillSelect(select,fieldOrder.filter(k=>k!=="coverage").map(k=>[String(fieldKeys.indexOf(k)),fieldLabel(k)]),String(i));
+  select.addEventListener("change",()=>{showDetail(Number(select.value));$("detail").querySelector("select").focus();});
+  bar.append(select);
+  for(const key of fieldKeys.slice(0,4)){
+    const b=button(fieldLabel(key),"btn",()=>showDetail(fieldKeys.indexOf(key)));
+    pressed(b,field===key);
+    bar.append(b);
+  }
+  const status=el("div",undefined,"dialog-status");
+  status.append(el("span",data.states[state],"pill "+colors[state]));
+  if(shape)status.append(el("span",data.shapes[shape],"pill c-gray"));
+  for(const flag of flags)status.append(el("span",data.flags[flag],"pill c-amber"));
+  const cols=el("div",undefined,"dialog-columns");
+  for(const [name,label,value,count] of [["本地",data.fields[field].local,lv,sizes?.[0]],["ODPS",data.fields[field].odps,ov,sizes?.[1]]]){
+    const side=el("section");
+    side.append(el("h3",name+(count===undefined?"":" · "+fmt(count)+" 条")),el("code",label),el("pre",value||"（空）","full"));
+    cols.append(side);
+  }
+  const extra=[];
+  const ref=r[6][i][6];
+  if(ref?.kind==="alias"){
+    const box=el("details",undefined,"evidence ref-evidence");
+    box.append(el("summary","同刊异名 · 注册证据与适用年份"));
+    const body=el("div",undefined,"ev-body");
+    body.append(el("p","两侧值保留原样，仅状态单列；证据来自只读工作簿 KCI 刊号/ISSN/DOI 注册记录。","blank"));
+    for(const [label,value] of [["主名",ref.main],["括注别名",ref.tail],["KCI 刊号",ref.kci],
+        ["ISSN",ref.issn],["eISSN",ref.eissn],["DOI 前缀",ref.doiPrefix],
+        ["适用出版年",ref.years.join("–")],["交叉印证行",ref.cross],["证据",ref.evidence]]){
+      body.append(el("p",label+"："+(value||"—")));
+    }
+    box.append(body);
+    extra.push(box);
+  } else if(field==="references"&&ref?.summary){
+    const s=ref.summary;
+    const box=el("details",undefined,"evidence ref-evidence");
+    box.append(el("summary","逐条对齐明细 · 对齐 "+fmt(s.matched)+" / 无法判定 "+fmt(s.undecided)
+      +" / 仅本地 "+fmt(s.localOnly)+" / 仅 ODPS "+fmt(s.odpsOnly)));
+    const body=el("div",undefined,"ev-body");
+    body.append(el("p","按 DOI、作者+年份+题名等确定性证据一对一对齐；序号、类型和斜线著录不影响匹配。证据不足只标「无法判定」，不标一致。","blank"));
+    const table=el("table",undefined,"ref-table");
+    const head=el("tr");
+    for(const label of ["侧别","序号","状态","证据","备注","对应条目","原文"])head.append(el("th",label));
+    const thead=el("thead"),tbody=el("tbody");
+    thead.append(head);
+    for(const item of ref.entries){
+      const tr=el("tr");
+      for(const value of [item.side,item.no,item.statusLabel,(item.evidence||[]).join("+")||"—",item.note||"—",item.peer?"#" + item.peer:"—"])tr.append(el("td",String(value)));
+      tr.append(el("td",item.raw,"ref-raw"));
+      tbody.append(tr);
+    }
+    table.append(thead,tbody);
+    body.append(table);
+    box.append(body);
+    extra.push(box);
+  }
+  $("detail-body").replaceChildren(bar,status,cols,...extra);
+  $("detail").scrollTop=0;
+}
+function drawCoverage(){
+  for(const r of data.coverage){
+    const tr=el("tr");
+    const time=r.first?r.first+(r.first===r.last?"":" 至 "+r.last.slice(11)):"无本地产物";
+    for(const v of [r.ws,fmt(r.active),fmt(r.layout),fmt(r.odps),fmt(r.matched),time])tr.append(el("td",v));
+    $("coverage-table").append(tr);
+  }
+  $("inventory-label").textContent="源字段覆盖 · 本地 "+Object.keys(data.inventory.local.all).length+" · ODPS "+Object.keys(data.inventory.ODPS.all).length;
+}
+function renderInventory() {
+  if (!$("inventory").open) return;
+  const side=$("inventory-side").value;
+  const counts=data.inventory[side][workspace||"all"];
+  const use=data.inventoryUse[side];
+  const frag=document.createDocumentFragment();
+  for(const key of Object.keys(data.inventory[side].all)){
+    const [present,filled]=counts[key]||[0,0];
+    const role=use.compared.includes(key)?"参与对比":use.join.includes(key)?"文档匹配":"仅覆盖统计";
+    const tr=el("tr");tr.append(el("td",key),el("td",fmt(present)),el("td",fmt(filled)),el("td",role));frag.append(tr);
+  }
+  $("inventory-table").replaceChildren(frag);
+  $("inventory-scope").textContent=workspace||"全部工作区";
+}
+function render(){
+  const rows=wsRows(),gaps=wsGaps(),whole=coverageMode();
+  const prev=statusSelect.value;
+  fillSelect(statusSelect,whole ? [["all","全部覆盖状态"],...Object.entries(data.gapStates)] : [["differences","全部差异"],["all","全部对比结果"],...Object.entries(data.states)],whole?"all":"differences");
+  if(!whole&&prev==="all"&&statusSelect.dataset.coverage==="1")statusSelect.value="differences";
+  statusSelect.dataset.coverage=whole?"1":"0";
+  languageSelect.disabled=whole;
+  const status=statusSelect.value,lang=whole?"":languageSelect.value;
+  const q=$("q").value.normalize("NFKC").trim().toLowerCase();
+  const matched=new Set(rows.filter(r=>searchMatches([r[1],r[2],r[3],...r[7]],q)));
+  const fieldCounts=new Map();
+  for(const [i,key] of fieldKeys.entries())fieldCounts.set(key,tally(rows,r=>r[6][i][0],summaryStates));
+  const total=whole?gaps.length:[...fieldCounts.values()].reduce((sum,counts)=>sum+accumulation(counts,summaryStates),0);
+  for(const tab of $("workspace").children)pressed(tab,tab.dataset.workspace===workspace);
+  $("subtitle").textContent="分类差异报告 · " + fmt(total) + (whole ? " 条覆盖记录" : " 条字段差异") + " · " + fmt(rows.length) + " 篇配对";
+  $("scope").textContent=(workspace||"全部工作区")+" · "+(whole?"整篇匹配":fmt(rows.length)+" 篇可比");
+  $("cards").replaceChildren(...fieldOrder.map(key=>key==="coverage"?card(key,tally(gaps,g=>g[3],Object.keys(data.gapStates)),Object.keys(data.gapStates),data.gapStates):card(key,fieldCounts.get(key),summaryStates,data.states)));
+  const fields=whole?["coverage"]:selected?[selected]:fieldOrder.filter(k=>k!=="coverage");
+  const models=new Map();
+  function compute(key){return groupData(entriesFor(rows,gaps,key,matched,q),key,status,lang);}
+  function updateCount(){
+    const n=[...models.values()].reduce((sum,g)=>sum+g.chosen.length,0);
+    $("counts").textContent=fmt(n)+(whole?" 条覆盖记录":" 条字段记录")+" · "+(workspace||"全部工作区")
+      +(selected?" · "+fieldLabel(selected):n!==total?" · 共 "+fmt(total)+" 条差异":"");
+  }
+  function replace(key,section){
+    const model=compute(key);models.set(key,model);
+    section.replaceWith(renderGroup(model,rows.length,replace));
+    updateCount();
+  }
+  const fragments=[];
+  for(const key of fields){
+    const model=compute(key);models.set(key,model);
+    if(model.chosen.length||selected||whole)fragments.push(renderGroup(model,rows.length,replace));
+  }
+  $("groups").replaceChildren(...(fragments.length?fragments:[el("p","没有符合当前条件的记录。","empty-state")]));
+  updateCount();
+  renderInventory();
+}
+fillSelect(languageSelect,[["","全部语种提示"],["flagged","有语种提示"],...Object.entries(data.flags)],"");
+$("q").addEventListener("input",()=>{clearTimeout(searchTimer);searchTimer=setTimeout(render,100);});
+for(const option of [statusSelect,languageSelect])option.addEventListener("change",()=>{
+  groupOptions.forEach(item=>{item.page=1;item.shape="";item.status="";});
+  render();
+});
+$("reset").addEventListener("click",reset);
+$("fold-all").addEventListener("click",()=>{for(const key of fieldOrder)entryOptions(key).closed=true;render();});
+$("open-all").addEventListener("click",()=>{for(const key of fieldOrder)entryOptions(key).closed=false;render();});
+$("inventory").addEventListener("toggle",renderInventory);
+$("inventory-side").addEventListener("change",renderInventory);
+createTabs();
+drawCoverage();
+render();
+</script>
+</body></html>

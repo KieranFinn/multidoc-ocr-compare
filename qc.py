@@ -17,7 +17,7 @@ __all__ = ["QC_REQUIRED", "QC_ONE_OF", "qc_of", "qc_cached", "body_ok", "languag
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(ROOT, "out")
-NER_ROOT = os.path.join(ROOT, "out_llm_trial")   # ner_lite 产物, 仅用于"机构"的口径对齐
+from workspaces import entity_root
 
 QC_REQUIRED = [("title", "标题"), ("keywords", "关键词"), ("abstract", "摘要"),
                ("authors", "作者"), ("affiliations", "机构"), ("journal", "期刊"),
@@ -128,102 +128,104 @@ def body_ok(doc, dd):
     return _body_stats(doc, dd)[0]
 
 
-def _book_review(dd):
+def _first_page_blocks(dd):
     fp = os.path.join(dd, "unified", "page_0.json")
-    if not os.path.isfile(fp):
-        return False
     try:
         with io.open(fp, encoding="utf-8") as fh:
-            blocks = json.load(fh).get("unified") or []
-    except Exception:
-        return False
+            page = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    return (page.get("unified") or []) if isinstance(page, dict) else []
+
+
+_BOOK_REVIEW_HEAD = re.compile(
+    r"(?i)(?:^|[\s\[(（<])(?:서\s*평|book\s+reviews?)(?=\s*\]|\s*$|\s|\))")
+# 1124-F5: 书评首页常见"作者, 『书名』(城市: 出版社, 年)"著录, 旧口径只认四行标签,
+# 13617053 整篇落空。只在首页有 서평/[서평]/book review 栏目时启用。
+_BOOK_INLINE = re.compile(
+    u"([가-힣]{2,4}(?:\\s*[·•]\\s*[가-힣]{2,4})+)\\s*,\\s*"
+    u"『([^』]{2,80})』[\\s\\S]{0,80}?[:：]\\s*([^,)\\n]{2,60})\\s*[,)]\\s*"
+    u"((?:19|20)\\d{2})")
+
+
+def _book_review_heading(blocks):
+    """首页栏目证据: 서평 / 서 평 / [서평] / Ⅲ. 서평 / book review(s)。
+    正文里"서평을 쓴다"这类叙述后接助词, 不满足边界条件, 不会误判。"""
+    for u in blocks[:12]:
+        for ln in (u.get("main_text") or "").splitlines()[:3]:
+            if _BOOK_REVIEW_HEAD.search(ln.strip()):
+                return True
+    return False
+
+
+def _book_review(blocks):
     text = "\n".join(u.get("main_text") or "" for u in blocks)
     labels = (u"저자", u"출판사", u"출판연도", u"분량")
-    return all(re.search(r"(?m)^\s*%s\s*[:：]" % re.escape(x), text) for x in labels)
+    if all(re.search(r"(?m)^\s*%s\s*[:：]" % re.escape(x), text) for x in labels):
+        return True
+    return _book_review_heading(blocks) and bool(_BOOK_INLINE.search(text))
+
+
+_SPECIAL_HEADERS = (
+    ("勘误", re.compile(r"^(?:correction|erratum|corrigendum|정정(?:\s*기사)?)(?:$|\s*[:：])", re.I)),
+    ("卷首语", re.compile(r"^(?:권두언|편집자\s*(?:글|의\s*말)|editorial|editor['’]s note)$", re.I)),
+    ("书评", re.compile(r"^서\s*평$|\[\s*서\s*평\s*\]|^book reviews?$", re.I)),
+    ("特稿", re.compile(r"^special contribution(?:$|\s)|^특별\s*기고$", re.I)),
+    ("现场论谈", re.compile(r"^현장\s*논단$")),
+)
+_ROUNDTABLE = re.compile(r"라운드\s*테이블.*지상\s*중계|\broundtable\b.*\btranscript\b", re.I)
+_INTERVIEW_TITLE = re.compile(r"(?:^|[\s:：])인터뷰\s*$|^an interview with\b", re.I)
+
+
+def _special_type(blocks, meta, book_review):
+    """用首页栏目和题名识别类型，分类与质检字段缺失无关。"""
+    headings = []
+    labels = set()
+    for block in blocks[:12]:
+        kind = block.get("type")
+        text = (block.get("main_text") or "").strip()
+        if kind in ("Title", "Section-header"):
+            headings.append(" ".join(text.split()))
+        if kind in ("Title", "Section-header", "Page-header", "Text"):
+            for line in text.splitlines()[:2]:
+                line = line.strip().strip("[]〔〕【】").strip()
+                for label, pattern in _SPECIAL_HEADERS:
+                    if pattern.search(line):
+                        labels.add(label)
+    for key in ("title", "title_en"):
+        value = meta.get(key)
+        value = value.get("value") if isinstance(value, dict) else value
+        if isinstance(value, str):
+            headings.append(" ".join(value.split()))
+
+    if "勘误" in labels:
+        return "勘误"
+    if any(_ROUNDTABLE.search(title) for title in headings):
+        return "圆桌实录"
+    if "现场论谈" in labels and any(_INTERVIEW_TITLE.search(title) for title in headings):
+        return "访谈"
+    if "卷首语" in labels or any(re.fullmatch(r".{0,45}\d\s*호\s*권두언", h) for h in headings):
+        return "卷首语"
+    if book_review or "书评" in labels or _book_review_heading(blocks) \
+            or any(re.search(r"[』》]\s*서\s*평\*?$", h) for h in headings):
+        return "书评"
+    if any(re.search(r"(?:주년\s*기념사|^기념사)$", h) for h in headings):
+        return "纪念致辞"
+    return next((label for label in ("现场论谈", "特稿") if label in labels), "")
 
 
 # 免卷白名单已移除(2026-11-25 用户拍板): 该刊 67 篇已按 KCI 著录批量回填卷期,
 # 4 个工作区 novol 篇数均为 0 —— 第三档已是死代码。缺卷期一律照常报缺, 不再结构豁免。
 
 
-def _journal_value(m):
-    v = ((m.get("journal") or {}).get("value") or "").strip()
-    return v
-
-
-_NONREG_CACHE = {}   # doc -> (key, result); key = summary/merged 的 max mtime(2026-11-18 补缓存)
-
-
-def _non_regular_article(dd, m):
-    """带缓存入口: 正文判据有 mtime 缓存, 此函数此前漏网——全库质检扫描时每个红篇
-    重读全部 page_*.json + merged.json。失效键取 _unified_summary.json 与 merged.json
-    的 mtime 较大者(两者随重建同生共死)。"""
-    doc = os.path.basename(dd)
-    key = 0.0
-    for _f in ("unified", "merged.json"):
-        _p = os.path.join(dd, _f)
-        _p = os.path.join(_p, "_unified_summary.json") if _f == "unified" else _p
-        if os.path.isfile(_p):
-            key = max(key, os.path.getmtime(_p))
-    hit = _NONREG_CACHE.get(doc)
-    if hit and hit[0] == key:
-        return hit[1]
-    result = _non_regular_article_impl(dd, m)
-    # 同上：5014 篇工作区下 512 的上限会让正文判据缓存反复全清。
-    if len(_NONREG_CACHE) > 20000:
-        _NONREG_CACHE.clear()
-    _NONREG_CACHE[doc] = (key, result)
-    return result
-
-
-def _non_regular_article_impl(dd, m):
-    if not m.get("authors") or m.get("references") or m.get("footnote_refs") \
-            or m.get("citation_spans") or not body_ok(os.path.basename(dd), dd):
-        return False
-    texts = []
-    udir = os.path.join(dd, "unified")
-    for name in ("page_0.json", "merged.json"):
-        fp = os.path.join(dd, name) if name == "merged.json" else os.path.join(udir, name)
-        if not os.path.isfile(fp):
-            return False
-    for name in os.listdir(udir):
-        if not re.match(r"page_\d+\.json$", name):
-            continue
-        try:
-            with io.open(os.path.join(udir, name), encoding="utf-8") as fh:
-                j = json.load(fh)
-        except Exception:
-            return False
-        for u in j.get("unified") or []:
-            t = u.get("main_text") or ""
-            texts.append(t)
-            if u.get("type") == "Footnote" and re.match(r"^\s*\d{1,3}\s*[.)]", t):
-                return False
-    fp = os.path.join(dd, "merged.json")
-    try:
-        with io.open(fp, encoding="utf-8") as fh:
-            mj = json.load(fh)
-        for pg in mj.get("page_data") or []:
-            for blocks in (pg.get("channels") or {}).values():
-                texts.extend(b.get("text") or "" for b in blocks)
-    except Exception:
-        return False
-    section = re.compile(u"요\\s*약|초\\s*록|Abstract|Keywords?|주제\\s*어|핵심\\s*어|"
-                         u"참고\\s*문헌|References|Bibliography|"
-                         u"Аннотация|Реферат|Ключевые\\s+слова|Список\\s+литературы|"
-                         u"Resumo|Palavras[-–][Cc]have|Referências|Bibliografia|"
-                         u"R[ée]sum[ée]|Mots[-–][Cc]l[ée]s|Références", re.I)
-    return not any(section.search(t) for t in texts)
-
-
 def qc_of(doc, out_dir=None, ner_root=None):
-    """质检: 必抽项是否齐全。返回 issues/level/label，并附仅用于展示的 language。
+    """质检: 返回 issues/level/label，以及单独用于展示的 language 和 special_type。
 
     out_dir / ner_root 可覆盖(归档预览时传 archive/<doc>/out 之类);
     缺省走工作区, 与 GUI 表格里那一列同一份实现。
     """
     out_dir = out_dir or OUT
-    ner_root = ner_root or NER_ROOT
+    ner_root = ner_root or entity_root(out_dir)
     dd = os.path.join(out_dir, doc)
     lang = language_of(doc, dd)
     miss = []
@@ -256,7 +258,9 @@ def qc_of(doc, out_dir=None, ner_root=None):
         if isinstance(it, dict) and (it.get("confidence") or {}).get("source") == "volume_only":
             miss.remove("期")
     # 书评没有论文摘要/关键词: 只在首页明确印出书籍四要素时结构性豁免。
-    if _book_review(dd):
+    first_page = _first_page_blocks(dd)
+    book_review = _book_review(first_page)
+    if book_review and _book_review_heading(first_page):
         for zh in ("关键词", "摘要"):
             if zh in miss:
                 miss.remove(zh)
@@ -285,14 +289,15 @@ def qc_of(doc, out_dir=None, ner_root=None):
     if all(_empty(m.get(k)) for k, _zh in QC_ONE_OF):
         miss.append("引文句/脚注")
 
+    special_type = _special_type(first_page, m, book_review)
     if not miss:
-        return {"issues": [], "level": "", "label": "\u2714", "language": lang}
-    if _non_regular_article(dd, m):
-        return {"issues": miss, "level": "nonregular", "label": "◇ 非正规论文", "language": lang}
+        return {"issues": [], "level": "", "label": "\u2714", "language": lang,
+                "special_type": special_type}
     # 免卷第三档已移除(2026-11-25): 缺卷/期照常报 bad, 无结构豁免。
     head = "/".join(miss[:4]) + ("…" if len(miss) > 4 else "")
     return {"issues": miss, "level": "bad",
-            "label": "\u2718 %d 项 %s" % (len(miss), head), "language": lang}
+            "label": "\u2718 %d 项 %s" % (len(miss), head), "language": lang,
+            "special_type": special_type}
 
 
 _QC_FP_FILES = ("metadata.json", os.path.join("unified", "page_0.json"),
@@ -325,7 +330,7 @@ def qc_cached(doc, out_dir=None, ner_root=None):
     重建即自动重算；归档走 clear_cache(doc) 显式失效。
     """
     out_dir = out_dir or OUT
-    ner_root = ner_root or NER_ROOT
+    ner_root = ner_root or entity_root(out_dir)
     ck = (out_dir, ner_root, doc)
     key = _qc_input_key(doc, out_dir, ner_root)
     hit = _QC_RESULT_CACHE.get(ck)

@@ -2077,6 +2077,31 @@ FN_CITE_X = re.compile(
 # 1.6: frefs 局部扩展正则(补 (N) 圆括号形态, 1892171 脚注22/23 串烧实证)——
 # 不动 common.FOOTNOTE_CITE(m3.py 三处共享, 动它=违反 D4 硬闸)
 
+
+def _inref_biblio_lines(u):
+    """1124-F1: 参考文献区 in_ref 页的 Text 块, 逐行取"行首编号 + 文献证据"的条目。
+    目录/章节标题(13590059 u1_4 '1. Ancient times')、法律条款、散文行一律不入:
+    编号后正文须过 refs 既有 _entry_like/_cjk_ref_entry_like 准入(年/引号/题录线索)。
+    只用于脚注账本补漏, 不改写 references[] 的既有抽取结果。"""
+    cands = []
+    for ln in (u.get("main_text") or "").splitlines():
+        s = ln.strip()
+        m = FN_CITE_X.match(s)
+        if not m or not s.startswith(m.group(1)):
+            continue
+        body = s[m.end():].strip()
+        num = re.sub(r"\D", "", m.group(1))
+        if not num.isdigit() or len(_fold(body)) < ENTRY_MIN_LEN:
+            continue
+        cands.append((s, body, int(num)))
+    # 块级准入: 只要有任一条过文献判据, 就收该块全部编号行(同块续条常无年/刊名),
+    # 避免逐行准入把 59 条文献只收 39 条。纯目录/条款块无一条过闸, 整块不收。
+    if not any(_entry_like(body, num) or _cjk_ref_entry_like(body)
+               for _s, body, num in cands):
+        return []
+    return [s for s, _body, _num in cands]
+
+
 def _split_glued(t):
     r"""批次2: 整页粘连块作者簇切分(895567 u12_14 实测 13 年份锚 vs 12 旧条——+1 恰为串烧对)。
     锚=r',\s*(?:19|20)\d{2}[a-z]?(?=,)'; 边界=句点+(可选空白)+[A-Z][小写/韩文](裸缩写 'G. K., ' 不误切)。
@@ -2366,7 +2391,7 @@ def _resolve_repeat_reference(t, f, previous):
 
 
 def frefs_doc(doc, out_root):
-    """单篇⑤: 全部编号脚注抽取(--stage frefs)。产物独立键 footnote_refs + footnote_ref_validation,
+    """单篇编号脚注解析。产物键为 footnote_refs 和 footnote_ref_validation,
     不混 references[]; 只依赖 unified, 与 refs 阶段顺序无关。流水: 非 in_ref 页 Footnote 块
     → 混合块只取 Footnote 成员 → 行首标记切条(无标记段按完成度续并) → 同页同号去重
     (_fnote_dedup, 覆盖孤儿块双块重影, 丢弃留痕 audit footnote_dups) → 全部保留(文献/说明/术语/图源/访问日期)
@@ -2444,9 +2469,22 @@ def frefs_doc(doc, out_root):
             umap[u["uid"]] = u
 
     for p in pages:
-        if p in ref_pages:
-            continue   # 收集范围=非 in_ref 页
         j = pdata[p]
+        if p in ref_pages:
+            # 1124-F1: 编号文献条目被渠道读成 Text 且落在 in_ref 页时, 旧逻辑整页跳过,
+            # footnote_refs 全空 → QC 报"引文句/脚注"缺。这里只补这类有文献证据的编号行,
+            # strict=True 保证散行/页眉不并进条目; Section-header 不进(目录标题反例)。
+            for u in j["unified"]:
+                if u["type"] != "Text":
+                    continue
+                ft = "\n".join(_inref_biblio_lines(u))
+                if not ft:
+                    continue
+                if p not in colb:
+                    colb[p] = _page_col_boundary(j)
+                blocks.append({"p": p, "col": _col_of_b(u, colb[p], j["w"]),
+                               "uid": u["uid"], "u": u, "t": ft, "strict": True})
+            continue
         for u in j["unified"]:
             cp = u.get("cross_page") or {}
             if cp.get("role") == "head":

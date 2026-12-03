@@ -165,7 +165,8 @@ def main():
     ap.add_argument("--clusters", default=os.path.join(HERE, "clusters.json"))
     args = ap.parse_args()
     configure(args.root)
-    docs = sorted(n for n in os.listdir(ROOT) if n.isdigit() and os.path.isdir(os.path.join(ROOT, n)))
+    docs = sorted(n for n in os.listdir(ROOT) if not n.startswith("_")
+                  and os.path.isfile(os.path.join(ROOT, n, "unified", "page_0.json")))
     records = []
     for i, doc in enumerate(docs, 1):
         try:
