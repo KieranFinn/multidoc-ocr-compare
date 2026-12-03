@@ -7,7 +7,6 @@ import re
 import sys
 import unicodedata as ud
 
-import openpyxl
 
 _PIPE = Path(__file__).resolve().parents[1]
 if str(_PIPE) not in sys.path:
@@ -614,6 +613,7 @@ def compare(field, local, odps, meta, odps_year=None):
 
 
 def load_odps(book, roots):
+    import openpyxl  # 只有真正读工作簿才需要; 比对逻辑与测试可在裸环境下导入
     wb = openpyxl.load_workbook(book, read_only=True, data_only=True)
     lookup = {}
     ws_maps = {ws: defaultdict(set) for ws in roots}
