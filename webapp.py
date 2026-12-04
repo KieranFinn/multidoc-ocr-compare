@@ -40,7 +40,8 @@ CHANNEL_KEYS = ("mineru", "dots", "paddle", "metadata", "ner_lite")
 
 def _load_cfg():
     try:
-        return json.load(io.open(CFG_FP, encoding="utf-8"))
+        with io.open(CFG_FP, encoding="utf-8") as fh:
+            return json.load(fh)
     except Exception:
         return {}
 
@@ -54,7 +55,11 @@ def _save_cfg(updates):
     path = pipeline.LOCAL_CFG
     base = _load_cfg()
     try:
-        cfg = json.load(io.open(path, encoding="utf-8")) if os.path.exists(path) else {}
+        if os.path.exists(path):
+            with io.open(path, encoding="utf-8") as fh:
+                cfg = json.load(fh)
+        else:
+            cfg = {}
     except Exception:
         cfg = {}
     for sec in API_SECTIONS:
@@ -78,7 +83,8 @@ def _save_cfg(updates):
                 continue
             cur[k] = v
     tmp = path + ".tmp"
-    io.open(tmp, "w", encoding="utf-8").write(json.dumps(cfg, ensure_ascii=False, indent=1))
+    with io.open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(cfg, ensure_ascii=False, indent=1))
     os.replace(tmp, path)
     return {x: _load_cfg().get(x, {}) for x in API_SECTIONS}
 

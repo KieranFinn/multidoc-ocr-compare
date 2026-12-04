@@ -8,9 +8,10 @@ import re
 from metapy import langid
 from metapy.abs import (ABS_HEAD_EN, ABS_HEAD_KO, ABS_INLINE_KO, ABSTRACT_START,
                         KW_LINE, _ABS_ANY, _ABS_BOLD_KO, _ABS_BRACKET_KO,
-                        _ABS_PLAIN_KO, _ABS_STOP, _collect_abstract, _latin_abs_res)
+                        _ABS_PLAIN_KO, _ABS_STOP, _collect_abstract, _english_lead_line,
+                        _latin_abs_res)
 from metapy.common import (KW_LINE as COMMON_KW_LINE, _col_of_b, _gdice, _hangul_ratio, channel_blocks, channel_lines,
-                           _page_col_boundary, read_unified)
+                           _page_col_boundary, is_abs_boundary, read_unified)
 
 
 def _write_meta(doc_dir, meta):
@@ -60,9 +61,35 @@ def _inline_korean(pdata):
                         rest = re.split(r"[:：]", s, maxsplit=1)[-1].strip()
                     body = [rest] if rest else []
                     for nxt in lines[i + 1:]:
-                        if KW_LINE.match(nxt.strip()) or _ABS_ANY.match(nxt.strip()):
+                        if is_abs_boundary(nxt.strip()) or _ABS_ANY.match(nxt.strip()):
                             break
                         body.append(nxt.strip())
+                    # 续段常落在独立 Text 块: 同页、头块下方、同栏、韩文主导,
+                    # 关键词行/新节头即止; 相邻正文与参考文献块不得并入。
+                    boundary0 = _page_col_boundary(pdata[0])
+                    head_col = _col_of_b(u, boundary0, pdata[0]["w"])
+                    for v in sorted(pdata[0]["unified"], key=lambda x: (x["box"][1], x["box"][0])):
+                        if v["uid"] == u["uid"] or v["box"][1] <= u["box"][3] - 2:
+                            continue
+                        # 只接紧邻头块的续段; 远处的正文/参考文献块不并。
+                        if v["box"][1] > u["box"][3] + 60:
+                            break
+                        if v.get("cross_page", {}).get("role") or v["type"] in (
+                                "Page-header", "Page-footer", "Page-number", "Footnote"):
+                            continue
+                        if v["type"] == "Section-header":
+                            break
+                        lines_v = [x.strip() for x in (v.get("main_text") or "").splitlines() if x.strip()]
+                        # 关键词/投稿日期先于栏判据: 跨栏的关键词块同样是摘要尾界。
+                        if any(is_abs_boundary(s) or _ABS_ANY.match(s) or _ABS_STOP.match(s)
+                               for s in lines_v):
+                            break
+                        if not _same_abstract_column(v, (u["box"][0], u["box"][2]),
+                                                     boundary0, pdata[0]["w"], head_col):
+                            continue
+                        for s in lines_v:
+                            if re.search(u"[가-힣]", s):
+                                body.append(s)
                     text = "\n".join(x for x in body if x).strip()
                     if text:
                         return {"value": text, "page": 1, "box": u["box"],
@@ -72,7 +99,7 @@ def _inline_korean(pdata):
 
 
 def _unmarked_korean(pdata):
-    start = re.compile(r"^(?:본\s*연구|본고는|본\s*논문|이\s*연구|이\s*논문)")
+    start = re.compile(r"^(?:본\s*연구|본고는|본\s*논문|이\s*연구|이\s*논문|이\s*글은)")
     lines, box, uid = [], None, None
     for u in pdata[0]["unified"]:
         if u.get("cross_page", {}).get("role") or u["type"] in ("Page-header", "Page-footer", "Page-number", "Footnote"):
@@ -100,18 +127,36 @@ def _channel_korean(doc_dir):
             lines = text.splitlines()
             for i, line in enumerate(lines):
                 m = _ABS_ANY.match(line.strip())
-                if not m or len(line.strip()) > 45:
+                if not m:
                     continue
-                parts = [m.group(1).strip()] if len(m.group(1).strip()) >= 60 else []
+                body0 = m.group(1).strip()
+                inline_head = False
+                if len(line.strip()) > 45:
+                    # 首页韩文摘要头可与首段同块("국문초록 본고의…"): 只在头后确有
+                    # 韩文正文时接受, 避免把正文里引用 Abstract/요약 的长行当头。
+                    if page != 1 or not re.search(u"[가-힣]", body0) or len(body0) < 60:
+                        continue
+                    inline_head = True
+                parts = [body0] if len(body0) >= 60 else []
                 for nxt in lines[i + 1:]:
-                    if KW_LINE.match(nxt.strip()) or _ABS_STOP.match(nxt.strip()):
+                    if is_abs_boundary(nxt.strip()) or _ABS_STOP.match(nxt.strip()):
                         break
                     parts.append(nxt.strip())
-                if sum(map(len, parts)) < 60:
+                if sum(map(len, parts)) < 60 or inline_head:
+                    # 跨记录续接同样受摘要边界约束: 旧代码只查 _ABS_STOP,
+                    # 关键词行/页脚/署名被整条并入正文(整行流入 parts)。
                     for _, following in seq[idx + 1:idx + 7]:
-                        if _ABS_STOP.match(following.strip().splitlines()[0]):
+                        hit_boundary = False
+                        for fl in following.splitlines():
+                            s = fl.strip()
+                            if not s:
+                                continue
+                            if is_abs_boundary(s) or _ABS_STOP.match(s) or _ABS_ANY.match(s):
+                                hit_boundary = True
+                                break
+                            parts.append(s)
+                        if hit_boundary:
                             break
-                        parts.append(following.strip())
                 value = "\n".join(x for x in parts if x).strip()
                 if len(value) >= 60:
                     return {"value": value, "page": page, "box": None,
@@ -156,6 +201,17 @@ def _limit_english_region(pdata, pages, head):
     return pdata, pages, None
 
 
+def _is_lead_before_abstract(line):
+    """Abstract 标记之前的题名/署名/机构行(含 markdown/LaTeX 星标)。"""
+    s = (line or "").strip()
+    if not s or re.search(u"[가-힣]", s):
+        return True
+    if _english_lead_line(s):
+        return True
+    return (len(s) <= 160 and len(re.findall(r"[A-Z][A-Za-z\-']+", s)) <= 6
+            and bool(re.search(r"\$\s*\^\s*\{?\s*\*+\s*\}?\s*\$|\*{1,4}\s*[,.]?\s*$", s)))
+
+
 def _shift_head_to_marked_line(pdata, head, pattern=ABS_HEAD_EN):
     """Abstract 标记落在混合块中间/末行时，把收集起点移到标记所在行。
 
@@ -174,10 +230,9 @@ def _shift_head_to_marked_line(pdata, head, pattern=ABS_HEAD_EN):
         return pdata, head
     after = [ln.strip() for ln in lines[hit + 1:] if ln.strip()]
     before = [ln.strip() for ln in lines[:hit] if ln.strip()]
-    if any(len(re.sub(r"\s+", "", ln)) >= 40 for ln in after):
-        return pdata, head  # 标记后本块已有正文，交给收集器原逻辑处理
-    # 标记前的韩文正文说明头块是题名/署名/韩文摘要/标记混排；纯署名块交给原逻辑。
-    if not any(re.search(r"[가-힣]", ln) for ln in before):
+    # 标记前是题名/署名/机构/韩文摘要混排均可: 此处只做区域校验, 标记后的
+    # 实质正文由本块余行或后续块承接; 其它内容(如引言句)不得借移头进入摘要。
+    if before and not all(_is_lead_before_abstract(ln) for ln in before):
         return pdata, head
     y1, y3 = target["box"][1], target["box"][3]
     marked_y = y1 + (y3 - y1) * (hit / max(1, len(lines) - 1))
@@ -185,7 +240,16 @@ def _shift_head_to_marked_line(pdata, head, pattern=ABS_HEAD_EN):
                                target["box"][2], marked_y + 2])
     limited = dict(pdata)
     limited[start] = dict(page)
-    limited[start]["unified"] = [u for u in page["unified"] if u["uid"] != head["uid"]]
+    if any(len(re.sub(r"\s+", "", ln)) >= 40 for ln in after):
+        # 标记后本块已有正文: 保留块但只留标记行+余行, 避免署名行被 lines[1:] 收进来。
+        patched = dict(target)
+        patched["main_text"] = "\n".join(lines[hit:])
+        patched["box"] = [target["box"][0], marked_y,
+                          target["box"][2], target["box"][3]]
+        limited[start]["unified"] = [patched if u["uid"] == head["uid"] else u
+                                     for u in page["unified"]]
+    else:
+        limited[start]["unified"] = [u for u in page["unified"] if u["uid"] != head["uid"]]
     return limited, new_head
 
 
@@ -254,7 +318,7 @@ def _english_under_title(pdata, meta):
             prose = []
             for tail in lines[i:]:
                 tail = tail.strip()
-                if KW_LINE.match(tail) or _ABS_STOP.match(tail) or re.search(r"[가-힣]", tail):
+                if is_abs_boundary(tail) or _ABS_STOP.match(tail) or re.search(r"[가-힣]", tail):
                     break
                 prose.append(tail)
             text = "\n".join(prose).strip()
@@ -284,6 +348,115 @@ def _first_page_channel_english(doc_dir):
                 return {"value": body, "page": 1, "box": next_box, "from_tail": False,
                         "confidence": {"level": "mid", "source": "layoutx_channel_" + channel,
                                        "head_box": box}}
+    return None
+
+
+_EN_ABSTRACT_PART = re.compile(
+    r"(?im)^\s*(?:[>*#]\s*)*(background|purpose|objectives?|methods?|results?|conclusions?)"
+    r"\s*\**\s*[:：]\s*\**")
+_EN_INLINE_PART = re.compile(
+    r"(?:^|[.!?]\s+)\s*\**(background|purpose|objectives?|methods?|results?|conclusions?)"
+    r"\s*\**\s*[:：]", re.I)
+_EN_ABSTRACT_LEAD = re.compile(
+    r"(?i)^(?:the (?:main )?(?:purpose|objective|aim) of (?:this|the) "
+    r"(?:article|paper|study|research)|(?:this|the) (?:study|paper|article) "
+    r"(?:aims?|examines|investigates|explores))\b")
+_EN_ABSTRACT_STOP = re.compile(
+    r"(?im)^\s*(?:[>*#]\s*)*(?:key\s*words?\s*[:：]|received\s*[:： ]|corresponding author"
+    r"|(?:[IVX]+[.)]\s+)?introduction\s*$|references\s*$|copyright\b)")
+
+
+def _unlabeled_channel_english(doc_dir, meta):
+    """Recognize source-printed front abstracts with section or byline anchors."""
+    title = (meta.get("title_en") or {}).get("value") or ""
+    title_key = _title_fold(title) or ""
+    first_page = channel_blocks(doc_dir).get(1, ())
+    for channel in ("mineru", "dots", "paddle"):
+        rows = [(kind, box, text) for ch, kind, box, text in first_page if ch == channel and len(box) == 4]
+        rows = sorted(rows, key=lambda row: row[1][1])
+        title_bottom = None
+        for i, (kind, box, text) in enumerate(rows):
+            key = _title_fold(text) or ""
+            if len(title_key) >= 25 and len(key) >= 25 and (title_key.startswith(key) or key.startswith(title_key)):
+                if kind in ("Section-header", "Text") and len(text) <= 300:
+                    title_bottom = box[3]
+                    continue
+            if kind != "Text" or _hangul_ratio(text) >= .05:
+                continue
+            prose = _EN_ABSTRACT_STOP.split(text, maxsplit=1)[0].strip()
+            part = _EN_ABSTRACT_PART.match(prose)
+            if part and part.group(1).lower() in ("background", "purpose", "objective", "objectives"):
+                for next_kind, next_box, following in rows[i + 1:i + 6]:
+                    if (next_kind != "Text" or next_box[0] >= box[2] or next_box[2] <= box[0]
+                            or not _EN_ABSTRACT_PART.match(following)):
+                        break
+                    prose += "\n" + _EN_ABSTRACT_STOP.split(following, maxsplit=1)[0].strip()
+                parts = {m[1].lower().rstrip("s") for pattern in (_EN_ABSTRACT_PART, _EN_INLINE_PART)
+                         for m in pattern.finditer(prose)}
+                accepted = len(parts) >= 3 and bool(parts & {"method", "result", "conclusion"})
+            elif title_bottom is not None and box[1] >= title_bottom - 5:
+                has_keywords = any(re.match(r"(?i)^[*\s]*key\s*words?\s*[*:：]", following)
+                                   and next_box[0] < box[2] and next_box[2] > box[0]
+                                   and 0 <= next_box[1] - box[3] <= 100
+                                   for _, next_box, following in rows[i + 1:i + 4])
+                accepted = bool(_EN_ABSTRACT_LEAD.match(prose)) or has_keywords
+            else:
+                accepted = False
+            if accepted and len(re.findall(r"\b[A-Za-z]{2,}\b", prose)) >= 45:
+                return {"value": prose, "page": 1, "box": box, "from_tail": False,
+                        "confidence": {"level": "mid", "source": "layoutx_front_channel_abstract",
+                                       "channel": channel}}
+    return None
+
+
+def _bilingual_front_abstract(doc_dir, meta):
+    """Read the English front matter through its printed keyword boundary."""
+    channel_data = channel_blocks(doc_dir)
+    names = set()
+    for author in meta.get("authors") or []:
+        name = author.get("roman") or author.get("name") or ""
+        names.add(re.sub(r"[^a-z]", "", name.casefold()))
+        if "," in name:
+            surname, given = name.split(",", 1)
+            names.add(re.sub(r"[^a-z]", "", (given + surname).casefold()))
+    names = {name for name in names if len(name) >= 5}
+    if not names:
+        return None
+    label = re.compile(r"(?i)^\s*[\[【* ]*key\s*words?\b")
+    for channel in ("mineru", "dots", "paddle"):
+        front = [(kind, box, text) for ch, kind, box, text in channel_data.get(1, ())
+                 if ch == channel and len(box) == 4]
+        front.sort(key=lambda row: row[1][1])
+        ko_title = False
+        english_title = False
+        for i, (kind, box, text) in enumerate(front):
+            if kind == "Section-header":
+                if re.search(r"[가-힣]", text) and len(text) >= 10:
+                    ko_title = True
+                elif ko_title and _title_fold(text) and len(text) <= 240:
+                    english_title = True
+            byline = re.sub(r"[^a-z]", "", text.casefold())
+            if not (ko_title and english_title and kind == "Text" and len(text) <= 240
+                    and any(name in byline for name in names)):
+                continue
+            tail = front[i + 1:] + [(k, b, t) for ch, k, b, t in channel_data.get(2, ())
+                                    if ch == channel and len(b) == 4]
+            prose = []
+            for next_kind, _, following in tail:
+                if next_kind in ("Page-header", "Page-footer", "Page-number", "Footnote"):
+                    continue
+                if label.match(following):
+                    body = "\n".join(prose)
+                    if len(re.findall(r"\b[A-Za-z]{2,}\b", body)) >= 45:
+                        return {"value": body, "page": 1, "box": box, "from_tail": False,
+                                "confidence": {"level": "mid", "source": "layoutx_bilingual_front_abstract",
+                                               "channel": channel}}
+                    break
+                if next_kind != "Text" or _hangul_ratio(following) >= .05:
+                    break
+                if len(following) < 100 and not prose:
+                    continue
+                prose.append(following.strip())
     return None
 
 
@@ -351,7 +524,7 @@ def _english_without_header(pdata, pages):
                             break  # 下一节标题即摘要段落边界
                     for line in (u.get("main_text") or "").splitlines():
                         s = line.strip()
-                        if KW_LINE.match(s):
+                        if is_abs_boundary(s):
                             break
                         if started and re.search(r"[가-힣]", s):
                             break  # 英文摘要正文不跨语种并入韩文段落
@@ -389,7 +562,7 @@ def _english_without_header(pdata, pages):
 
 
 def _keyword_lines(pdata, pages, doc_dir):
-    english_label = re.compile(r"^\s*[\[【❙│┃|]?\s*key[\s-]*words?\b\s*[\]】❙│┃|]?\s*[:：]?", re.I)
+    english_label = re.compile(r"^\s*[\[【❙│┃|]?\s*key[\s-]*(?:words?|terms?)\b\s*[\]】❙│┃|]?\s*[:：]?", re.I)
 
     def candidates(texts):
         found = []
@@ -401,8 +574,19 @@ def _keyword_lines(pdata, pages, doc_dir):
                         return found
         return found
 
-    return (candidates(u.get("main_text") for p in pages for u in pdata[p]["unified"])
-            or candidates(text for _, _, text in channel_lines(doc_dir)))
+    found = (candidates(u.get("main_text") for p in pages for u in pdata[p]["unified"])
+             or candidates(text for _, _, text in channel_lines(doc_dir)))
+    if found:
+        return found
+    for p in pages[:2]:
+        for u in pdata[p]["unified"]:
+            if u["type"] != "Table":
+                continue
+            match = re.search(r"(?is)<td[^>]*>\s*key\s*(?:words?|terms?)\s*</td>\s*<td[^>]*>(.*?)</td>",
+                              u.get("main_text") or "")
+            if match and (terms := re.sub(r"<[^>]*>", " ", match[1]).strip()) and "," in terms:
+                return ["Keywords: " + terms]
+    return []
 
 
 _TAIL_TITLE_STOP = re.compile(
@@ -451,7 +635,8 @@ def _tail_skip_fold(pdata, head, meta):
             continue
         if meta_fold and (cand == meta_fold or cand.startswith(meta_fold)
                           or meta_fold.startswith(cand) or _gdice(cand, meta_fold) >= 0.85):
-            return cand
+            # 返回完整英题折叠值: 尾页题名常断成两段, 只取前段会让后段混入摘要正文。
+            return meta_fold
         if u["type"] == "Section-header" and len(cand) >= 25:
             return cand
     return meta_fold
@@ -488,6 +673,20 @@ def _same_abstract_column(u, ref_span, boundary, width, col):
     return overlap >= max(40.0, 0.6 * min(x2 - x1, a2 - a1))
 
 
+def _prose_page_header(u):
+    """跨页续段被误标 Page-header 的版式证据: 多行、韩文主导的长行段落。
+
+    运行页眉是单行短刊名; 摘要续段则整块由 20 字以上韩文句子构成。
+    """
+    if u.get("type") != "Page-header" or u.get("cross_page", {}).get("role"):
+        return False
+    lines = [x.strip() for x in (u.get("main_text") or "").splitlines() if x.strip()]
+    body = [x for x in lines if len(x) >= 20]
+    if len(body) < 3:
+        return False
+    return sum(1 for x in body if re.search(u"[가-힣]", x)) >= 2
+
+
 def _korean_abstract_cross_page(pdata, pages, head, text, uids):
     """返回 (text, uids, continued); 不改变原文空格/标点, 不覆盖完整摘要。"""
     if not text or not uids or len(pages) < 2 or 1 not in pdata:
@@ -513,7 +712,9 @@ def _korean_abstract_cross_page(pdata, pages, head, text, uids):
     cont_lines, cont_uids, saw_kw = [], [], False
     for u in sorted(page["unified"], key=lambda x: (x["box"][1], x["box"][0])):
         if u.get("cross_page", {}).get("role") or u["type"] in (
-                "Page-header", "Page-footer", "Page-number", "Footnote"):
+                "Page-footer", "Page-number", "Footnote"):
+            continue
+        if u["type"] == "Page-header" and not _prose_page_header(u):
             continue
         if not _same_abstract_column(u, ref_span, boundary, page["w"], head_col):
             continue
@@ -526,9 +727,9 @@ def _korean_abstract_cross_page(pdata, pages, head, text, uids):
             s = ln.strip()
             if not s or _is_kci_footer_line(s):
                 continue
-            if KW_LINE.match(s) or _ABS_ANY.match(s) or _ABS_STOP.match(s) \
+            if is_abs_boundary(s) or _ABS_ANY.match(s) or _ABS_STOP.match(s) \
                     or _KO_NEW_SECTION.match(s):
-                saw_kw = bool(KW_LINE.match(s))
+                saw_kw = bool(is_abs_boundary(s))
                 break
             block.append(s)
         if block:
@@ -584,6 +785,8 @@ def extract_abstracts(doc, out_root):
             "confidence": {"level": "low", "source": "layoutx_no_region"}}
     if not result["abstract_en"].get("value"):
         result["abstract_en"] = (_first_page_channel_english(doc_dir) or _english_under_title(pdata, meta)
+                                 or _unlabeled_channel_english(doc_dir, meta)
+                                 or _bilingual_front_abstract(doc_dir, meta)
                                  or result["abstract_en"])
     latin_lines = []
     if langid.classify_page(pdata[0]) in ("ru", "pt", "fr"):

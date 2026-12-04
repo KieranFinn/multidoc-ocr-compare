@@ -5,7 +5,7 @@ r"""metapy 各 stage 共享的阈值、正则、文本折叠与 metadata/audit s
 pipeline 的 _fold_sym/_gdice 在此 re-export，保持既有 `from .common import *` 调用契约。
 """
 
-__all__ = ['ABSTRACT_START', 'ABS_HEAD_EN', 'ABS_HEAD_KO', 'ABS_INLINE_KO', 'AFFIL_HEAD', 'AGREE_CHARS', 'AUDIT_NAME', 'AY_HEAD', 'BOUND_DICE', 'CITE_HINT', 'CONTENT_TYPES', 'CONT_GAP', 'DEGREE', 'DOI_RE', 'ENTRY_MIN_LEN', 'FOOTNOTE_CITE', 'HEAD_EXCLUDE', 'HEAD_ZONE_LINES', 'HONORIFIC', 'ITALIC_TITLE', 'KNAME', 'KW_LINE', 'KW_NO', 'KW_VOL', 'LIST_MARK', 'LV_COLOR', 'MARGIN_X', 'MARKER_LINE', 'MIN_GLUE_LEN', 'NARROW_W', 'NEW_START', 'NEW_WORDS', 'NOTE_LINE', 'NOTE_WORDS', 'NO_RE', 'NUMERIC_CITE_MIN', 'NUM_MARK', 'PGNO_LINE', 'PG_RANGE', 'PP_RE', 'QUOTE_TITLE', 'RAW_HEAD_LEN', 'ROLE_WORDS', 'ROOT', 'STRUCT_TYPES', 'SUP_LATEX', 'TAIL_SOFT_LINES', 'TERM', 'TITLE_EN_ZONE', 'TITLE_READING_DICE', 'TITLE_ZONE', 'URL_LINE', 'VOL_RE', 'YEAR_OK', 'YEAR_RE', '_BIO_MARK', '_clean_lines', '_col_blocks', '_col_of', '_col_of_b', '_complete', '_content_blocks', '_dh_core', '_doc_heads', '_fold', '_foldv', '_frag_ok', '_gdice', '_group_from_members', '_hangul_ratio', '_head_agree', '_is_margin', '_is_running', '_join_sep', '_lang_mismatch', '_line_h', '_norm_ws', '_page_col_boundary', '_rebuild', '_standalone_note', '_strip_glued', '_strip_supsub', '_struct_texts', 'load_audit', 'save_audit', 'channel_blocks', 'channel_lines', 'page_indices', 'read_unified']
+__all__ = ['ABSTRACT_START', 'ABS_HEAD_EN', 'ABS_HEAD_KO', 'ABS_INLINE_KO', 'AFFIL_HEAD', 'AGREE_CHARS', 'ABS_TAIL_STOP', 'AUDIT_NAME', 'AY_HEAD', 'BOUND_DICE', 'CITE_HINT', 'CONTENT_TYPES', 'CONT_GAP', 'DEGREE', 'DOI_RE', 'ENTRY_MIN_LEN', 'FOOTNOTE_CITE', 'HEAD_EXCLUDE', 'is_abs_boundary', 'HEAD_ZONE_LINES', 'HONORIFIC', 'ITALIC_TITLE', 'KNAME', 'KW_LINE', 'KW_NO', 'KW_VOL', 'LIST_MARK', 'LV_COLOR', 'MARGIN_X', 'MARKER_LINE', 'MIN_GLUE_LEN', 'NARROW_W', 'NEW_START', 'NEW_WORDS', 'NOTE_LINE', 'NOTE_WORDS', 'NO_RE', 'NUMERIC_CITE_MIN', 'NUM_MARK', 'PGNO_LINE', 'PG_RANGE', 'PP_RE', 'QUOTE_TITLE', 'RAW_HEAD_LEN', 'ROLE_WORDS', 'ROOT', 'STRUCT_TYPES', 'SUP_LATEX', 'TAIL_SOFT_LINES', 'TERM', 'TITLE_EN_ZONE', 'TITLE_READING_DICE', 'TITLE_ZONE', 'URL_LINE', 'VOL_RE', 'YEAR_OK', 'YEAR_RE', '_BIO_MARK', '_clean_lines', '_col_blocks', '_col_of', '_col_of_b', '_complete', '_content_blocks', '_dh_core', '_doc_heads', '_fold', '_foldv', '_frag_ok', '_gdice', '_group_from_members', '_hangul_ratio', '_head_agree', '_is_margin', '_is_running', '_join_sep', '_lang_mismatch', '_line_h', '_norm_ws', '_page_col_boundary', '_rebuild', '_standalone_note', '_strip_glued', '_strip_supsub', '_struct_texts', 'load_audit', 'save_audit', 'channel_blocks', 'channel_lines', 'page_indices', 'read_unified']
 
 import os, re, io, json, collections, datetime
 
@@ -357,12 +357,32 @@ ABS_INLINE_KO = re.compile(u"^(요\\s*약|국문\\s*요약|초\\s*록)\\s*[:：]
 
 ABS_HEAD_EN = re.compile(r"^(<\s*)?(Abstract|ABSTRACT)(\s*>)?$|^\(Abstract\)$")
 
-KW_LINE = re.compile(u"^(?:[■◆\\[【]\\s*)?(키\\s*워드|중심\\s*어|핵심\\s*어|주요\\s*어|주제\\s*어|"
+KW_LINE = re.compile(u"^(?:[■◆\\[【●○▪※]\\s*|\\*{1,2}\\s*)?\\*{0,2}\\s*"
+                     u"(키\\s*워드|중심\\s*어|핵심\\s*어|주요\\s*어|주제\\s*어|"
                      u"关\\s*键\\s*词|關\\s*鍵\\s*詞|关\\s*键\\s*字|"
-                     u"Key[-\\s]*words?|Keywords?|Keyword\\s*:)", re.I)
+                     u"Key[-\\s]*words?|Keywords?|Keyword\\s*:)\\s*\\*{0,2}", re.I)
 # 2026-11-09: 增 주제어 与 ■/◆ 通用符号前缀(B3: FI001892171 '◆ 주제어(Key Words)' 实证);
 # group(1)=头词(不含符号前缀), issue 阶段按头词是否含 ASCII 字母区分韩/英组——改动需同步
 # abs.py(keywords_lines/摘要边界守卫)与 issue.py 自检
+# 列表符号(* / ● / ○ / ▪ / ※)与 markdown 加粗(**키워드**)同属装饰, 不是词表本身;
+# 仅扩装饰与词形, 不把投稿日期/网址塞进 KW_LINE——它们是摘要尾部边界, 不是关键词,
+# 否则 issue.py 的关键词解析会把日期当词条。
+
+_ABS_DATE_LABEL = (u"투고\\s*일자|논문\\s*투고\\s*일|투고\\s*일|접수\\s*(?:일자|일)|"
+                   u"심사\\s*완료\\s*(?:일자|일)|심사완료일|게재\\s*확정\\s*(?:일자|일)|"
+                   u"게재확정일|계재\\s*확정\\s*일|수정\\s*일|공개\\s*일")
+# 摘要尾部的投稿/审稿/录用日期行与 KCI 页脚网址: 只作收集停止边界, 不进关键词解析。
+# www.kci. 为 PDF 按行断字的残缺形态, 同样收口, 但不误伤正文里的普通 URL。
+ABS_TAIL_STOP = re.compile(
+    u"^(?:[■◆\\[【●○▪※]\\s*|\\*{1,2}\\s*)*"
+    u"(?:www\\s*\\.\\s*kci\\b|(?:https?://)?(?:www\\.)?kci\\.(?:go|co)\\.kr\\S*|"
+    u"(?:" + _ABS_DATE_LABEL + u")\\b)", re.I)
+
+
+def is_abs_boundary(line):
+    """摘要收集守卫: 关键词行 / 投稿日期 / KCI 页脚网址 均在此收口。"""
+    s = (line or "").strip()
+    return bool(KW_LINE.match(s) or ABS_TAIL_STOP.match(s))
 
 LV_COLOR = {"high": "#16a34a", "mid": "#d97706", "low": "#dc2626"}
 
@@ -385,8 +405,10 @@ def read_unified(udir):
     页号口径与失败行为靠人工保持一致; 收成一处, 改口径只改这里。
     """
     pages = page_indices(udir)
-    pdata = {p: json.load(io.open(os.path.join(udir, "page_%d.json" % p), encoding="utf-8"))
-             for p in pages}
+    pdata = {}
+    for p in pages:
+        with io.open(os.path.join(udir, "page_%d.json" % p), encoding="utf-8") as fh:
+            pdata[p] = json.load(fh)
     return pages, pdata
 
 
@@ -414,7 +436,8 @@ def channel_blocks(doc_dir):
     if hit is not None:
         return hit
     try:
-        mj = json.load(io.open(fp, encoding="utf-8"))
+        with io.open(fp, encoding="utf-8") as fh:
+            mj = json.load(fh)
     except Exception:
         return {}
     out = {}
@@ -455,7 +478,8 @@ def channel_lines(doc_dir):
     if hit is not None:
         return hit
     try:
-        mj = json.load(io.open(fp, encoding="utf-8"))
+        with io.open(fp, encoding="utf-8") as fh:
+            mj = json.load(fh)
     except Exception:
         return []
     out, seen = [], set()
@@ -481,14 +505,15 @@ def load_audit(doc_dir):
     """读诊断 sidecar(metadata_audit.json); 不存在返回 {}(旧产物/未跑 refs 时报告端容忍)。"""
     fp = os.path.join(doc_dir, AUDIT_NAME)
     if os.path.exists(fp):
-        return json.load(io.open(fp, encoding="utf-8"))
+        with io.open(fp, encoding="utf-8") as fh:
+            return json.load(fh)
     return {}
 
 def save_audit(doc_dir, audit):
     """写诊断 sidecar(带 generated 时间戳)。"""
     audit["generated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    io.open(os.path.join(doc_dir, AUDIT_NAME), "w", encoding="utf-8").write(
-        json.dumps(audit, ensure_ascii=False, indent=1))
+    with io.open(os.path.join(doc_dir, AUDIT_NAME), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(audit, ensure_ascii=False, indent=1))
 
 def _hangul_ratio(t):
     h = len(re.findall(u"[가-힣]", t or ""))

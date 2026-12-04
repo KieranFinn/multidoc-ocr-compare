@@ -66,6 +66,15 @@ GAPS = {"missing_layout": "无本地产物", "missing_odps": "工作簿无匹配
         "unmatched": "ART 未匹配", "ambiguous": "ART 映射不唯一"}
 KO = re.compile(r"[가-힣ᄀ-ᇿㄱ-ㆎ]")
 LATIN = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]")
+PERSON_NAME_TOKEN = re.compile(r"^[A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'’.\-]*$")
+PERSON_ORG_WORD = re.compile(
+    r"(?i)\b(?:team|systems?|agency|department|dept|division|bureau|office|center|centre|"
+    r"laborator(?:y|ies)|institute|university|college|school|faculty|program(?:me)?|project|"
+    r"group|compan(?:y|ies)|corp(?:oration)?|ltd|inc|foundation|association|society|campus|"
+    r"polytechnic|maintenance|quality|research|academy|hospital|bank|committee|council|"
+    r"ministry|service|solutions|technolog(?:y|ies)|industries|enterprise|studio|gallery|"
+    r"library|museum|observatory|station|unit|section|branch|press|for|of|the)\b"
+)
 NULL = {"", "(空)", "（空）", "null", "none", "nan", "n/a", "-", "--", "[]", '""'}
 MARKUP = re.compile(
     r"</?(?:b|strong|i|em|sup|sub|p|br|u|span)(?=\s|/?>)[^>]*>", re.I
@@ -94,6 +103,7 @@ def normalization(value, punctuation=True):
 
 
 JOURNAL_TAIL = re.compile(r"\(([^()]*)\)$")
+HANGUL_JOURNAL_DOT = re.compile(r"(?<=[가-힣])[·ㆍᆞ・∙](?=[가-힣])")
 
 
 def journal_core(value):
@@ -113,6 +123,11 @@ def journal_repeat_is_format(local, odps):
         if body and body == tail == journal_core(plain):
             return True
     return False
+
+
+def journal_dot_is_format(local, odps):
+    left, right = (HANGUL_JOURNAL_DOT.sub("·", journal_core(value)) for value in (local, odps))
+    return "·" in left and left == right
 
 
 def load_json(path):
@@ -147,12 +162,24 @@ def dedup(items):
     return list(dict.fromkeys(items))
 
 
+def latin_person_name(value):
+    """Structural guard: accept a Latin byline, reject institution-like prose."""
+    value = re.sub(r"[*†‡]+", "", display(value))
+    if not value or KO.search(value) or not LATIN.search(value) or re.search(r"\d", value):
+        return False
+    if PERSON_ORG_WORD.search(value):
+        return False
+    parts = [part.strip(" .,;:'’") for part in re.split(r"[\s,]+", value)]
+    parts = [part for part in parts if part]
+    return 2 <= len(parts) <= 4 and all(PERSON_NAME_TOKEN.fullmatch(part) for part in parts)
+
+
 def english_author_name(author):
     roman = display(author.get("roman"))
-    if roman and LATIN.search(roman):
+    if roman and latin_person_name(roman):
         return roman
     name = display(author.get("name"))
-    if LATIN.search(name) and not KO.search(name):
+    if name and latin_person_name(name):
         return name
     return ""
 
@@ -449,6 +476,50 @@ def reference_detail(local, odps, pairs):
     return dict(summary=summary, entries=entries)
 
 
+def aff_key(value):
+    return normalization(value, punctuation=False)
+
+
+AFFILIATION_MARK = re.compile(r"[*†‡]+")
+AFFILIATION_LEAD = re.compile(r"^\s*(?:[●○▪▫•⋅․‧\-–—]+|\d+[.)、]+)\s*")
+AFFILIATION_SPLIT = re.compile(r"[\s·・•⋅․‧,，;；]+")
+AFFILIATION_EDGE = "·・•⋅․‧,，;； "
+
+
+def affiliation_value(item):
+    return item.get("value") or item.get("name") if isinstance(item, dict) else item
+
+
+def affiliation_name_keys(author_rows, values):
+    """Names that may be glued to an affiliation, plus their normalized keys."""
+    names = set()
+    for author in author_rows:
+        for key in ("name", "roman"):
+            value = AFFILIATION_MARK.sub("", display(author.get(key)))
+            if value:
+                names.add(value.strip())
+    for item in values:
+        for token in AFFILIATION_SPLIT.split(display(affiliation_value(item))):
+            if AFFILIATION_MARK.search(token):
+                value = AFFILIATION_MARK.sub("", token).strip()
+                if value:
+                    names.add(value)
+    names = {name for name in names if name}
+    return names, {aff_key(name) for name in names}
+
+
+def clean_affiliation(value, names, keys):
+    raw = AFFILIATION_LEAD.sub("", display(value))
+    if not raw:
+        return ""
+    raw = AFFILIATION_MARK.sub("", raw)
+    for name in sorted(names, key=len, reverse=True):
+        pattern = r"(?<![\w])" + re.escape(name) + r"(?=\s|[·・•⋅․‧,，;；]|$)"
+        raw = re.sub(pattern, "", raw, flags=re.I)
+    raw = re.sub(r"\s+", " ", raw).strip().strip(AFFILIATION_EDGE)
+    return "" if not raw or aff_key(raw) in keys else raw
+
+
 def local_fields(meta):
     data = {key: field_value(meta, key) for key, *_ in FIELDS}
     author_rows = [a for a in as_list(meta.get("authors")) if isinstance(a, dict)]
@@ -456,9 +527,9 @@ def local_fields(meta):
     data["authors_en"] = strings(english_author_name(a) for a in author_rows)
     data["page_count"] = span_length(data["pages"])
     all_orgs = as_list(meta.get("affiliations")) + [a.get("affiliation") for a in author_rows]
-    data["affiliations"] = dedup(strings(
-        x.get("value") or x.get("name") if isinstance(x, dict) else x for x in all_orgs
-    ))
+    names, keys = affiliation_name_keys(author_rows, all_orgs)
+    cleaned = (clean_affiliation(affiliation_value(item), names, keys) for item in all_orgs)
+    data["affiliations"] = dedup(value for value in cleaned if value)
     for field in ("keywords", "keywords_en"):
         data[field] = strings(as_list(meta.get(field), r"[,;；\n]+"))
     entries = [local_reference(x) for x in as_list(meta.get("references")) if isinstance(x, dict)]
@@ -580,8 +651,7 @@ def compare(field, local, odps, meta, odps_year=None):
         status, shape = ("format", "") if left == right else ("diff", "list")
     elif field in ("year", "volume", "issue", "pages", "page_count"):
         status, shape = ("format", "") if numeric(lv, field) == numeric(ov, field) else ("diff", "number")
-    elif field == "journal" and journal_repeat_is_format(lv, ov):
-        # OD-02: 重复同名括注已按格式差处理, 此处不重复改判。
+    elif field == "journal" and (journal_repeat_is_format(lv, ov) or journal_dot_is_format(lv, ov)):
         status = "format"
     elif field == "journal" and (alias_row := journal_alias(
             lv, ov, display(odps_year) or display(field_value(meta, "year")))):

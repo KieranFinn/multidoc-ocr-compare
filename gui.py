@@ -243,21 +243,32 @@ def scan_docs(up=None, out_dir=None, ner_root=None, include_archived=True, arch_
     return docs
 
 
+def keep_run_log(message):
+    text = str(message)
+    if os.environ.get("KCI_VERBOSE_LOG") == "1":
+        return True
+    stripped = text.lstrip()
+    return not (stripped.startswith("[pipeline]")
+                or stripped.startswith("ner_lite 共 ")
+                or re.match(r"batch \d+/\d+ 已返回", stripped))
+
+
 def load_history(fp=None):
     """gui_runs.jsonl → {doc: [记录...]}(按时间序); 文件损坏时跳过坏行。"""
     fp = fp or HIST_FP
     hist = {}
     if not os.path.exists(fp):
         return hist
-    for ln in io.open(fp, encoding="utf-8"):
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            r = json.loads(ln)
-        except ValueError:
-            continue
-        hist.setdefault(r.get("doc") or "", []).append(r)
+    with io.open(fp, encoding="utf-8") as fh:
+        for ln in fh:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            hist.setdefault(r.get("doc") or "", []).append(r)
     return hist
 
 
@@ -459,7 +470,8 @@ class Runner(object):
         # 一篇一子进程: 子进程里 stdout/stderr 全部经 queue 回流, 所以这里只需给日志加篇名,
         # 并发时才知道哪一行属于哪篇。pipeline.log 的猴补丁不再需要(全局状态不能跨进程)。
         def _hook(s):
-            self.log("[%s] %s" % (doc, str(s)))
+            if keep_run_log(s):
+                self.log("[%s] %s" % (doc, str(s)))
 
         res = {"ok": False, "results": {}, "error": ""}
         try:
@@ -1760,6 +1772,7 @@ class App(tk.Tk):
 
     def destroy(self):
         self._qc_generation += 1
+        self.after("cancel", "all")
         super().destroy()
 
     # ---------- 日志/状态 ----------

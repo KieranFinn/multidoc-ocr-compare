@@ -243,7 +243,8 @@ def _snapshot(doc, dd):
     mfp = os.path.join(dd, "metadata.json")
     if os.path.isfile(mfp):
         try:
-            m = json.load(io.open(mfp, encoding="utf-8")) or {}
+            with io.open(mfp, encoding="utf-8") as fh:
+                m = json.load(fh) or {}
         except Exception:
             m = {}
 

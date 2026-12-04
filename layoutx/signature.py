@@ -13,6 +13,8 @@ import re
 MID = r"[·•⋅․・∙]"
 STAR = r"[*†‡¹²³⁴⁵⁶⁷⁸⁹]"
 LATEX_STAR = re.compile(r"\$\s*\^\s*\{\s*\*+\s*\}\s*\$")
+# 3 词罗马名中的小写词只可能是姓名粒子(van/de …), 不能是普通虚词(for/of …)。
+NAME_PARTICLE = r"(?:van|von|de|del|della|der|den|di|da|dos|du|la|le|bin|ibn|al|st)"
 ROLE_WORDS = r"(?:주\s*저자|교신\s*저자|제\s*\d+\s*저자|공동\s*저자|저자|교수|부교수|조교수|강사|연구원|박사\s*수료|학부생)"
 ORG_WORDS = (r"대학교|대학원|대학|연구소|연구원|학과|학부|센터|협회|연구정보원|불교문화연구소"
              r"|진흥원|교육원|고등학교|중학교|초등학교|학교|병원|재단|학회|기관"
@@ -21,6 +23,15 @@ ORG_WORDS = (r"대학교|대학원|대학|연구소|연구원|학과|학부|센�
 # KO-02a 本 parser 专用机构词表: 在全局 ORG_WORDS 之上补中小学英文 'School',
 # 不改全局以免波及 parse_org_paren 等其它 parser(1124 12 篇小学署名实证)。
 NAME_PAREN_ORG_WORDS = ORG_WORDS + r"|School|Elementary|Secondary|High\s*School"
+_NAME_SPACE_ORG = re.compile(
+    r"((?:[가-힣]\s+){1,3}[가-힣]|[가-힣]{2,5})\s+"
+    r"((?:[가-힣0-9·.\s]{1,30}(?:회|대|대학교|방송|신문|뉴스|학원|연구소|연구원|연구실|학과"
+    r"|병원|협회|재단|원))|채널[A-Z])")
+_NUMBERED_HANGUL = re.compile(r"((?:[가-힣]\s*){2,5})\s*(\d{1,2})\)\s*([*†‡]?)")
+_BYLINE_SEPARATORS = " ·․•,，⋅∙‧ㆍ"
+_TRANSLATED_CJK_BYLINE = re.compile(
+    r"((?:[一-鿿]\s*){2,5})\s*(\*{1,4})\s*[/／]\s*"
+    r"(?:[가-힣]\s*){2,5}\s*\*{1,4}\s*(?:옮김|번역)")
 
 RULES = {
     "pipe_sep": ("署名行含竖线：single/multi + pipe_sep",
@@ -44,6 +55,8 @@ RULES = {
     "name_space_org": ("姓名+空格+机构缩写：pure_hangul + org_inline",
                        "短行 '이용호 국회방송' / '김현정 부산경상대'",
                        "机构用缩写或行业名，不含대학교等完整词表"),
+    "numbered_hangul": ("韩文多作者分写及数字上标", "各姓名后有独立数字标记", "保留姓名和上标对应关系"),
+    "translated_cjk_byline": ("汉字作者与译者同列", "姓名、星标、斜杠和译者标记", "单独识别原作者"),
     "spaced_syllables_star": ("单空格逐字分写 + 尾星标：star_sup",
                               "全行单字韩文以单空格分隔，末字带星标",
                               "无分隔符的多名分写按等长音节组切分，避免被当作一个超长姓名"),
@@ -100,6 +113,12 @@ def clean_line(s):
     s = LATEX_STAR.sub("*", s or "")
     s = re.sub(r"</?(?:sup|sub|b|i|em|strong)>", "", s, flags=re.I)
     s = re.sub(r"[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}", "", s)
+    # OCR 把上标截成 "$ ^{" 或 "$ ^{1} $" 粘在署名行尾; 清掉残壳不动合法标点。
+    s = re.sub(r"\$\s*\^\s*\{[^}]*\}\s*\$?", "", s)
+    s = re.sub(r"\$\s*\^\s*\{[^}]*$", "", s)
+    # 职称紧贴在名字末尾('HoonProf.')是 OCR 粘字, 不是姓名的一部分。
+    s = re.sub(r"(?<=[A-Za-z])(?:Professor|Prof\.?|Dr\.?|Mr\.?|Ms\.?|Mrs\.?|"
+               r"Ph\.?D\.?|Lecturer|Researcher|Associate|Assistant)\s*$", "", s, flags=re.I)
     return s.strip(" \t\u00a0|｜┃")
 
 
@@ -127,8 +146,12 @@ def roman_plain_parts(s):
     for p in parts:
         if p.endswith("-"):
             return []
+        # 全大写且无逗号的短行多为版式标签而非署名; 逗号体例与常规大小写混写姓名不受影响。
+        if "," not in p and not any(c.islower() for c in p):
+            return []
         m = re.fullmatch(r"((?:[A-Z][a-zA-Z'.-]{1,30}\s+){1,2}[A-Z][a-zA-Z'.-]{1,30}"
-                         r"|[A-Z][a-zA-Z'.-]{1,30}\s+[a-z][a-zA-Z'.-]{1,30}\s+[A-Z][a-zA-Z'.-]{1,30})"
+                         r"|[A-Z][a-zA-Z'.-]{1,30}\s+" + NAME_PARTICLE +
+                         r"\s+[A-Z][a-zA-Z'.-]{1,30})"
                          r"\s*(" + STAR + r"*)\s*", p)
         if not m:
             return []
@@ -175,7 +198,7 @@ def dispatch(line, labels=None):
         _n = _np.group(1).strip()
         # 连续 2-5 字韩文名由 org_paren 处理(不得抢); 只接逐字分写韩文或拉丁名
         _spaced_ko = bool(re.search(r"\s", _n)) and re.fullmatch(r"(?:[가-힣]{1,2}\s*){2,5}", _n)
-        _latin = re.fullmatch(r"[A-Z][A-Za-z'.\-]{1,30}\s*,\s*[A-Z][A-Za-z' .\-]{1,49}", _n) \
+        _latin = re.fullmatch(r"[A-Z][A-Za-z'.\-]{1,30}\s*,\s*[A-Z][A-Za-z' .\-]{1,49}", _n, re.I) \
             or re.fullmatch(r"[A-Z][A-Za-z'.\-]{1,20}(?:\s+[A-Z][A-Za-z'.\-]{1,20}){1,3}", _n)
         if _spaced_ko or _latin:
             return "name_paren_org"
@@ -189,8 +212,13 @@ def dispatch(line, labels=None):
         return "paren_roman_star"
     if re.search(r"[가-힣]{2,5}\s*\((?:[^()]|\([^()]*\))*\)", s):
         return "org_paren"
-    if re.fullmatch(r"[가-힣]{2,5}\s+[가-힣0-9·.\s]{2,30}(?:회|대|방송|신문|뉴스|학원|연구소|연구원|학과|병원|협회|재단|원)", s):
+    if _NAME_SPACE_ORG.fullmatch(s):
         return "name_space_org"
+    if _TRANSLATED_CJK_BYLINE.fullmatch(s):
+        return "translated_cjk_byline"
+    if (re.search(r"<sup>|[*†‡]", line, re.I) and len(_NUMBERED_HANGUL.findall(s)) >= 2
+            and not _NUMBERED_HANGUL.sub("", s).strip(_BYLINE_SEPARATORS)):
+        return "numbered_hangul"
     if re.search(MID, s) and len(re.findall(r"[가-힣]{2,5}", s)) >= 2:
         return "dot_korean"
     if re.search(STAR + r"|\$\s*\^|<sup>", s) and len(re.split(r"\s{2,}", s.strip())) >= 2:
@@ -296,7 +324,7 @@ def parse_name_paren_org(line, u, ctx):
         return []
     # 姓名守卫: 韩文=2-5 个单字(允许空格)/拉丁=2-4 词或 'Surname, Given'
     ko = bool(re.search(r"\s", name_raw)) and re.fullmatch(r"(?:[가-힣]{1,2}\s*){2,5}", name_raw)
-    latin = re.fullmatch(r"[A-Z][A-Za-z'.\-]{1,30}\s*,\s*[A-Z][A-Za-z' .\-]{1,49}", name_raw) \
+    latin = re.fullmatch(r"[A-Z][A-Za-z'.\-]{1,30}\s*,\s*[A-Z][A-Za-z' .\-]{1,49}", name_raw, re.I) \
         or re.fullmatch(r"[A-Z][A-Za-z'.\-]{1,20}(?:\s+[A-Z][A-Za-z'.\-]{1,20}){1,3}", name_raw)
     if not (ko or latin):
         return []
@@ -358,10 +386,10 @@ def parse_paren_roman_star(line, u, ctx):
 @register("name_space_org")
 def parse_name_space_org(line, u, ctx):
     s = clean_line(line)
-    m = re.fullmatch(r"([가-힣]{2,5})\s+([가-힣0-9·.\s]{2,30}(?:회|대|방송|신문|뉴스|학원|연구소|연구원|학과|병원|협회|재단|원))", s)
+    m = _NAME_SPACE_ORG.fullmatch(s)
     if not m:
         return []
-    a = author(m.group(1), affiliation=m.group(2), line=s, u=u,
+    a = author(norm(m.group(1)), affiliation=m.group(2), line=s, u=u,
                parser="name_space_org", votes=ctx["votes"](s))
     return [a] if a else []
 
@@ -385,6 +413,62 @@ def parse_spaced_syllables_star(line, u, ctx):
         if a:
             out.append(a)
     return out
+
+
+@register("numbered_hangul")
+def parse_numbered_hangul(line, u, ctx):
+    s = clean_line(line)
+    matches = list(_NUMBERED_HANGUL.finditer(s))
+    if len(matches) < 2 or _NUMBERED_HANGUL.sub("", s).strip(_BYLINE_SEPARATORS):
+        return []
+    votes = ctx["votes"](s)
+    if votes < 2 and not re.search(r"<sup>|[*†‡]", line, re.I):
+        return []
+    return [author(norm(name), markers=[number, *symbol], line=s, u=u,
+                   parser="numbered_hangul", votes=votes)
+            for name, number, symbol in (m.groups() for m in matches)]
+
+
+@register("translated_cjk_byline")
+def parse_translated_cjk_byline(line, u, ctx):
+    s = clean_line(line)
+    match = _TRANSLATED_CJK_BYLINE.fullmatch(s)
+    if not match:
+        return []
+    return [author(norm(match[1]), markers=match[2], line=s, u=u,
+                   parser="translated_cjk_byline", votes=ctx["votes"](s))]
+
+
+def first_page_numbered_byline(channels, title, height):
+    """Recognize bare numbered names between the title and the abstract."""
+    if not title:
+        return []
+    found = {}
+    for channel, blocks in channels.items():
+        candidates = sorted((b for b in blocks if len(b.get("box") or ()) == 4),
+                            key=lambda b: b["box"][1])
+        for block in candidates:
+            text = clean_line(block.get("text"))
+            y = block["box"][1]
+            if y <= title["box"][1] + .03 * height:
+                continue
+            if y > title["box"][3] + .16 * height:
+                break
+            if re.fullmatch(r"[\s#<〈〔【\[]*(?:국문\s*)?(?:초\s*록|요\s*약)[\s>〉〕】\]]*", text):
+                break
+            if block.get("cat") != "Text" or not text or len(text) > 85:
+                continue
+            matches = tuple((norm(name), number, marker) for name, number, marker in _NUMBERED_HANGUL.findall(text))
+            if matches and not _NUMBERED_HANGUL.sub("", text).strip(_BYLINE_SEPARATORS):
+                slots = found.setdefault(matches, {})
+                slots.setdefault(channel, (block["box"], text))
+    supported = [(matches, reads) for matches, reads in found.items() if len(reads) >= 2]
+    if len(supported) != 1:
+        return []
+    matches, reads = supported[0]
+    box, text = next(iter(reads.values()))
+    return [author(name, markers=[number, *marker], line=text, u={"box": box},
+                   parser="numbered_hangul", votes=len(reads)) for name, number, marker in matches]
 
 
 @register("spaced_star_multi")
@@ -549,6 +633,9 @@ def parse_by_profile(root, doc, p0, title, labels, known_names=()):
                 continue
             style = dispatch(raw, labels)
             if not style or style not in PARSERS or style in DISABLED_RULES:
+                continue
+            if style == "numbered_hangul" and (not title or u.get("type") != "Text"
+                    or u["box"][1] < title["box"][3] - 4):
                 continue
             for a in PARSERS[style](raw, u, ctx) or []:
                 key = norm(a["name"])

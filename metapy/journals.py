@@ -162,7 +162,9 @@ def load_registry():
     reg = dict(_MANUAL)
     if os.path.isfile(REGISTRY_FP):
         try:
-            for k, v in (json.load(io.open(REGISTRY_FP, encoding="utf-8")) or {}).items():
+            with io.open(REGISTRY_FP, encoding="utf-8") as fh:
+                stored = json.load(fh) or {}
+            for k, v in stored.items():
                 reg.setdefault(k, v)          # manual 优先, corpus 行补缺
         except Exception:
             pass
@@ -277,10 +279,59 @@ JOURNAL_ALIASES = [
                   "亦见 _MANUAL/FAMILIES kjcss 族"),
     dict(main="기록과 정보·문화 연구", tail="The Korean Journal of Archival, Information and Cultural Studies",
          kci="SER000004725", issn="2465-9266", eissn="", doi_prefix="10.23035/kaics",
-         years=("2023", "2023"), cross=1, n=1,
-         evidence="KCI SER000004725; pISSN 2465-9266; DOI 10.23035/kaics; "
-                  "1 行 ODPS 主名无括注同 ID 同前缀交叉印证; 括注为英译刊名"),
+         years=("2021", "2025"),
+         evidence="KCI 权号与印刷刊头; pISSN 2465-9266; DOI 10.23035/kaics; "
+                  "https://www.kci.go.kr/kciportal/landing/journalHome.kci?sere_id=SER000004725"),
+    dict(main="Academy of Asian Business Review", tail="AABR",
+         kci="SER000004877", issn="2384-3454", years=("2019", "2025"),
+         evidence="KCI 权号与 DOI 缩写; https://www.kci.go.kr/kciportal/landing/journalHome.kci?sere_id=SER000004877"),
+    dict(main="범죄수사학연구", tail="CIS",
+         kci="SER000005144", issn="2466-1236", doi_prefix="10.46225/cis", years=("2020", "2025"),
+         evidence="KCI 登记刊名及缩写; https://www.kci.go.kr/kciportal/po/search/poCitaView.kci?sereId=SER000005144"),
+    dict(main="선진국방연구", tail="JAMS",
+         kci="SER000005179", issn="2635-5531", eissn="2636-1329", years=("2022", "2025"),
+         evidence="KCI 登记刊名及缩写; https://kci.go.kr/kciportal/po/search/poSereArtiList.kci?sereId=SER000005179"),
 ]
+
+
+# Exact registered display variants. These are comparison-only and never supply an extracted value.
+JOURNAL_TITLE_VARIANTS = (
+    dict(main="부동산분석", tail="Journal of Real Estate Analysis",
+         variants=("부동산분석", "Journal of Real Estate Analysis"),
+         kci="SER000004874", issn="2465-9754", eissn="2508-1292", doi_prefix="10.30902/jrea",
+         years=("2020", "2025"), evidence="出版方双语刊名及归档; https://www.ejrea.org/archive"),
+    dict(main="대한소아응급의학회지", tail="Pediatric Emergency Medicine Journal / Pediatr Emerg Med J",
+         variants=("대한소아응급의학회지", "Pediatric Emergency Medicine Journal", "Pediatr Emerg Med J"),
+         kci="SER000004721", issn="2383-4897", eissn="2508-5506", years=("2020", "2025"),
+         evidence="出版方双语刊名、印刷缩写及刊史; https://pemj.org/upload/pdf/pemj-2024-00934.pdf#page=1"),
+    dict(main="분석과 대안", tail="Analyses & Alternatives",
+         variants=("분석과 대안", "Analyses & Alternatives"),
+         kci="SER000005356", issn="2508-822X", eissn="2508-8238", doi_prefix="10.22931/aanda",
+         years=("2022", "2025"), evidence="KCI 双语刊名; https://journal.kci.go.kr/aanda/info/journalInfo"),
+    dict(main="한국빅데이터학회 학회지", tail="한국빅데이터학회지",
+         variants=("한국빅데이터학회 학회지", "한국빅데이터학회지"),
+         kci="SER000005171", issn="2508-1829", eissn="2713-6361", doi_prefix="10.36498/kbigdt",
+         years=("2022", "2025"),
+         evidence="KCI 登记名与 ISSN 登记异体; https://portal.issn.org/resource/ISSN/2508-1829"),
+    dict(main="트랜스-", tail="trans-",
+         variants=("트랜스-", "트랜스- (trans)", "trans-", "trans- (trans)"),
+         kci="SER000004731", issn="2508-3309", years=("2022", "2025"),
+         evidence="KCI 双语刊名; https://www.kci.go.kr/kciportal/po/search/poCitaView.kci?sereId=SER000004731"),
+    dict(main="글로컬 어문학 문화 연구", tail="한국연구",
+         variants=("글로컬 어문학 문화 연구", "한국연구"),
+         kci="SER000005429", doi_prefix="10.23073/riks", years=("2025", "2025"),
+         evidence="KCI 2025-08-07 登记更名; 旧刊头保留; "
+                  "https://www.kci.go.kr/kciportal/po/search/poCitaView.kci?sereId=SER000005429"),
+    dict(main="Journal of Endocrine Surgery", tail="The Korean Journal of Endocrine Surgery / Korean J Endocr Surg",
+         variants=("Journal of Endocrine Surgery", "Journal of Endocrine Surgery ( )",
+                   "The Korean Journal of Endocrine Surgery", "Korean J Endocr Surg"),
+         kci="", issn="1598-1703", eissn="2287-6782", years=("2015", "2017"),
+         evidence="出版方统一归档标明旧刊名截至 2017 年 17 卷 1 期; https://jes-online.org/index.php?body=archive"),
+    dict(main="사물인터넷융복합논문지", tail="한국사물인터넷학회논문지",
+         variants=("사물인터넷융복합논문지", "사물인터넷융복합논문지 (JKIOTS)", "한국사물인터넷학회논문지"),
+         kci="SER000005386", issn="2466-0078", doi_prefix="10.20465/kiots", years=("2021", "2021"),
+         evidence="出版方 2021 年 7 卷 3 期起更名; 旧刊头保留; https://sites.google.com/site/journalkiots/"),
+)
 
 
 def _alias_norm(value):
@@ -288,12 +339,26 @@ def _alias_norm(value):
     return re.sub(r"\s+", "", str(value or "")).casefold()
 
 
-def journal_alias(local, odps, year=None):
-    """严格匹配 ``主名`` vs ``主名 (别名)`` 且别名已注册、年份适用时返回登记行。
+def _registered_title_key(value):
+    key = _alias_norm(value)
+    repeat = re.search(r"\(([^()]*)\)$", key)
+    if repeat and repeat[1] == key[:repeat.start()]:
+        return repeat[1]
+    return key
 
-    仅末尾单尾括号参与; 括号内容等于主名(OD-02 重复同名)或别名未注册、
-    年份缺失/越界都返回 None, 由调用方保留 diff。
-    """
+
+_REGISTERED_TITLE_VARIANTS = {
+    _alias_norm(title): row for row in JOURNAL_TITLE_VARIANTS for title in row["variants"]
+}
+
+
+def _alias_applies(row, year):
+    years = row.get("years") or ()
+    return not years or bool(re.fullmatch(r"\d{4}", str(year)) and years[0] <= str(year) <= years[-1])
+
+
+def journal_alias(local, odps, year=None):
+    """Match exact registered title variants in the applicable publication years."""
     for plain, extended in ((local, odps), (odps, local)):
         p = _alias_norm(plain)
         e = _alias_norm(extended)
@@ -305,10 +370,11 @@ def journal_alias(local, odps, year=None):
             continue
         for row in JOURNAL_ALIASES:
             if _alias_norm(row["main"]) == p and _alias_norm(row["tail"]) == _alias_norm(tail):
-                years = row.get("years") or ()
-                if years and (year is None or not (str(years[0]) <= str(year) <= str(years[-1]))):
-                    return None
-                return row
+                return row if _alias_applies(row, year) else None
+    left, right = _registered_title_key(local), _registered_title_key(odps)
+    row = _REGISTERED_TITLE_VARIANTS.get(left)
+    if left != right and row is not None and _REGISTERED_TITLE_VARIANTS.get(right) is row:
+        return row if _alias_applies(row, year) else None
     return None
 
 

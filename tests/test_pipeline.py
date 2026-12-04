@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import merge_out
+import ner_lite
 import pipeline
 import qc
 import stages
@@ -17,6 +18,33 @@ import unify
 import viewer
 import workspaces
 from tests import golden
+
+
+class RunLogTest(unittest.TestCase):
+    def test_default_hides_debug_details_but_keeps_progress_and_errors(self):
+        import gui
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KCI_VERBOSE_LOG", None)
+            self.assertFalse(gui.keep_run_log("[pipeline] detail"))
+            self.assertFalse(gui.keep_run_log("  batch 1/4 已返回 (10 字符)"))
+            self.assertTrue(gui.keep_run_log("[阶段] ner 完成 1s"))
+            self.assertTrue(gui.keep_run_log("batch 1/4 网络错误: timeout"))
+
+    def test_verbose_mode_keeps_debug_details(self):
+        import gui
+        with mock.patch.dict(os.environ, {"KCI_VERBOSE_LOG": "1"}):
+            self.assertTrue(gui.keep_run_log("[pipeline] detail"))
+
+
+class NerFoldMapTest(unittest.TestCase):
+    def test_expanded_character_maps_every_folded_position_to_its_source(self):
+        text = "앞… 『대계』 뒤"
+        folded, kept = ner_lite.fold_with_map(text)
+        table = ner_lite.DocTable([{"uid": "u0", "page": 1, "type": "Text", "text": text}])
+
+        self.assertEqual(folded, "앞...『대계』뒤")
+        self.assertEqual(len(folded), len(kept))
+        self.assertEqual(table.locate(*table.occurrences("『대계』")[0])[0]["slice"], "『대계』")
 
 
 class UnifiedSafetyTest(unittest.TestCase):

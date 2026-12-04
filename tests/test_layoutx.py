@@ -385,7 +385,8 @@ class GeneralizationTests(unittest.TestCase):
 
     def test_new_modules_have_no_doc_id_or_name_hardcoding(self):
         for name in ("signature.py", "profile.py"):
-            src = open(os.path.join(HERE, name), encoding="utf-8").read()
+            with open(os.path.join(HERE, name), encoding="utf-8") as fh:
+                src = fh.read()
             self.assertEqual([], re.findall(r"\b\d{8}\b", src), "%s 出现 8 位 doc-id" % name)
             for token in ("박보람", "김석동", "Park, Chulhyun", "이훈병"):
                 self.assertNotIn(token, src, "%s 硬编码了具体姓名 %s" % (name, token))
@@ -549,6 +550,137 @@ class PrecisionGovernanceTests(unittest.TestCase):
 
 
 class ExtendedMetadataTests(unittest.TestCase):
+    def test_raw_editorial_dates_need_article_intake_and_acceptance(self):
+        grammar = masthead.grammar
+        self.assertEqual(2025, grammar._editorial_note_year([
+            "투고일자 : 2025.03.05. 심사완료일자 : 2025.03.31. 게재확정일자 : 2025.04.07."]))
+        self.assertEqual(2024, grammar._editorial_note_year([
+            "본 논문은 2024년 07월 21일에 투고 완료되어 2024년 08월 02일 심사 완료하고,",
+            "2024년 08월 09일에 게재를 확정하였음."]))
+        self.assertIsNone(grammar._editorial_note_year(["게재확정일: 2025.08.16."]))
+
+    def test_short_journal_logo_requires_two_reads_for_untyped_text(self):
+        source = [(0, "doi", "https://doi.org/10.23086/trans.2025.19.02")]
+        initial = lambda: {"journal": {"value": None}, "volume": {"value": 19}}
+        reads = [("mineru", "Text", [], "trans-\n19"), ("dots", "Text", [], "trans- 19")]
+        candidate = initial()
+        with mock.patch.object(masthead, "channel_blocks", return_value={1: reads}):
+            masthead._channel_doi_masthead("sample", candidate, source)
+        self.assertEqual("trans-", candidate["journal"]["value"])
+        candidate = initial()
+        with mock.patch.object(masthead, "channel_blocks", return_value={1: reads[:1]}):
+            masthead._channel_doi_masthead("sample", candidate, source)
+        self.assertIsNone(candidate["journal"]["value"])
+
+    def test_issue_imprint_requires_publisher_identity_and_date(self):
+        grammar = masthead.grammar
+        imprint = ("<table><tr><td>중소기업정책연구 (Journal of SME Policy)</td>"
+                   "<td>2023년 제8권/제3호(겨울호)</td></tr></table>")
+        publisher = "발행처: 중소벤처기업연구원\n발행인: 홍길동\n발행일: 2023년 12월 31일"
+        result = grammar.extract([], 5, set())
+        with mock.patch.object(masthead, "channel_blocks",
+                               return_value={5: [("dots", "Table", [], imprint)]}):
+            masthead._apply_channel_imprint("sample", result, list(range(5)))
+        self.assertIsNone(result["volume"]["value"])
+        with mock.patch.object(masthead, "channel_blocks",
+                               return_value={5: [("dots", "Table", [], imprint), ("dots", "Text", [], publisher)]}):
+            masthead._apply_channel_imprint("sample", result, list(range(5)))
+        self.assertEqual(("중소기업정책연구", 2023, 8, 3),
+                         tuple(result[key]["value"] for key in ("journal", "year", "volume", "issue")))
+
+    def test_plain_numbered_byline_requires_two_channels_under_title(self):
+        title = {"box": [10, 90, 900, 140]}
+        mineru = {"cat": "Text", "box": [100, 178, 300, 200], "text": "이동운1) · 임아주2)"}
+        dots = dict(mineru, text="이동운1) ‧ 임아주2)")
+        self.assertFalse(signature.first_page_numbered_byline({"mineru": [mineru]}, title, 1000))
+        parsed = signature.first_page_numbered_byline({"mineru": [mineru], "dots": [dots]}, title, 1000)
+        self.assertEqual([("이동운", ["1"]), ("임아주", ["2"])],
+                         [(author["name"], author["markers"]) for author in parsed])
+
+    def test_english_front_abstract_can_cross_into_keyword_page(self):
+        prose = "This paper investigates how the authors relate public policy to social change. " * 5
+        head = [("mineru", "Section-header", [0, 20, 100, 30], "영어 국문 이중 언어 제목입니다"),
+                ("mineru", "Section-header", [0, 34, 100, 44], "Community practice and social change"),
+                ("mineru", "Text", [0, 50, 100, 60], "Hye Jin Kim"),
+                ("mineru", "Text", [0, 70, 100, 95], prose)]
+        tail = [("mineru", "Text", [0, 20, 100, 30], "The discussion ends here."),
+                ("mineru", "Text", [0, 35, 100, 43], "Keywords: policy, practice")]
+        meta = {"authors": [{"name": "Kim, Hye Jin"}]}
+        with mock.patch.object(abstracts, "channel_blocks", return_value={1: head, 2: tail}):
+            abstract = abstracts._bilingual_front_abstract("sample", meta)
+            self.assertTrue(abstract["value"].endswith("The discussion ends here."))
+            self.assertNotIn("Keywords:", abstract["value"])
+        with mock.patch.object(abstracts, "channel_blocks", return_value={1: head, 2: tail[:1]}):
+            self.assertIsNone(abstracts._bilingual_front_abstract("sample", meta))
+
+    def test_doi_year_ignores_numbered_law_in_body_text(self):
+        grammar = masthead.grammar
+        printed = [(0, "header", "한국연구 2024 제16권")]
+        body = (8, None, "8 국어기본법 [시행 2022.1.18] [법률 제18761호, 2022.1.18, 일부개정]")
+        doi = (0, "doi", "https://doi.org/10.12345/krs.2024..16.4")
+        result = grammar.extract(printed, 14, set())
+        grammar._apply_doi_series(result, printed + [body, doi], printed_source=printed)
+        self.assertEqual(2024, result["year"]["value"])
+
+    def test_printed_nlm_year_overrides_doi_registration_year(self):
+        grammar = masthead.grammar
+        printed = (0, "header", "Pediatr Emerg Med J 2025;12(2):62-72")
+        doi = (0, "doi", "https://doi.org/10.22470/pemj.2024.01074 pISSN: 2383-4897")
+        result = grammar.extract([doi, printed], 11, set())
+        self.assertEqual(2024, result["year"]["value"])
+        grammar._apply_doi_series(result, [doi, printed], printed_source=[printed])
+        self.assertEqual(2025, result["year"]["value"])
+
+    def test_printed_page_series_beats_body_range_but_not_header_range(self):
+        grammar = masthead.grammar
+        page_numbers = {page: 109 + page for page in range(12)}
+        derived = grammar._derive_pages(page_numbers)
+        for page, kind, y, expected in (
+                (4, "Text", 905, "109-120"), (0, "Page-header", 45, "42-45")):
+            with self.subTest(kind=kind):
+                unit = {"uid": "range", "type": kind, "box": [0, y, 80, y + 30],
+                        "main_text": "42-45"}
+                pdata = {page: {"h": 1000, "unified": [unit]}}
+                source = [(page, "range", unit["main_text"])]
+                result = grammar.extract(source, 12, set())
+                masthead._prefer_page_series(result, derived, page_numbers, source, pdata)
+                self.assertEqual(expected, result["pages"]["value"])
+
+    def test_raw_folios_need_unique_multi_page_support(self):
+        blocks = {page: [("mineru", "Page-footer", [], f"- {264 + page} -"),
+                         ("dots", "Footnote", [], str(101 + page))]
+                  for page in range(1, 5)}
+        with mock.patch.object(masthead, "channel_blocks", return_value=blocks):
+            self.assertEqual((265, 268, 4, 265), masthead._channel_page_series("sample", range(4), 3))
+            self.assertIsNone(masthead._channel_page_series("sample", range(10), 9))
+        for page in blocks:
+            blocks[page].append(("paddle", "Page-number", [], str(9 + page)))
+        with mock.patch.object(masthead, "channel_blocks", return_value=blocks):
+            self.assertIsNone(masthead._channel_page_series("sample", range(4), 3))
+
+    def test_issue_label_outweighs_duplicated_doi_volume(self):
+        grammar = masthead.grammar
+        source = [(0, "header", "『인문과 예술』 제18호 2025. 6."),
+                  (0, "doi", "https://doi.org/10.35442/hna.2025.18.295")]
+        result = grammar.extract(source, 20, set())
+        masthead._resolve_equal_issue_numbers(result, source)
+        self.assertEqual(18, result["issue"]["value"])
+        self.assertIsNone(result["volume"]["value"])
+
+    def test_raw_printed_issue_tuple_requires_consistent_header(self):
+        grammar = masthead.grammar
+        line = "Academy of Asian Business Review Vol. 10, No. 2. DECEMBER 2024"
+        raw_header = ("mineru", "Page-footer", [], line)
+        conflicting = ("dots", "Page-footer", [], line.replace("No. 2", "No. 3"))
+        for rows, expected in (([raw_header], (2024, 10, 2)),
+                               ([raw_header, conflicting], (None, None, None)),
+                               ([("mineru", "Footnote", [], line)], (None, None, None))):
+            with self.subTest(rows=rows):
+                result = grammar.extract([], 1, set())
+                with mock.patch.object(masthead, "channel_blocks", return_value={1: rows}):
+                    masthead._channel_issue_fields("sample", result)
+                self.assertEqual(expected, tuple(result[k]["value"] for k in ("year", "volume", "issue")))
+
     def test_printed_journal_boundary_requires_independent_header(self):
         cases = [
             ("지역문화학회지역문화논집", None, "지역문화학회지역문화논집 제12권 제2호",
@@ -625,6 +757,36 @@ class ExtendedMetadataTests(unittest.TestCase):
                 self.assertEqual("교육과 사회" if printed == "교육과 사회" else full, r["journal"]["value"])
                 self.assertEqual("Education and Society" if printed == "교육과 사회" else None,
                                  r["journal_en"]["value"])
+
+    def test_primary_printed_journal_resolves_glued_publisher_with_raw_support(self):
+        prefix = "한국프랜차이즈학회"
+        journal = "프랜차이징저널"
+        box = [0, 120, 500, 140]
+        fields = {"journal": {"value": prefix + journal, "uid": "u1"},
+                  "journal_en": {"value": "Franchising Journal", "uid": "u2"}}
+        rows = [
+            ("mineru", "Page-header", box, "ISSN 2465-7735" + prefix + journal + " 제11권 제1호"),
+            ("dots", "Page-header", box, journal + " 제11권 제1호"),
+        ]
+        with mock.patch.object(masthead, "channel_blocks", return_value={1: rows}):
+            evidence = masthead._prefer_primary_printed_journal(
+                fields, "sample", {0: {"h": 1000, "unified": []}}, [0], {}, set())
+        self.assertEqual(journal, fields["journal"]["value"])
+        self.assertEqual("Franchising Journal", fields["journal_en"]["value"])
+        self.assertEqual((1, "dots", 2), (evidence["page"], evidence["channel"], evidence["support"]))
+
+    def test_primary_printed_journal_rejects_running_article_and_author_names(self):
+        front = [0, 120, 500, 140]
+        rows = [
+            (channel, "Page-header", front, text)
+            for channel in ("mineru", "dots") for text in ("북한 사회 연구", "김지수·김권호·김종하")
+        ]
+        fields = {"journal": {"value": "Journal of North Korea Studies", "uid": "u1"}}
+        with mock.patch.object(masthead, "channel_blocks", return_value={1: rows}):
+            evidence = masthead._prefer_primary_printed_journal(
+                fields, "sample", {0: {"h": 1000, "unified": []}}, [0], {}, set())
+        self.assertIsNone(evidence)
+        self.assertEqual("Journal of North Korea Studies", fields["journal"]["value"])
 
     def test_publication_rubric_does_not_win_running_journal(self):
         from metapy import issue

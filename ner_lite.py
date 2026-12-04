@@ -128,9 +128,13 @@ def load_blocks(doc, out_root=None):
 # ---------- 折叠坐标 ----------
 
 def fold_with_map(t):
-    """返回 (folded_text, kept): kept[k] = folded 第 k 字符在原串中的下标(_foldv 逐字等长, 仅删空白)。"""
-    kept = [j for j, ch in enumerate(t or "") if _foldv(ch) != ""]
-    return "".join(_foldv((t or "")[j]) for j in kept), kept
+    """返回 (folded_text, kept): kept[k] = folded 第 k 字符在原串中的下标。"""
+    parts, kept = [], []
+    for j, ch in enumerate(t or ""):
+        folded = _foldv(ch)
+        parts.append(folded)
+        kept.extend([j] * len(folded))
+    return "".join(parts), kept
 
 
 class DocTable(object):

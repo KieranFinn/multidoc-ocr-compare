@@ -644,6 +644,12 @@ def _merge_channel_entries(base, channel):
             continue
         if not is_valid_reference(cand) or not (cand.get("uid") and cand.get("box") and cand.get("page")):
             continue
+        # 裸编号渠道行会把条目正文中的编号片段误当成独立条目。
+        # 去掉编号后正文已完整落在某条既有读法内 => 判为残片, 交回相邻完整条目, 不再追加。
+        # 独立短条目不满足包含关系, 不会被吞。
+        if cand.get("num") is not None and len(key) >= grammar.ENTRY_MIN_LEN:
+            if any(key in k and k != key for _e, k in keys):
+                continue
         match = next((e for e, k in keys if k == key or grammar._gdice(k, key) >= 0.90), None)
         if match is not None:
             # 同条读法: 仅当渠道候选结构证据严格更强时替换, 否则保留已有读法。

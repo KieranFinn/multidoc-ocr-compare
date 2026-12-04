@@ -28,7 +28,11 @@ from .common import *
 from . import journals as jreg
 from . import langid as _langid
 
-_Y_GUARD = re.compile(u"권|호|집|Vol|No|pp|ISSN|DOI|doi|Journal|학회지|학술지|『|』|AUTUMN|SPRING|SUMMER|WINTER|FALL|Том|Номер|№|nº|n°|fasc|année|год|Год|изд")
+# 单字권/호/집 必须是独立题录标记, 不能命中韩语普通词内部的字
+# ('집행하다' 的 '집' 曾让正文历史年份 1949~1976 进出版年候选)。
+_Y_GUARD = re.compile(u"(?<![가-힣])(?:권|호|집)(?![가-힣])|"
+                      u"Vol|No|pp|ISSN|DOI|doi|Journal|학회지|학술지|『|』|"
+                      u"AUTUMN|SPRING|SUMMER|WINTER|FALL|Том|Номер|№|nº|n°|fasc|année|год|Год|изд")
 _YEAR = re.compile(r"(?<![\d\-])((?:19|20)\d{2})(?![\d\-])")
 _JBOOK = re.compile(r"『([^』]{2,40})』")
 _KWAN = re.compile(r"제\s*(\d{1,4})\s*권")
@@ -72,6 +76,9 @@ _ANNEE_VOL = re.compile(r"(?i)\b(\d{1,3})\s*(?:re)?e?\s+année\b")
 # 迟到页眉/页脚题录(pt_03 实证): 'Ciência & Saúde Coletiva, 17(3):621-626, 2012'。
 # 仅 Page-header/footer 命中本形态才进 source, 防正文引文被当刊头。
 _VI_PY = re.compile(r"\b(\d{1,3})\s*\((\d{1,4})\)\s*:\s*(\d{1,4})\s*[-–]\s*(\d{1,4})\s*,\s*((?:19|20)\d{2})\b")
+# 裸卷(期)页眉: 'Brain, Digital, & Learning, 10(4)'。单页出现可能是正文/引文,
+# 只有跨页重复才当期号证据; NLM 'YYYY;V(I):P-P' 由 _apply_nlm_vi 另行处理。
+_BARE_VI = re.compile(r"(?<![\dA-Za-z])(\d{1,3})\s*\(\s*(\d{1,4})\s*\)")
 _LATE_MAST = re.compile(r"^[A-ZÀ-Ú][^,\n]{2,60},\s*\d{1,3}\s*\(\d{1,4}\)\s*:\s*\d{1,4}\s*[-–]\s*\d{1,4},\s*(?:19|20)\d{2}\b")
 # 页脚刊例(2026-11-19, 산업연구 系 37 篇实测, 4 篇红): '34 산업연구 | 2025년 제9권 제2호'。
 # 该刊带日期的页脚出现位置不定(13578203 拖到第 29 页才有), 首页 p0-1 来源行永远够不着,
@@ -95,7 +102,16 @@ _MAST_DATE = re.compile(r"^\d{6}(?:\d{2})?$")
 # 块内必须同时有 접수일 与 게재확정일 才认(正文/引文凑不齐这两个词); 只取 게재확정일 的年
 # (접수일 可能跨年, 如 11월 접수 → 次年 1월 게재확정)。2026-11-17 全库测量: 62 篇命中
 # (《국방과 보안》系 2023/2024/2025 三批), 全部 year 为空, 无任何其它结构题录信号。
-_PUBDATE_FN = re.compile(r"게재\s*확정일\s*[(（:]?\s*((?:19|20)\d{2}|(\d{2}))\s*년")
+_PUBDATE_FN = re.compile(r"게재\s*확정일\s*[(（:]?\s*((?:19|20)\d{2}|(\d{2}))\s*(?:년|[.\-/])")
+_EDITORIAL_DATE = r"((?:19|20)\d{2})\s*(?:년|[./-])\s*\d{1,2}\s*(?:월|[./-])\s*\d{1,2}"
+_RECEIVED_NOTE = re.compile(
+    r"^\s*[●▪■◆·<〈(（]*\s*(?:(?:논문|원고)\s*)?(?:접수|투고)\s*(?:일자|일|\(투고\))?"
+    r"\s*[:：(\s]|\bReceived\s*:?\s*" + _EDITORIAL_DATE, re.I)
+_ACCEPTED_NOTE = re.compile(
+    r"(?:게재\s*확정\s*(?:일자|일)?\s*[:：(\s]*|\bAccepted\s*:?\s*)"
+    + _EDITORIAL_DATE, re.I)
+_ACCEPTED_NOTE_REVERSED = re.compile(
+    r"^\s*" + _EDITORIAL_DATE + r"\s*(?:일|[.)])?\s*에?\s*게재(?:를|가)?\s*확정")
 # 变体(2026-11-17 二批实证): "게재 확정일" 带空格(13564443)、两位年 "24년"(13564442, OCR 体例);
 # 两位年按世纪启发式 YY>26 → 19YY, 否则 20YY, 再交 YEAR_OK(1900-2026) 守卫。
 _CH_LINE_MAX = 60          # 渠道兜底只收"刊头/页脚那么短"的行(正文/脚注行一律长于它)
@@ -116,24 +132,38 @@ _JOURNAL_NOISE = re.compile(
     r"fig(?:ure)?\.?\s*\d*|table\s*\d*|abstract|keywords?|key\s*words|"
     r"www\.|https?://|doi\s*:?|\d+|"
     r"(?:[A-Z]{1,2}\s+)?BY(?:\s*[-–]\s*|\s+)(?:NC|ND|SA)(?:[-\s]+(?:NC|ND|SA))*|"
-    r"[■◆●▪\s]*(?:일반\s*논문|기획\s*논문|특별\s*기고|참고\s*문헌|references))$")
+    r"[■◆●▪\s]*(?:일반\s*논문|기획\s*논문|특별\s*기고|참고\s*문헌|references)|"
+    r"[■◆●▪\s]*[〔【(\[]?(?:현장\s*논단|일반\s*논문|original\s+article|review\s+article|"
+    r"research\s+article|case\s+report)[〕】)\]]?)$")
 _ENKEY = re.compile(r"Journal|Review|Quarterly|Bulletin|Annals|Proceedings|Studies|Research|Letters")
 _FUNC = {"of", "and", "the", "for", "in", "on", "de", "des", "la", "le", "y", "di", "del", "&", "et"}
 _KW_SPLIT = re.compile(u"[,，;；、]")
 
 
 def _pageno_of(text):
-    """单行的印刷页码: 'Page N of M' 取 N; 行首数字优先(防 '34 4' 尾号干扰), 无则行尾数字。"""
+    """单行的印刷页码: 'Page N of M' 取 N; 行首数字优先(防 '34 4' 尾号干扰), 无则行尾数字。
+
+    行尾的出版年('… No.4, October 2025')不是页码: 年份落在 YEAR_OK 且同行有
+    卷期/月份/年标记时直接拒绝, 真页码(18/29 等)不受影响。
+    """
     s = (text or "").strip()
     m = _PAGE_OF.search(s)
     if m:
         return int(m.group(1))
+    candidates = []
     m = re.match(r"^(\d{1,4})(?![\d.])", s)
     if m:
-        return int(m.group(1))
+        candidates.append((int(m.group(1)), m.end()))
     m = re.search(r"(?<![\d.])(\d{1,4})\s*$", s)
     if m:
-        return int(m.group(1))
+        candidates.append((int(m.group(1)), m.start()))
+    for value, pos in candidates:
+        if value in YEAR_OK and re.search(
+                r"\b(?:Vol\.?|No\.?|pp?\.?|January|February|March|April|May|June|July|"
+                r"August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|"
+                r"Aug|Sep|Oct|Nov|Dec)\b|[년年]|권|호", s, re.I):
+            continue
+        return value
     return None
 
 
@@ -166,6 +196,14 @@ def _clean_jname(c):
     # 页脚刊例尾部 '| 2025년'(산업연구 系实证): 全文清洗循环剥不掉(Hangul 是 \w, \b 失效)
     c = re.sub(r"\s*[|｜]\s*(?:19|20)\d{2}\s*년\s*$", "", c).strip()
     c = re.sub(r"[\s,.]*[,.\s]*(?:19|20)\d{2}\b[\s,.'」』)]*$", "", c).strip()
+    # OCR 替换字符/控制字符与 HTML 上标残片(13600552 p3 '…연구\x03 제10권' 实证):
+    # 这些不是刊名字符, 先去掉再做尾部年月清洗, 避免它们把边界顶到候选之外。
+    c = re.sub(r"</?(?:sup|sub)\b[^>]*>", "", c, flags=re.I)
+    c = re.sub(r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f]+", "", c)
+    # 边界截断后的 '刊名, 2025. 8' / '刊名 2025年8月': 只有逗号/空白分隔的年月残段才剥,
+    # 刊名本身含数字(如 '21세기...')或括号题名不受影响。
+    c = re.sub(r"[,，·|\s]+(?:19|20)\d{2}\s*[.．/\-년]\s{0,2}\d{1,2}\s*월?$",
+               "", c).strip()
     c = c.strip(u" \t/·.,-–—|〔【('（")
     return c
 
@@ -205,6 +243,33 @@ def _split_ko_en(c):
     return ko or None, en or None
 
 
+# 题录前缀(文章类型/栏目), 不是刊名的一部分。只在**候选开头**剥, 且剥后仍须是
+# 像刊名的短字段(后续 2..50 长度/冒号/题名守卫继续生效)。刊名自身含这些词时
+# 因不在开头而不受影响; 双语别名一前一后也各走自己的候选, 不互相污染。
+_JRUBRIC_PREFIX = re.compile(
+    r"^(?:[■◆●▪\s]*(?:[〔【(\[]\s*)?(?:original|review|research|case|short|brief|clinical)\s+"
+    r"(?:article|report|communication|study)\b|"
+    r"[■◆●▪\s]*(?:[〔【(\[]\s*)?(?:일반|기획|특별|현장|학술|임상|원저|단신|서평|해설|강좌|참고)\s*"
+    r"(?:논문|논단|기고|보고|해설|칼럼|강좌|문헌)\b|"
+    r"[■◆●▪\s]*[〔【(\[]\s*(?:일반논문|현장논단|기획논문|특별기고|학술논문|원저|단신|서평)\s*[〕】)\]])",
+    re.I)
+
+
+def _strip_jrubric_prefix(c):
+    """剥刊名候选开头的文章类型/栏目词; 只剥一次, 不碰刊名中间的同名词。"""
+    text = (c or "").strip()
+    m = _JRUBRIC_PREFIX.match(text)
+    if not m:
+        return text
+    rest = text[m.end():].strip(u" \t:：,·|〔【('（")
+    # 剥完必须还剩像刊名的形态: 韩文刊名信号 / 两个以上大写或拉丁词。
+    if not (2 <= len(_fold(rest)) <= 50):
+        return text
+    if re.search(u"[가-힣]", rest) or len(re.findall(r"[A-Za-z]{2,}", rest)) >= 2:
+        return rest
+    return text
+
+
 def _jname_from_line(s):
     """单行刊名候选(已验证守卫外的基本形态); 返回 (ko, en) 或 None。"""
     s = (s or "").strip()
@@ -220,11 +285,12 @@ def _jname_from_line(s):
         # A graphic separator repeated between bibliographic fields is not part of the name.
         if prefix and prefix[-1] in "■◆▪" and prefix[-1] in s[mb.end():]:
             prefix = prefix[:-1]
-        cand = _clean_jname(prefix)
+        cand = _clean_jname(_strip_jrubric_prefix(prefix))
     elif "|" in s:
         parts = [p.strip() for p in s.split("|")]
         parts = [p for p in parts if p and not re.search(r"\d", p)]
         if parts:
+            parts[0] = _strip_jrubric_prefix(parts[0])
             cand = _clean_jname(parts[0])
             _, en = _split_ko_en(parts[0])
             if en is None:
@@ -238,7 +304,7 @@ def _jname_from_line(s):
     if not cand and _KO_MAST.search(s) and re.search(u"[가-힣]", s):
         # 韩文刊头整行无卷期/管道锚点('한국심리학회지 : 임상심리 연구와 실제' 实证):
         # 带明确刊名信号的短行本身即候选, 长度/冒号守卫继续在下方生效。
-        cand = s.strip()
+        cand = _strip_jrubric_prefix(s.strip())
     if not cand:
         # 独立英文刊名行(多行页眉的英名单独成行, 如 3275609 'The Korean Journal of the Law
         # of the Sea'): 无 boundary/管道/数字/谚文, 词全为大写或功能词, 含刊名词 → 仅 en。
@@ -315,6 +381,9 @@ def _latin_jname(s, lang):
     s0 = re.sub(r"</?(?:sup|sub)\b[^>]*>", "", s0, flags=re.I)
     s0 = re.sub(r"\s+", " ", s0).strip()
     if not s0 or s0.startswith("(") or _LATIN_RUBRIC.match(s0):
+        return None
+    s0 = _strip_jrubric_prefix(s0)   # 文章类型前缀(NLM/横幅刊头)不是刊名
+    if not s0:
         return None
     if lang in ("pt", "fr", "en"):
         # JAMS 刊头 OCR 变体: 'JAMS / JOURNAL OF ADVANCES…'、'JAMS JOURNAL…'、
@@ -540,7 +609,10 @@ def extract(source, n_pages, excluded_folds, lang=None, header_uids=None):
     header_uids(1124-F4): 结构页眉/页脚块 uid 集合; 只有这些行才启用省'제'的裸 N권
     与刊名前缀兜底, 防止正文编号/题录行被当刊期证据。"""
     journal, journal_en = {}, {}
-    year, year_strong = {}, {}      # year_strong: DOI/ISSN 行上的年份(出版社自带, 优先)
+    year, year_strong, year_masthead = {}, {}, {}
+    issue_bare_vi = {}
+    # year_strong: DOI/ISSN 行年份; year_masthead: 带 ISSN 的出版社刊头行年份。
+    # 只有 DOI 的被引文献行与本期刊头 DOI 行同年数平票时, 后者靠 ISSN 锚胜出。
     vol_kwan, vol_vol, vol_jip, issue, pages_pp, pages_bare = {}, {}, {}, {}, {}, {}
     issue_jip = {}   # 제N집 老式连续页码期刊: 无 권/호 时"第N集"就是期号(最低优先级候选组)
     issue_season = {}  # 季刊页眉 'KOREA JOURNAL / AUTUMN 2002': 季节词本身即期次标识
@@ -617,6 +689,8 @@ def extract(source, n_pages, excluded_folds, lang=None, header_uids=None):
                     _add(year, y, page, uid)
                     if _DOI.search(s) or _ISSN.search(s):
                         _add(year_strong, y, page, uid)   # 出版社自己的年, 不与被引文献的年份平票
+                    if _ISSN.search(s):
+                        _add(year_masthead, y, page, uid)
         # 刊头竖线段取卷(见 _masthead_vol): 无 'Vol.' 字样时这是唯一可用的卷号
         mv = _masthead_vol(s)
         if mv is not None:
@@ -643,6 +717,11 @@ def extract(source, n_pages, excluded_folds, lang=None, header_uids=None):
         for m in _HO.finditer(s):
             if "통권" in s[max(0, m.start() - 3):m.start()]:
                 continue
+            # '5호분'(古墓编号) / '제27호인 문화재' 这类 후행 한글 명사题录不是期号;
+            # 正文长句的 'N호' 同样不进候选(刊头 제N호 为短行, 不受影响)。
+            if re.match(u"[가-힣]", s[m.end():].lstrip()) or (
+                    len(_fold(s)) > 60 and not (_VOLEN.search(s) or _NOEN.search(s))):
+                continue
             v = int(m.group(1))
             if 1 <= v <= 999:
                 _add(issue, v, page, uid)
@@ -657,6 +736,12 @@ def extract(source, n_pages, excluded_folds, lang=None, header_uids=None):
         if lang == "fr":
             for m in _ANNEE_VOL.finditer(s):
                 _add(vol_vol, int(m.group(1)), page, uid)
+        # 裸卷(期)页眉: 仅短行 + 跨页重复才收(单页括号数字仍是引文/正文噪声)。
+        if len(_fold(s)) <= 80 and not _DOI.search(s) and not _ISSN.search(s):
+            for m in _BARE_VI.finditer(s):
+                v, iss = int(m.group(1)), int(m.group(2))
+                if 1 <= v <= 999 and 1 <= iss <= 99 and re.search(r"[A-Za-z가-힣]", s[:m.start()]):
+                    _add(issue_bare_vi, iss, page, uid)
         # 迟到页眉/页脚 '17(3):621-626, 2012' 一次性供出卷/期/页/年。
         for m in _VI_PY.finditer(s):
             _add(vol_vol, int(m.group(1)), page, uid)
@@ -688,8 +773,13 @@ def extract(source, n_pages, excluded_folds, lang=None, header_uids=None):
                 _add(pages_pp, (int(m.group(1)), b0), page, uid)
                 _add(year, y0, page, uid)
         # 页
+        citation_line = bool(re.search(u"인용|참조|쪽\\s*부분|일부|발췌|재수록|"
+                                       r"cited|quoted|op\\.?\\s*cit", s, re.I))
         for m in _PP.finditer(s):
             a, b = int(m.group(1)), int(m.group(2))
+            # '… pp.81-83 쪽 부분 및 일부 인용하여 …' 是正文引用, 不是本刊页段。
+            if citation_line or len(_fold(s)) > 80:
+                continue
             if re.match(r"^\d{1,2}\s*년", s[m.end():]):
                 continue   # 粘连形态: 真区间已由 _PP_GLUE 收, 防 '3120' 充页末
             if a < b and b < 9999:
@@ -762,7 +852,9 @@ def extract(source, n_pages, excluded_folds, lang=None, header_uids=None):
 
     # 年: DOI/ISSN 行上的年份是一等证据(出版社印的出版年), 有就只在它们之间投票。
     # 否则首页脚注里的被引书年份会跟刊头年份平票, 而 _vote 平票取小者 → 抽成 1907(13563564 实证)。
-    if year_strong:
+    if year_masthead:
+        y_w, y_sup = _vote(year_masthead, 0)
+    elif year_strong:
         y_w, y_sup = _vote(year_strong, 0)
     else:
         y_w, y_sup = _vote(year, 0)
@@ -773,8 +865,26 @@ def extract(source, n_pages, excluded_folds, lang=None, header_uids=None):
             vol_w, vol_sup = _vote(grp, 0)
             vol_grp = grp
             break
+    # 更正/勘误类文章: 被更正论文的 DOI 卷号与本期 DOI 卷号同页平票时,
+    # 取与本期出版年(刊头/ISSN 行)一致的那个卷号, 不取被引用卷号。
+    if vol_w is not None and y_w is not None and vol_grp:
+        top = sorted(((len(ps), -min(p for p, _ in ps), v) for v, ps in vol_grp.items()),
+                     reverse=True)[:2]
+        tied = len(top) == 2 and top[0][:2] == top[1][:2]
+        if tied:
+            for _p, _uid, s in source:
+                m = _DOI_YIV.search(s)
+                if not m or int(m.group(1)) != y_w:
+                    continue
+                v = int(m.group(3) if _YIV_RIKS.search(s) else m.group(2))
+                if v in vol_grp:
+                    vol_w, vol_sup = v, vol_grp[v]
+                    break
     i_w, i_sup = _vote(issue, 0)
     i_grp = issue
+    bare_vi_w, bare_vi_sup = _vote(issue_bare_vi, 0)
+    if bare_vi_w is not None and len(bare_vi_sup) >= 2:
+        i_w, i_sup, i_grp = bare_vi_w, bare_vi_sup, issue_bare_vi
     if not issue and issue_jip:
         i_grp = issue_jip
         i_w, i_sup = _vote(issue_jip, 0)
@@ -823,6 +933,7 @@ def extract(source, n_pages, excluded_folds, lang=None, header_uids=None):
                  + [("jip:%d" % k, sorted(p for p, _ in v)) for k, v in vol_jip.items()]),
              "issue_candidates": {str(k): sorted(p for p, _ in v) for k, v in issue.items()},
              "issue_jip_candidates": {str(k): sorted(p for p, _ in v) for k, v in issue_jip.items()},
+             "issue_bare_vi_candidates": {str(k): sorted(p for p, _ in v) for k, v in issue_bare_vi.items()},
              "pages_candidates": {"%d-%d" % k: sorted(p for p, _ in v) for k, v in
                                   dict(list(pages_pp.items()) + list(pages_bare.items())).items()},
              "tongkwan": tongkwan, "bmc_article_no": bmc_art}
@@ -934,10 +1045,19 @@ def _strip_glued_byline(kws, kw_loc, pdata, meta):
 
 
 def _publication_year(source):
-    for _page, _uid, line in source:
+    # 书评/书讯里的 '출판연도' 是被评书的出版年, 不是本刊出版年。
+    # 同一块内同时出现 저자/출판사/분량 标签或明确的 서평 标记即按书讯排除。
+    lines = [(page, uid, line.strip()) for page, uid, line in source]
+    for page, uid, line in lines:
         m = re.search(r"출판연도\s*[:：]\s*((?:19|20)\d{2})(?!\d)", line)
-        if m and int(m.group(1)) in YEAR_OK:
-            return int(m.group(1))
+        if not m or int(m.group(1)) not in YEAR_OK:
+            continue
+        same_block = [ln for p, u, ln in lines if p == page and u == uid]
+        book_cues = ("저자", "출판사", "분량", "ISBN", "서평", "書評")
+        if any(re.search(r"(?:^|\s)" + cue + r"\s*[:：.]", ln) for cue in book_cues
+               for ln in same_block) or any("서평" in ln or "書評" in ln for ln in same_block):
+            continue
+        return int(m.group(1))
     return None
 
 
@@ -955,12 +1075,17 @@ def _pubdate_fn_year(pdata):
         for u in pdata[p]["unified"]:
             for ln in (u.get("main_text") or "").splitlines():
                 s0 = ln.strip()
+                # 圈点/项目符号是版式标记, 不是行内容('● 논문투고일 … ● 게재확정일 …')。
+                if re.match(u"^[●▪■◆·\\s]+", s0):
+                    s0 = re.sub(u"^[●▪■◆·\\s]+", "", s0)
                 if s0.startswith(u"접수일") or s0.startswith(u"원고접수일") \
+                        or s0.startswith(u"논문투고일") or s0.startswith(u"투고일") \
                         or s0.startswith(u"게재확정일"):
                     anchored.append((s0, u.get("uid")))
         if not anchored:
             continue
         has_recv = any(s0.startswith(u"접수일") or s0.startswith(u"원고접수일")
+                       or s0.startswith(u"논문투고일") or s0.startswith(u"투고일")
                        for s0, _u in anchored)
         for s0, uid in anchored:
             if not re.search(u"게재\\s*확정일", s0) or not has_recv:
@@ -974,6 +1099,21 @@ def _pubdate_fn_year(pdata):
                     return y, uid
     return None, None
 
+
+def _editorial_note_year(lines):
+    """Read verbatim dated acceptance notices in the first or final pages."""
+    notes = [line.strip() for line in lines if line.strip() and len(line.strip()) <= 200]
+    years = set()
+    for i, line in enumerate(notes):
+        narrative = re.match(r"^본\s*논문은\s*" + _EDITORIAL_DATE + r"\s*일?\s*에?\s*투고", line)
+        if not narrative and not _RECEIVED_NOTE.search(line):
+            continue
+        for nearby in notes[i:i+4]:
+            match = _ACCEPTED_NOTE.search(nearby) or _ACCEPTED_NOTE_REVERSED.match(nearby)
+            if match and int(match[1]) in YEAR_OK:
+                years.add(int(match[1]))
+    return next(iter(years)) if len(years) == 1 else None
+
 def _apply_running_journal(res, source, excluded):
     current = res["journal"]["value"]
     if current and _JOURNAL_NOISE.fullmatch(str(current).strip()):
@@ -984,8 +1124,12 @@ def _apply_running_journal(res, source, excluded):
         return False
     votes = collections.defaultdict(set)
     display = {}
+    anchored = set()
     for page, _uid, line in source:
         s = line.strip()
+        # 文章类型/栏目行不是刊名(正文/页脚跨页重复时会用票数压过印刷刊头)。
+        if _strip_jrubric_prefix(s) != s:
+            continue
         # 页脚刊名带页码(2026-11-17: 중국사회과학논총 'The Korea Journal of Chinese Social Science 31'
         # / '4 중국사회과학논총' 6 篇实证): 先剥行首/行尾页码再进守卫; 剥后仍带数字的行维持原排除。
         _s2 = re.sub(r"^\d{1,4}\s+", "", re.sub(r"\s+\d{1,4}\s*$", "", s))
@@ -1020,7 +1164,15 @@ def _apply_running_journal(res, source, excluded):
             continue
         votes[folded].add(page)
         display[folded] = s
-    candidates = [(len(pages), key) for key, pages in votes.items() if len(pages) >= 2]
+        # 有出版社自证的题录行(DOI/ISSN/卷期/页码)优先于正文/机构/作者行。
+        if (_DOI.search(s) or _ISSN.search(s) or _VOLEN.search(s) or _NOEN.search(s)
+                or _KWAN.search(s) or _HO.search(s) or _PP.search(s)):
+            anchored.add(folded)
+    pool = votes.keys() & anchored if anchored else votes.keys()
+    candidates = [(len(votes[key]), key) for key in pool if len(votes[key]) >= 2]
+    if not candidates and anchored:
+        # 锚定行只出现一页时仍回到普通投票, 不能把期刊整篇丢掉。
+        candidates = [(len(pages), key) for key, pages in votes.items() if len(pages) >= 2]
     if not candidates:
         return False
     _count, key = max(candidates)
@@ -1095,28 +1247,149 @@ def _apply_sibling_issue(res, load_ledger, *, exclude_doc=None):
     return fit
 
 
-def _apply_doi_series(res, source):
+def _printed_year_vote(source, near=None):
+    """非 DOI 的印刷题录行上出现的年份(多页重复者胜); 无印刷证据返回 None。
+
+    只做"出版社自己印的出版年"识别: 行内须有卷期/页/ISSN 等刊头信号, DOI 行本身
+    不算(DOI 注册年可能早于实际出版年)。不修改候选池, 只给 DOI 段位修订提供对照。
+    """
+    votes = collections.defaultdict(set)
+    for page, _uid, line in source:
+        nlm = _NLM_VI.search(line)
+        if nlm and _nlm_values(nlm) and (near is None or abs(int(nlm[1]) - near) <= 5):
+            votes[int(nlm[1])].add(page)
+            continue
+        # full_source 里混有正文/脚注行: 只认短题录行, 且同年须与卷/期/页同现。
+        if (_DOI.search(line) or not _Y_GUARD.search(line)
+                or len(_fold(line)) > 120
+                or not (_VOLEN.search(line) or _NOEN.search(line) or _KWAN.search(line)
+                        or _HO.search(line) or _PP.search(line))
+                or _FN_ENTRY_HEAD.match(line.strip())
+                or re.search(r"접수일|게재\s*확정일|Received|Accepted|©|Copyright|"
+                             r"[『「]|\b쪽\b", line, re.I)):
+            continue
+        markers = [m.start() for pat in (_VOLEN, _NOEN, _KWAN, _HO, _PP)
+                   for m in pat.finditer(line)]
+        for m in _YEAR.finditer(line):
+            y = int(m.group(1))
+            # 出版年不会与 DOI 注册年相隔一个世纪; 且与卷期/页标记紧邻。
+            # 参考文献的 '作者, 2022, … pp. 327-365' 年份离 pp. 很远, 不会误投。
+            if (y in YEAR_OK and (near is None or abs(y - near) <= 5)
+                    and markers and min(abs(m.start() - k) for k in markers) <= 25):
+                votes[y].add(page)
+    winners = sorted(votes, key=lambda year: len(votes[year]), reverse=True)
+    if winners and (len(winners) == 1 or len(votes[winners[0]]) > len(votes[winners[1]])):
+        return winners[0]
+    return None
+
+
+def _printed_jip_vote(source):
+    """印刷的 '제N집/N집'(连续编号期刊的卷次); 多页重复者胜。"""
+    votes = collections.Counter()
     for _page, _uid, line in source:
-        if _page not in (0, 1):
+        if _DOI.search(line):
             continue
-        m = re.search(r"(defsec|BJH)\.((?:19|20)\d{2})\.(\d+)\.(\d+)(?:\.(\d+))?", line, re.I)
+        for m in _JIP.finditer(line):
+            v = int(m.group(1))
+            if 1 <= v <= 999:
+                votes[v] += 1
+    return votes.most_common(1)[0][0] if votes else None
+
+
+def _doi_field(res, key, value, source="doi", *, only_empty=True):
+    """DOI 段位只填空; 已由印刷行得出的字段不允许被 DOI 覆盖。"""
+    field = res.get(key)
+    if field is None:
+        return False
+    if field.get("value") is not None:
+        if not only_empty or (field.get("confidence") or {}).get("source") != source:
+            return False
+    res[key] = {"value": value, "uid": None,
+                "confidence": {"level": "high", "source": source}}
+    return True
+
+
+def _apply_doi_series(res, source, *, printed_source=None):
+    """DOI 段位规范化: 印刷证据优先, DOI 只补空缺; 不把篇序当期号。
+
+    2026-12-03 修复: 原实现无条件覆盖 year/volume/issue, 使 DOI 注册年压过
+    刊头年、连续期号当卷号、BJH 篇序当期号。此处按段位语义分别处理:
+      · defsec: 保留 journal 注入(只填空), 其余段位同样不覆盖印刷证据;
+      · BJH: 第三段是连续期号、第四段是篇序 —— 第四段永不作期号, 第三段
+        只在期号全空时补, 卷号不由 DOI 臆造;
+      · 通用 YIV: 只在印刷年缺失或与 DOI 年同源时补年; '卷..yyyymm' 形态
+        不得压过印刷 '제N집'。
+    """
+    for key in ("year", "volume", "issue"):
+        res.setdefault(key, {"value": None, "uid": None, "confidence": {}})
+    dois = dict.fromkeys(match.group(0) for p, _uid, line in source if p <= 2
+                         for match in _DOI.finditer(line))
+    if not dois:
+        return False
+    doi_years = [int(m.group(1)) for doi in dois for m in _YEAR.finditer(doi)
+                 if int(m.group(1)) in YEAR_OK]
+    if printed_source is None:
+        printed_source = source
+    printed_year = _printed_year_vote(printed_source, doi_years[0] if doi_years else None)
+    printed_jip = _printed_jip_vote(printed_source)
+    hit = False
+    for doi in dois:
+        # 印刷年优先于 DOI 注册年(13583518: kceba.2023… vs 刊头 Jan. 2024)。
+        if printed_year is not None:
+            cur = res["year"]
+            doi_years = {int(m.group(1)) for m in _YEAR.finditer(doi)
+                         if int(m.group(1)) in YEAR_OK}
+            if cur["value"] is None or cur["value"] in doi_years:
+                if cur["value"] != printed_year:
+                    res["year"] = {"value": printed_year, "uid": None,
+                                   "confidence": {"level": "high",
+                                                  "source": "doi_printed_masthead"}}
+                    hit = True
+        m = re.search(r"(defsec|BJH)\.((?:19|20)\d{2})\.(\d+)\.(\d+)(?:\.(\d+))?", doi, re.I)
         if not m:
+            # mses.YYYY..yyyymm: 第一段是篇次, 印刷 '제N집' 才是卷次。
+            vyy = _DOI_VYY.search(doi)
+            if vyy and printed_jip is not None and res["volume"]["value"] == int(vyy.group(1)):
+                res["volume"] = {"value": printed_jip, "uid": None,
+                                 "confidence": {"level": "high", "source": "printed_jip"}}
+                hit = True
             continue
-        year, volume, issue_no = map(int, m.group(2, 3, 4))
+        prefix = m.group(1).lower()
+        year, third, fourth = int(m.group(2)), int(m.group(3)), int(m.group(4))
         if year not in YEAR_OK:
             continue
-        values = [("year", year), ("volume", volume), ("issue", issue_no)]
-        if m.group(1).lower() == "defsec":
-            values.insert(0, ("journal", "국방과 보안"))
-        for key, value in values:
-            res[key] = {"value": value, "uid": None,
-                        "confidence": {"level": "high", "source": "doi"}}
-        return True
-    return False
+        hit = True
+        if prefix == "defsec":
+            # 期刊注入是既有语义, 但已有印刷刊名时不得覆盖。
+            _doi_field(res, "journal", "국방과 보안", "doi")
+            _doi_field(res, "year", year)
+            _doi_field(res, "volume", third)
+            _doi_field(res, "issue", fourth)
+            continue
+        # 印刷 N호 存在时, DOI 第三段是连续期号、第四段是篇序: 篇序不作期号,
+        # 连续期号也不作卷号。没有印刷期号证据时沿用通用 DOI 段位解读填空。
+        printed_issue = any(_HO.search(ln) and not _DOI.search(ln)
+                            for _p, _uid, ln in printed_source)
+        if printed_issue:
+            if res["volume"]["value"] == third:
+                res["volume"] = {"value": None, "uid": None,
+                                 "confidence": {"level": "low", "source": "doi_continuous_issue"}}
+        else:
+            _doi_field(res, "volume", third)
+            _doi_field(res, "issue", fourth)
+        _doi_field(res, "year", year)
+    return hit
 
 
 _NLM_VI = re.compile(r"(?<!\d)((?:19|20)\d{2})\s*;\s*(\d{1,3})\s*\(\s*(\d{1,3})\s*\)"
                      r"\s*:\s*(\d+)\s*-\s*(\d+)")
+
+
+def _nlm_values(match):
+    year, volume, issue_no, first, last = map(int, match.groups())
+    if year in YEAR_OK and 1 <= volume <= 200 and 1 <= issue_no <= 24 and 0 < first <= last:
+        return year, volume, issue_no
+    return None
 
 
 def _apply_nlm_vi(res, source):
@@ -1131,10 +1404,10 @@ def _apply_nlm_vi(res, source):
         m = _NLM_VI.search(line)
         if not m:
             continue
-        year, volume, issue_no = (int(m.group(i)) for i in (1, 2, 3))
-        if year not in YEAR_OK or not (1 <= volume <= 200) or not (1 <= issue_no <= 24):
+        values = _nlm_values(m)
+        if not values:
             continue
-        for key, value in (("volume", volume), ("issue", issue_no), ("year", year)):
+        for key, value in zip(("year", "volume", "issue"), values):
             if res[key]["value"] is None:
                 res[key] = {"value": value, "uid": None,
                             "confidence": {"level": "high", "source": "nlm_running_head"}}
@@ -1185,7 +1458,8 @@ def _latin_biblio_overrides(res, source, lang):
             res["pages"] = {"value": "%d-%d" % (start, end), "uid": uid,
                             "confidence": {"level": "high", "source": "latin_biblio"}}
         ym = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", s0)
-        if ym and int(ym.group(1)) in YEAR_OK:
+        if ym and int(ym.group(1)) in YEAR_OK and res["year"]["value"] is None:
+            # 被引文献年只在刊头/正文本期年全空时兜底; 有本期年不得覆盖。
             res["year"] = {"value": int(ym.group(1)), "uid": uid,
                            "confidence": {"level": "high", "source": "latin_biblio"}}
         patterns = [
@@ -1456,6 +1730,10 @@ def issue_doc(doc, out_root):
                     if re.search(r"\b(?:I\.?D\.?|Subject|RG\s*\d|Entry\s*\d|Fig\.?|Table|©|"
                                  r"Copyright|Abstract|Keywords)\b", ln, re.I):
                         continue
+                    if re.search(u"인용|참조|재인용|까지|"
+                                 r"[A-Za-z][^,]{0,40},\s*(?:19|20)\d{2}\b|"
+                                 r"\b(?:cited|quoted|op\.?\s*cit)\b", ln, re.I):
+                        continue   # 引文行里的 제N호/No.N 不进渠道兜底候选
                     src2.append((p - 1, None, ln))
         res2 = extract(src2, len(pages), excluded, lang=_lang)
 
@@ -1501,7 +1779,7 @@ def issue_doc(doc, out_root):
     # _latin_jname + 下方单词型页脚规则覆盖。韩文文献行为不变。
     running_journal = None if _lang in ("ru", "pt", "fr", "en") \
         else _apply_running_journal(res, full_source, excluded)
-    publisher_series = _apply_doi_series(res, full_source)
+    publisher_series = _apply_doi_series(res, full_source, printed_source=source)
     registry_journal = _apply_journal_registry(res, source)
     # —— 同刊卷期账本推断(只填空): 缺卷/期且同刊存在"印刷页码完整落入其跨度、又不与
     #    已知文章撞车"的唯一卷期 → 继承(语料自带冗余; 无 DOI 篇如 KCI_FI/중국사회과학논총)。

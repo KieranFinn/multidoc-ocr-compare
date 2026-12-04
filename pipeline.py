@@ -476,10 +476,14 @@ def _run(a):
         # 有阶段失败不得标 done(此前异常只记日志, index 照写, 旧绿值伪装成功)。
         try:
             _mfp = os.path.join(_out_root, doc, "metadata.json")
-            _m = json.load(io.open(_mfp, encoding="utf-8")) if os.path.exists(_mfp) else {}
+            if os.path.exists(_mfp):
+                with io.open(_mfp, encoding="utf-8") as fh:
+                    _m = json.load(fh)
+            else:
+                _m = {}
             _m["chain_failures"] = _chain_fails
-            io.open(_mfp, "w", encoding="utf-8").write(
-                json.dumps(_m, ensure_ascii=False, indent=1))
+            with io.open(_mfp, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(_m, ensure_ascii=False, indent=1))
             log(u"⑥ 阶段失败汇总(本条不得标 done): %s" % u",".join(_chain_fails))
         except Exception:
             pass

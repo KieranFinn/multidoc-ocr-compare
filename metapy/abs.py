@@ -163,6 +163,28 @@ def _latin_abs_res(pdata, pages):
     return res
 
 
+def _english_lead_line(s):
+    """英文摘要起点前的署名/机构/title-tail 行(无星标署名同样排除)。
+
+    只按结构判断: 'Name | Institution' / 'Surname, Given****' / 罗马名尾随星标。
+    摘要正文首句不会是这种短署名行; 行内 • 与含 Keywords 的题名不受影响。
+    """
+    if not s or len(s) > 120 or re.search(u"[가-힣]", s) or not re.search(r"[A-Za-z]", s):
+        return False
+    if "|" in s:
+        segs = [x.strip() for x in s.split("|") if x.strip()]
+        # 'Name | Institution | This study …' 是署名前缀+正文, 交回原剥前缀逻辑。
+        if len(segs) >= 2 and any(len(x) >= 40 for x in segs[1:]):
+            return False
+        head = segs[0]
+        return bool(re.match(r"^[A-Z][A-Za-z .,'\-]*$", head)) and len(head) <= 40
+    if re.match(r"^[A-Z][A-Za-z\-']{1,30}\s*\*{1,4}$", s):
+        return True
+    if re.match(r"^[A-Z][A-Za-z\-']+,\s*[A-Z]", s) and re.search(r"\([^)]{4,120}\)\s*[,.]?$", s):
+        return True
+    return False
+
+
 def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
     """从头块之下收集摘要正文(跨页续接, 遇 Keywords 行/新节头/文献区 即止)。
     跨栏块按行取: 若块首在头上方, 只取 ABSTRACT_START 之后的行(13625974 作者行同块形态)。
@@ -181,7 +203,8 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
         if skip_fold and lines:
             for i, s in enumerate(lines):
                 if ABSTRACT_START.match(s):
-                    if i:
+                    # 只裁掉题名/署名/机构短行; 之前已是成段正文时不得丢首段。
+                    if i and all(len(x) < 70 or _english_lead_line(x) for x in lines[:i]):
                         lines = lines[i:]
                     break
         return "\n".join(lines).strip(), uids
@@ -198,8 +221,13 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
         if boundary is not None and boundary0 is None:
             boundary = None   # 续页栏判定与头页不一致时保守按单栏(只首启用栏过滤)
         for u in j["unified"]:
-            if u.get("cross_page", {}).get("role") == "head":
-                continue
+            if (u.get("cross_page") or {}).get("role") == "head":
+                # 头页下方带成段英文正文的拼接 head 块是摘要首段(跨页 head 整块跳过
+                # 会把它丢掉); 他页/短块仍按原判据跳过。
+                if not (p == start_p and u["box"][1] >= head_u["box"][3] - 2
+                        and u["type"] in ("Text", "Section-header")
+                        and len((u.get("main_text") or "").strip()) >= 60):
+                    continue
             if u["type"] in ("Page-header", "Page-footer", "Page-number", "Footnote"):
                 continue
             if boundary is not None and u["type"] in ("Section-header", "Text") \
@@ -237,6 +265,8 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
                 s = ln.strip()
                 if not s:
                     continue
+                if not out_lines and _english_lead_line(s):
+                    continue   # 题名尾段/署名/机构行不属于摘要正文
                 if not stripped0 and "|" in s:
                     segs = [x.strip() for x in s.split("|")]
                     dropped = False
@@ -261,9 +291,12 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
                     s = re.split(r"[:：]", s, maxsplit=1)[1].strip()   # 'Abstract: …' 标签剥离
                     if not s:
                         continue
-                if skip_fold and (_fold(s) == skip_fold
-                                 or (len(_fold(s)) >= 15 and _gdice(_fold(s), skip_fold) >= 0.9)):
-                    continue   # 块内首行的题名复写(含渠道读法大小写差)
+                fold_s = _fold(s)
+                if skip_fold and (fold_s == skip_fold
+                                 or (len(fold_s) >= 15 and (skip_fold.startswith(fold_s)
+                                                            or skip_fold.endswith(fold_s)))
+                                 or (len(fold_s) >= 15 and _gdice(fold_s, skip_fold) >= 0.9)):
+                    continue   # 块内题名复写/断行残段(含渠道读法大小写差)
                 if re.match(r"^-\s*[A-Z][A-Za-z .\-']{3,40}\s*-$", s):
                     continue   # 尾页罗马拼音作者行(如 '- Yoo Jae Choon -')
                 if len(s) < 70 and re.match(r"^[A-Z]", s):
@@ -271,7 +304,7 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
                     if len(_parts) >= 2 and all(re.match(r"^[A-Z][A-Za-z .\-']+$", p.strip())
                                                 for p in _parts if p.strip()):
                         continue   # 罗马化作者行('Kim, Jin-Kyoung · Cho, Young-Il')
-                if KW_LINE.match(s):
+                if is_abs_boundary(s):
                     stop = True
                     break
                 if re.match(r"(?i)^abstract$", s):
@@ -328,7 +361,8 @@ def abstract_doc(doc, out_root):
 
     res = {}
     meta_fp = os.path.join(doc_dir, "metadata.json")
-    meta = json.load(io.open(meta_fp, encoding="utf-8"))
+    with io.open(meta_fp, encoding="utf-8") as fh:
+        meta = json.load(fh)
     _lang = _langid.classify_page(pdata[0])
     if _lang in ("ru", "pt", "fr"):
         res = _latin_abs_res(pdata, pages)
@@ -363,7 +397,8 @@ def abstract_doc(doc, out_root):
         print("  abstract   : %s" % ((meta["abstract"]["value"] or "")[:70]))
         print("  abstract_en: %s" % ((meta["abstract_en"]["value"] or "")[:70]))
         print("  keywords   : %d / %d" % (len(meta["keywords"]), len(meta["keywords_en"])))
-        io.open(meta_fp, "w", encoding="utf-8").write(json.dumps(meta, ensure_ascii=False, indent=1))
+        with io.open(meta_fp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(meta, ensure_ascii=False, indent=1))
         return meta
     # —— 韩摘要: 首页 ——
     h_ko = _find_head(ABS_HEAD_KO, [0])
@@ -420,7 +455,7 @@ def abstract_doc(doc, out_root):
                 s = ln.strip()
                 if not s:
                     continue
-                if KW_LINE.match(s) or ABS_INLINE_KO.match(s) or _ABS_BOLD_KO.match(s) \
+                if is_abs_boundary(s) or ABS_INLINE_KO.match(s) or _ABS_BOLD_KO.match(s) \
                         or _ABS_BRACKET_KO.match(s):
                     break
                 lines.append(s)
@@ -436,7 +471,7 @@ def abstract_doc(doc, out_root):
                             stop = True
                             break
                         for ln in (u["main_text"] or "").split("\n"):
-                            if KW_LINE.match(ln.strip()) or ABS_INLINE_KO.match(ln.strip()):
+                            if is_abs_boundary(ln.strip()) or ABS_INLINE_KO.match(ln.strip()):
                                 stop = True
                                 break
                             lines.append(ln.strip())
@@ -470,7 +505,7 @@ def abstract_doc(doc, out_root):
                             started, box0 = True, u["box"]
                         else:
                             continue
-                    if KW_LINE.match(s):
+                    if is_abs_boundary(s):
                         done = True
                         break
                     lines.append(s)
@@ -500,7 +535,7 @@ def abstract_doc(doc, out_root):
                         s2 = s2.strip()
                         if not s2:
                             continue
-                        if KW_LINE.match(s2) or _ABS_ANY.match(s2) or _ABS_STOP.match(s2):
+                        if is_abs_boundary(s2) or _ABS_ANY.match(s2) or _ABS_STOP.match(s2):
                             break
                         parts.append(s2)
                     if sum(len(x) for x in parts) < 60:
@@ -509,7 +544,7 @@ def abstract_doc(doc, out_root):
                             if not s2:
                                 continue
                             head = s2.split("\n")[0].strip()
-                            if KW_LINE.match(head) or _ABS_ANY.match(head) or _ABS_STOP.match(head):
+                            if is_abs_boundary(head) or _ABS_ANY.match(head) or _ABS_STOP.match(head):
                                 break
                             parts.append(s2)
                             if sum(len(x) for x in parts) > 3000:
@@ -539,7 +574,11 @@ def abstract_doc(doc, out_root):
             tail = h_en["page"]
     # —— 英摘要取值: 首页 Abstract 头 → 英题下无头形态(作者行下取至 Keywords) ——
     _meta_fp0 = os.path.join(doc_dir, "metadata.json")
-    meta0 = json.load(io.open(_meta_fp0, encoding="utf-8")) if os.path.exists(_meta_fp0) else {}
+    if os.path.exists(_meta_fp0):
+        with io.open(_meta_fp0, encoding="utf-8") as fh:
+            meta0 = json.load(fh)
+    else:
+        meta0 = {}
     ten_fold = _fold(((meta0.get("title_en") or {}).get("value") or ""))
     # 尾页英文题名预探(h_en 之下的首个英文节头/长英文行): 其折叠值供收集时跳过题名复写
     if h_en is not None and h_en["page"] - 1 > 0:
@@ -588,7 +627,7 @@ def abstract_doc(doc, out_root):
                                         continue
                             else:
                                 continue
-                        if KW_LINE.match(s):
+                        if is_abs_boundary(s):
                             stop = True
                             break
                         if re.match(r"(?i)^abstract$", s):
@@ -644,7 +683,7 @@ def abstract_doc(doc, out_root):
                             s = ln.strip()
                             if not s:
                                 continue
-                            if KW_LINE.match(s):
+                            if is_abs_boundary(s):
                                 stop = True
                                 break
                             if not started:
@@ -846,7 +885,8 @@ def abstract_doc(doc, out_root):
                     a["roman"] = a.get("roman") or r
         abs_audit["title_en"] = {"basis": "尾页英文 matter 供给"}
         abs_audit["tail_english_matter"] = {"title_en": tail_title_en, "roman_authors": tail_roman}
-    io.open(meta_fp, "w", encoding="utf-8").write(json.dumps(meta, ensure_ascii=False, indent=1))
+    with io.open(meta_fp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(meta, ensure_ascii=False, indent=1))
     audit = load_audit(doc_dir)
     audit.update(dict({"doc": doc}, **abs_audit))
     save_audit(doc_dir, audit)

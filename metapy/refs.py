@@ -1552,7 +1552,8 @@ def _chan_anchor(blocks, p, key):
 
 
 # 同作者续行头(2026-11-17, 13563541 实证): "______, 「次条」" 是独立条目, 无年份, AY_HEAD 认不出它。
-DASH_HEAD = re.compile(r"^\s*(?:_{2,}|\uff3f{2,}|\u2014{2,}|\u2015{2,}|\u2013{2,})\s*[,，]?\s*[*\u300c\u300e\u201c\u2018A-Za-z\uac00-\ud7a3]\u300e\u201c\u2018]")
+# 句末多出的 \u300e\u201c\u2018] 曾把字符类写死后又要求字面量尾随, 导致所有 ditto 行零命中。
+DASH_HEAD = re.compile(r"^\s*(?:_{2,}|\uff3f{2,}|\u2014{2,}|\u2015{2,}|\u2013{2,})\s*[,，]?\s*[*「『“‘A-Za-z가-힣]")
 
 
 def _blocks_to_entries(blocks):
@@ -1562,10 +1563,11 @@ def _blocks_to_entries(blocks):
     out = []
     for b in sorted(blocks, key=lambda x: (x["p"], x["col"], x["u"]["box"][3])):
         # 行首项目符号剥除(2026-11-24, 산업연구 13578215 实证): '·양희원·정성문·이정동(2012), …'
+        # ●/■ 同为常见参考文献圆点/方点体例, 不剥会让 AY_HEAD 行首断言零命中。
         # 每条以 ·/• 起头的体例会让 AY_HEAD 行首断言零命中, 整块(30+ 条)误当一条被拒。
         # 只剥行首——行内的 '·' 是韩文作者簇分隔(양희원·정성문), 不能动。这是 refs 段内的
         # 体例归一, 不放宽 AY_HEAD 本身(那条还被 cspan/audit 共用, 动它=牵一发动全身)。
-        bt = re.sub(r"(?m)^\s*[·•▪◦]\s*", "", b["t"])
+        bt = re.sub(r"(?m)^\s*[·•▪◦●■○]\s*", "", b["t"])
         bstyle = "bracketed" if re.search(r"(?m)^\s*\[\s*\d{1,3}\s*\]", bt) else (
             "numbered" if re.search(r"(?m)^\s*\d{1,3}\s*[.、]\s", bt) else "authoryear")
         pieces = _split_entries_block(bt, bstyle)
@@ -1599,7 +1601,9 @@ def _blocks_to_entries(blocks):
         if not _entry_like(e["text"], e["num"]):
             continue
         if e["num"] is None:
-            if not AY_HEAD.match(e["text"]):
+            # ditto 行(______, 「次条」)由 DASH_HEAD 认头, 与 AY_HEAD 同级准入:
+            # 否则修好切分后反被准入关丢弃, 误合并依旧。
+            if not (AY_HEAD.match(e["text"]) or DASH_HEAD.match(e["text"])):
                 continue
             if not (QUOTE_TITLE.search(e["text"]) or ITALIC_TITLE.search(e["text"])
                     or re.search(r"pp?\.\s?\d|학\s*회|회\s*지|제\s*\d+\s*[권호]|출판사|University|Press|"
@@ -2608,10 +2612,15 @@ def frefs_doc(doc, out_root):
     residual = collections.Counter((e["page"], str(e["num"])) for e in frefs)
     fval["dup_alarm"] = sorted("p%d#%s" % k for k, c in residual.items() if c > 1)
     meta_fp = os.path.join(doc_dir, "metadata.json")
-    meta = json.load(io.open(meta_fp, encoding="utf-8")) if os.path.exists(meta_fp) else {}
+    if os.path.exists(meta_fp):
+        with io.open(meta_fp, encoding="utf-8") as fh:
+            meta = json.load(fh)
+    else:
+        meta = {}
     meta.update({"doc": doc, "generated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
                  "footnote_refs": frefs, "footnote_ref_validation": fval})
-    io.open(meta_fp, "w", encoding="utf-8").write(json.dumps(meta, ensure_ascii=False, indent=1))
+    with io.open(meta_fp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(meta, ensure_ascii=False, indent=1))
     audit = load_audit(doc_dir)
     audit.update({"doc": doc, "footnote_refs": faudits, "footnote_dups": fdups,
                   "footnote_num_borrowed": fval["num_borrowed"]})

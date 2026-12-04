@@ -69,6 +69,30 @@ class JournalRepeatFormatTest(unittest.TestCase):
     def test_whitespace_only_difference_keeps_generic_format(self):
         self.assertEqual(journal("저널", "저 　널"), ["format", ""])
 
+    def test_hangul_middle_dot_is_journal_format_only(self):
+        self.assertEqual(journal("행동분석·지원연구", "행동분석ㆍ지원연구"), ["format", ""])
+        self.assertEqual(journal("행동분석·지원연구", "행동ㆍ분석지원연구"), ["diff", "text"])
+        self.assertEqual(compare("title", "행동분석·지원연구", "행동분석ㆍ지원연구", {})[0], "diff")
+
+    def test_registered_variants_preserve_titles_and_require_the_registered_year(self):
+        local, odps = "Journal of Real Estate Analysis", "부동산분석"
+        cell = compare("journal", local, odps, {}, odps_year="2020")
+        self.assertEqual(cell[:2], ["alias", "text"])
+        self.assertEqual(cell[3:5], [local, odps])
+        self.assertEqual(cell[-1]["kci"], "SER000004874")
+        for year in (None, "2019", "2023a"):
+            self.assertEqual(compare("journal", local, odps, {}, odps_year=year)[0], "diff")
+        self.assertEqual(compare("journal", local + " Quarterly", odps, {}, odps_year="2020")[0], "diff")
+        self.assertEqual(compare("journal", "산업연구", "산업연구(JIET) (산업연구)", {}, odps_year="2024")[0], "diff")
+
+    def test_registered_rename_preserves_the_historical_title(self):
+        local = "한국연구"
+        odps = "글로컬 어문학 문화 연구 (글로컬 어문학 문화 연구)"
+        cell = compare("journal", local, odps, {}, odps_year="2025")
+        self.assertEqual(cell[:2], ["alias", "text"])
+        self.assertEqual(cell[3:5], [local, odps])
+        self.assertIn("2025-08-07", cell[-1]["evidence"])
+
     def test_journal_en_and_other_fields_unchanged(self):
         self.assertEqual(
             compare("journal_en", "Journal of Tests", "Journal of Tests (Journal of Tests)", {})[:2],

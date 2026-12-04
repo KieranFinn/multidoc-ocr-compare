@@ -76,7 +76,8 @@ def _body_stats(doc, dd):
             if not re.match(r"page_\d+\.json$", f):
                 continue
             try:
-                j = json.load(io.open(os.path.join(udir, f), encoding="utf-8"))
+                with io.open(os.path.join(udir, f), encoding="utf-8") as fh:
+                    j = json.load(fh)
             except Exception:
                 continue
             total += body_text_chars(j.get("unified") or [])
@@ -233,7 +234,8 @@ def qc_of(doc, out_dir=None, ner_root=None):
     m = {}
     if os.path.isfile(mfp):
         try:
-            m = json.load(io.open(mfp, encoding="utf-8")) or {}
+            with io.open(mfp, encoding="utf-8") as fh:
+                m = json.load(fh) or {}
         except Exception:
             return {"issues": ["metadata.json 解析失败"], "level": "bad",
                     "label": "\u2718 产物损坏", "language": lang}

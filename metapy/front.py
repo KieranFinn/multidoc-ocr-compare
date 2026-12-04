@@ -314,7 +314,8 @@ def _citation_title_from_source(doc_dir, front_page=1):
         if not mm or int(mm.group(1)) > front_page:
             continue
         try:
-            j = json.load(io.open(os.path.join(udir, fn), encoding="utf-8"))
+            with io.open(os.path.join(udir, fn), encoding="utf-8") as fh:
+                j = json.load(fh)
         except Exception:
             continue
         for u in j.get("unified") or []:
@@ -348,7 +349,8 @@ def _join_en_subtitle(val, doc_dir, front_page=1):
         if not mm or int(mm.group(1)) > front_page:
             continue
         try:
-            j = json.load(io.open(os.path.join(udir, fn), encoding="utf-8"))
+            with io.open(os.path.join(udir, fn), encoding="utf-8") as fh:
+                j = json.load(fh)
         except Exception:
             continue
         for u in j.get("unified") or []:
@@ -1218,7 +1220,8 @@ def _xpage_affils(doc_dir):
     if not os.path.isfile(fp):
         return []
     try:
-        actions = (json.load(io.open(fp, encoding="utf-8")).get("actions") or [])
+        with io.open(fp, encoding="utf-8") as fh:
+            actions = json.load(fh).get("actions") or []
     except Exception:
         return []
     out = []
@@ -1583,7 +1586,8 @@ def front_doc(doc, out_root):
     if not os.path.isdir(udir):
         print("跳过 %s: 无 unified 产物" % doc)
         return None
-    j0 = json.load(io.open(os.path.join(udir, "page_0.json"), encoding="utf-8"))
+    with io.open(os.path.join(udir, "page_0.json"), encoding="utf-8") as fh:
+        j0 = json.load(fh)
     # 语种(2026-11-20 俄葡法适配): ko 走原双题路径; ru/pt/fr 的本地语题名经拉丁通道选取
     # (西里尔/拉丁扩展字母已放行)并落入 title 字段; 英文题名(若另印)仍落 title_en。
     lang = _langid.classify_page(j0)
@@ -2463,7 +2467,11 @@ def front_doc(doc, out_root):
     _seen = set()
     authors = [a for a in authors if not (a.get("name") in _seen or _seen.add(a.get("name")))]
     meta_fp = os.path.join(doc_dir, "metadata.json")
-    meta = json.load(io.open(meta_fp, encoding="utf-8")) if os.path.exists(meta_fp) else {}
+    if os.path.exists(meta_fp):
+        with io.open(meta_fp, encoding="utf-8") as fh:
+            meta = json.load(fh)
+    else:
+        meta = {}
     meta.pop("front_notes", None)   # 遗留诊断键清理(§38 已迁 audit)
     t_ko_c, t_en_c = _conf(t_ko), _conf(t_en)
     affils = [a for a in affils
@@ -2809,7 +2817,8 @@ def front_doc(doc, out_root):
         "authors": _rescue_empty_authors(authors, doc_dir) if not authors else authors,
         "affiliations": affils,
     })
-    io.open(meta_fp, "w", encoding="utf-8").write(json.dumps(meta, ensure_ascii=False, indent=1))
+    with io.open(meta_fp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(meta, ensure_ascii=False, indent=1))
     audit = load_audit(doc_dir)
     audit.update({"doc": doc,
                   "title": {"basis": t_ko_c["basis"]},
