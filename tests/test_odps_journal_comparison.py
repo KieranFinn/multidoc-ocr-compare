@@ -88,10 +88,19 @@ class JournalRepeatFormatTest(unittest.TestCase):
     def test_registered_rename_preserves_the_historical_title(self):
         local = "한국연구"
         odps = "글로컬 어문학 문화 연구 (글로컬 어문학 문화 연구)"
-        cell = compare("journal", local, odps, {}, odps_year="2025")
+        self.assertEqual(compare("journal", local, odps, {}, odps_year="2025")[0], "diff")
+        self.assertEqual(compare("journal", local, odps, {"volume": "20"}, odps_year="2025")[0], "diff")
+        cell = compare("journal", local, odps, {"volume": "19"}, odps_year="2025")
         self.assertEqual(cell[:2], ["alias", "text"])
         self.assertEqual(cell[3:5], [local, odps])
         self.assertIn("2025-08-07", cell[-1]["evidence"])
+
+    def test_shared_korean_title_requires_the_registered_local_volume(self):
+        local, odps = "산업연구", "산업연구(JIET) (산업연구 )"
+        for volume, status in (("8", "alias"), ("48", "diff"), (None, "diff")):
+            with self.subTest(volume=volume):
+                cell = compare("journal", local, odps, {"volume": {"value": volume}}, odps_year="2024")
+                self.assertEqual(cell[0], status)
 
     def test_journal_en_and_other_fields_unchanged(self):
         self.assertEqual(

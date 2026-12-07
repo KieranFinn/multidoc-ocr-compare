@@ -37,6 +37,25 @@ if WS:
 CH = ("mineru", "dots", "paddle")
 CH_ZH = {"mineru": "MinerU", "dots": "dots.ocr", "paddle": "PaddleOCR"}
 
+CHILD_LOG_QUEUE_LIMIT = 256
+LOG_LINE_LIMIT = 4096
+_OVERFLOW_ALERT_LIMIT = 24
+_LOG_LINE = re.compile(r"[^\r\n]+")
+_RUN_ALERT = re.compile(
+    r"^(?:\[pipeline\]\s*)?(?:\[阶段\] \S+ 警告:|\[(?:警告|错误|异常|日志)\]|"
+    r"② (?:mineru|dots|paddle) 云端 API 失败|渠道\[[^\]]+\].*(?:失败|超时)|"
+    r"(?:本地覆盖)?配置读取失败|batch \d+/\d+ 网络错误)"
+)
+STAGE_MILESTONE = re.compile(r"^\[阶段\] (acquire|merge|unify) 完成 (\d+)s (.+)$")
+
+
+def is_log_alert(line):
+    return bool(_RUN_ALERT.match(line.lstrip()))
+
+
+def limit_log_line(line):
+    return line if len(line) <= LOG_LINE_LIMIT else line[:LOG_LINE_LIMIT - 1] + "…"
+
 
 # ---------- 产物探测(依赖判据的唯一来源) ----------
 
@@ -99,43 +118,21 @@ def _st_render(ctx):
 def _st_acquire(ctx):
     import pipeline
     pipeline.CFG = pipeline.ensure_cfg() if pipeline.CFG is None else pipeline.CFG
+    pages_dir = os.path.join(ctx["doc_dir"], "pages")
+    n_pages = len([f for f in os.listdir(pages_dir)
+                   if f.startswith("page_") and f.endswith(".jpg")]) if os.path.isdir(pages_dir) else 0
     chans, src = pipeline.fetch_channels(ctx["doc"], ctx["pdf"], ctx["doc_dir"],
                                          {"mineru": None, "dots": None, "paddle": None},
                                          echo=ctx["log"],
-                                         workspace_root=os.path.dirname(os.path.abspath(ctx["out_root"])))
+                                         workspace_root=os.path.dirname(os.path.abspath(ctx["out_root"])),
+                                         n_pages=n_pages)
     got = [c for c in CH if chans.get(c)]
     ctx["chans"] = chans
-    return "已获取: " + (", ".join("%s(%s)" % (c, src.get(c, "?")) for c in got) or "无")
-
-
-def _st_adapt(ctx):
-    """从 raw/ 重新适配并重建单渠道查看器(产物: viewer_<ch>.html)。"""
-    import merge_out
-    import pipeline
-    sizes = ctx["sizes"] or _sizes(ctx["doc_dir"])
-    if not sizes:
-        raise RuntimeError("缺 pages/*.jpg, 无法确定页尺寸")
-    out = ctx["doc_dir"]
-    got = []
-    for ch in CH:
-        pp, md, src = merge_out.adapt_channel(out, ch, sizes)
-        if pp is None and md is None:
-            continue
-        vw = os.path.join(out, "viewer_%s.html" % ch)
-        title = "%s ｜ %s" % (ctx["doc"], {"mineru": "MinerU（云端 API·非OCR）",
-                                          "dots": "dots.ocr（小红书）",
-                                          "paddle": "PaddleOCR-VL-1.6（在线）"}[ch])
-        if md is not None:
-            pipeline.build_viewer(vw, title, sizes, md_text=md)
-        else:
-            pipeline.build_viewer(vw, title, sizes, per_page=pp,
-                                  calib_note=("%s -> %s" % (ch, pipeline.mineru_calib_key(src)))
-                                  if ch == "mineru" else None,
-                                  img_prefix=pipeline._out_rel(src, out) or ("raw/%s/" % ch))
-        got.append(ch)
-    if not got:
-        raise RuntimeError("raw/ 下无可用渠道产物")
-    return "已适配: " + ", ".join(CH_ZH[c] for c in got)
+    ctx["log_details"] = {"ocr_sources": {c: src.get(c) for c in got}}
+    if len(got) == len(CH) and all(src.get(c) == "API缓存" for c in got):
+        return "已获取: 三路缓存"
+    sources = ", ".join("%s(%s)" % (c, src.get(c, "?")) for c in got)
+    return "已获取: %d/%d 路%s" % (len(got), len(CH), " · " + sources if sources else "")
 
 
 def _st_merge(ctx):
@@ -151,7 +148,27 @@ def _st_merge(ctx):
 def _st_unify(ctx):
     import unify
     st = unify.unify_doc(ctx["doc"], ctx["out_root"])
-    return str(st)[:160] if st else "unify 无返回"
+    if st:
+        metrics = st["metrics"]
+        low_coverage = metrics["coverage"] < unify.COVERAGE_TARGET
+        high_orphan_rate = metrics["orphan_rate"] > unify.ORPHAN_RATE_TARGET
+        warnings = []
+        if low_coverage:
+            warnings.append("映射覆盖率 %.2f%%（目标 ≥ %g%%）" %
+                            (metrics["coverage"] * 100, unify.COVERAGE_TARGET * 100))
+        if high_orphan_rate:
+            warnings.append("未对齐块 %.2f%%（目标 ≤ %g%%）" %
+                            (metrics["orphan_rate"] * 100, unify.ORPHAN_RATE_TARGET * 100))
+        if warnings:
+            ctx["log_details"] = {"quality_warning": " · ".join(warnings)}
+        coverage_target = ("（目标 ≥ %g%%）" % (unify.COVERAGE_TARGET * 100)
+                           if low_coverage else "")
+        orphan_target = ("，目标 ≤ %g%%" % (unify.ORPHAN_RATE_TARGET * 100)
+                         if high_orphan_rate else "")
+        return "映射覆盖率 %.2f%%%s · 一对一 %.2f%% · 未对齐 %d 组（%.2f%%%s）" % (
+            metrics["coverage"] * 100, coverage_target, metrics["one_to_one"] * 100,
+            len(st["orphans"]), metrics["orphan_rate"] * 100, orphan_target)
+    return "unify 无返回"
 
 
 def _st_m3(ctx):
@@ -172,6 +189,8 @@ def _st_ner(ctx):
                                 out_root=ctx["out_root"])
     ner_root = workspaces.entity_output(ctx["out_root"])
     ner_lite.write_outputs(ctx["doc"], product, audit, dst=ner_root)
+    import final_output
+    final_output.sync_metadata(ctx["doc"], ctx["out_root"])
     c = audit["counts"]
     ctx["ner_counts"] = c
     return "提名 %d 准入 %d 记录 %d (丢弃 anchor_miss %d)" % (
@@ -184,62 +203,27 @@ def _st_viewer(ctx):
     return "viewer_compare.html 已重建"
 
 
-def _st_index(ctx):
-    """按磁盘产物重建总览: 渠道块数/韩文字符/FFFD 从 merged.json 统计, 不重跑适配。"""
-    import pipeline
-    doc, out = ctx["doc"], ctx["doc_dir"]
-    mj_fp = os.path.join(out, "merged.json")
-    per_ch = {c: {"n": 0, "hang": 0, "fffd": 0} for c in CH}
-    if os.path.isfile(mj_fp):
-        for pg in _read_json(mj_fp).get("page_data") or []:
-            for ch, blks in (pg.get("channels") or {}).items():
-                if ch not in per_ch:
-                    continue
-                t = "".join((b.get("text") or "") for b in blks)
-                per_ch[ch]["n"] += len(blks)
-                per_ch[ch]["hang"] += len(re.findall(r"[\uac00-\ud7a3]", t))
-                per_ch[ch]["fffd"] += t.count("\ufffd")
-    report = []
-    titles = {"mineru": "MinerU（云端 API·非OCR）", "dots": "dots.ocr（小红书）",
-              "paddle": "PaddleOCR-VL-1.6（在线）"}
-    for ch in CH:
-        d = per_ch[ch]
-        nraw = 0
-        for sub in (ch, ch + "_api"):
-            p = os.path.join(out, "raw", sub)
-            if os.path.isdir(p):
-                nraw += sum(len(fs) for _, _, fs in os.walk(p))
-        status = "OK" if d["n"] else "无产物"
-        report.append((titles[ch], status, d["n"], d["hang"], d["fffd"], "viewer_%s.html" % ch, nraw))
-    sizes = ctx["sizes"] or _sizes(out)
-    pdf_name = os.path.basename(ctx["pdf"]) if ctx.get("pdf") else doc + ".pdf"
-    pipeline.write_index(doc, out, report, os.path.join(out, "viewer_compare.html"), sizes, pdf_name)
-    return "index.html 已重建 (%d 渠道)" % sum(1 for r in report if r[2])
-
-
 # ---------- 阶段表 ----------
 
 STAGES = [
     # id, 分组, 名称, 说明, 依赖产物, 需 PDF
     ("render",  "① 取数", "页图渲染",     "PDF → pages/page_N.jpg",        (), True),
     ("acquire", "① 取数", "渠道获取",     "API/缓存/inbox 取三渠道原始产物",  (), True),
-    ("adapt",   "① 取数", "渠道适配",     "raw/ → 单渠道查看器",            ("pages", "raw"), False),
-    ("merge",   "② 归一", "跨渠道合并",   "merged/ + merged.json + .md",   ("pages", "raw"), False),
+    ("merge",   "② 归一", "渠道适配与合并", "raw/ → merged/ + merged.json", ("pages", "raw"), False),
     ("unify",   "② 归一", "归一化层",     "merged/ → unified/",            ("merged",), False),
     ("m3",      "③ 元数据", "跨页拼接",   "unified 跨页块拼接(会写回)",      ("unified",), False),
     ("layoutx_live", "③ 元数据", "layoutx 元数据", "抽取并发布到工作台", ("unified", "merged"), False),
-    ("ner",     "④ 实体/呈现", "实体抽取", "ner_lite.json(需 LLM key)",     ("unified",), False),
+    ("ner",     "④ 实体/呈现", "实体抽取", "metadata.json entities(需 LLM key)", ("unified",), False),
     ("viewer",  "④ 实体/呈现", "对照查看器", "viewer_compare.html 重建",     ("merged",), False),
-    ("index",   "④ 实体/呈现", "结果总览", "index.html 重建",               ("pages",), False),
 ]
 
 BY_ID = {s[0]: s for s in STAGES}
 ACTIVE_METADATA_ID = "layoutx_live"
 ORDER = [s[0] for s in STAGES]
 META_IDS = ("m3", ACTIVE_METADATA_ID)
-# 收敛链: 只重跑“会改 metadata/查看器”的后段。取数(render/acquire)、单渠道查看器(adapt)、
+# 收敛链: 只重跑“会改 metadata/查看器”的后段。取数(render/acquire)、渠道适配与合并、
 # LLM实体(ner)都不是规则收敛的必要输入; 默认快速重跑走这条, 需要补渠道时再显式勾选全链。
-LEAN_IDS = list(META_IDS) + ["viewer", "index"]
+LEAN_IDS = list(META_IDS) + ["viewer"]
 
 
 def _stage_missing(sid, dd, have, pdf=None):
@@ -248,7 +232,7 @@ def _stage_missing(sid, dd, have, pdf=None):
         miss.append("uploads/%s.pdf" % os.path.basename(dd))
     return miss
 
-def extract_layoutx_candidate(doc, out_root, dest, *, issue_root=None):
+def extract_layoutx_candidate(doc, out_root, dest):
     """Compute the workbench candidate from current OCR without activating it."""
     import layoutx.compare  # Sets the direct-script imports used by layoutx.extract.
     import layoutx.extract as lx
@@ -270,53 +254,33 @@ def extract_layoutx_candidate(doc, out_root, dest, *, issue_root=None):
     with io.open(os.path.join(HERE, "layoutx", "clusters.json"), encoding="utf-8") as fh:
         clusters = json.load(fh)["cluster_list"]
     meta = lx.extract(fp, clusters)
-    return fp, lx_extended.complete_metadata(doc, dest, meta, out_root,
-                                             issue_root=issue_root if issue_root is not None else out_root)
+    return fp, lx_extended.complete_metadata(doc, dest, meta, out_root, workbench=True)
 
 
 def _st_layoutx(ctx):
-    import layoutx.compare as lx_cmp
     import layoutx.extended as lx_extended
 
     doc = ctx["doc"]
     out_root = os.path.abspath(ctx["out_root"])
     ws_root = os.path.dirname(out_root)
     dest = workspaces.layout_mirror(out_root)
-    issue_root = ctx.get("issue_root", out_root)
-    fp, meta = extract_layoutx_candidate(doc, out_root, dest, issue_root=issue_root)
+    _, meta = extract_layoutx_candidate(doc, out_root, dest)
     audit = lx_extended.load_audit(os.path.join(dest, doc))
     guard = audit.get("ref_yield_guard") or {}
     if guard.get("state") in ("RED", "AMBER"):
         ctx["warn"] = "ref_yield_guard=%s: %s" % (guard["state"], guard.get("reason") or "")
 
-    old = lx_extended.read_baseline(os.path.join(out_root, doc))
-    # manual='-' : 禁止跨库复用人工裁定表（1124 的裁定不能套到 KCI11_17）
-    lx_cmp.configure(out_root, dest, manual="-")
-    verdict = lx_cmp.verdict(doc, old, meta)
     lx_extended.publish_active(doc, out_root, dest, meta)
-    changed = [f for f, v in (verdict.get("fields") or {}).items() if not v.get("same")]
-    signal_note = ""
-    try:
-        import layoutx.adaptation_signals as adaptation
-        signal_fp = os.path.join(ws_root, "layout_adaptation_signals.json")
-        record = adaptation.build_record(doc, fp, old, meta, verdict, out_root)
-        signal_result = adaptation.sync(signal_fp, doc, record)
-        action = signal_result["action"]
-        if action != "noop":
-            summary = signal_result.get("summary") or {}
-            signal_note = "｜版面信号=%s(开放%s/候选组%s)" % (
-                action, summary.get("open_records", "?"), summary.get("llm_candidate_groups", "?"))
-    except Exception as exc:
-        signal_note = "｜版面信号记录失败=%s" % str(exc)[:100]
-    return ("layoutx → %s/%s/metadata.json｜对比=%s｜差异字段=%s%s" % (
-        os.path.relpath(out_root, ws_root).replace(os.sep, "/"), doc, verdict.get("category") or "?",
-        "、".join(changed) if changed else "无", signal_note))
+    import final_output
+    final_output.sync_metadata(doc, out_root)
+    return "layoutx → %s/%s/metadata.json" % (
+        os.path.relpath(out_root, ws_root).replace(os.sep, "/"), doc)
 
 
 RUNNERS = {
-    "render": _st_render, "acquire": _st_acquire, "adapt": _st_adapt,
+    "render": _st_render, "acquire": _st_acquire,
     "merge": _st_merge, "unify": _st_unify, "ner": _st_ner,
-    "viewer": _st_viewer, "index": _st_index,
+    "viewer": _st_viewer,
     "m3": _st_m3,
     ACTIVE_METADATA_ID: _st_layoutx,
 }
@@ -327,7 +291,7 @@ PRESETS = [
     ("全链", list(ORDER)),
     ("收敛链(元数据+呈现,不取数/不跑NER)", list(LEAN_IDS)),
     ("只后链(元数据+实体)", list(META_IDS) + ["ner"]),
-    ("只重建呈现(查看器+总览)", ["viewer", "index"]),
+    ("只重建对照证据", ["viewer"]),
     ("只归一化及以下", ["merge", "unify"]),
 ]
 # 菜单默认勾选: 全选。因为「一键重跑」主区的动作 = 执行当前勾选(= 菜单里的"执行选中阶段"),
@@ -433,10 +397,13 @@ def run(doc, ids, pdf=None, out_root=None, log=print):
         t0 = time.time()
         log("[阶段] %s %s …" % (sid, BY_ID[sid][2]))
         ctx.pop("warn", None)
+        ctx.pop("log_details", None)
         try:
             msg = RUNNERS[sid](ctx) or ""
             el = int(time.time() - t0)
             results[sid] = {"ok": True, "skipped": False, "msg": msg, "elapsed": el}
+            if ctx.get("log_details"):
+                results[sid]["log_details"] = ctx["log_details"]
             if ctx.get("warn"):
                 results[sid]["warn"] = ctx["warn"]
                 log("[阶段] %s 警告: %s" % (sid, ctx["warn"]))
@@ -464,32 +431,65 @@ def run(doc, ids, pdf=None, out_root=None, log=print):
 #   并发的代价不在本机, 在 LLM/渠道 API 这些共享且失败静默的外部资源上。
 
 
-def _child_entry(job, q, out_root):
-    """子进程体: 跑一篇。所有日志(含第三方 print)逐行经 q 回主进程。
+def _child_entry(job, log_pipe, result_pipe, out_root):
+    """子进程体: 日志经有界缓冲发送，阶段结果走单独的管道。
 
     必须模块顶层 —— Windows 用 spawn, 子进程要重新 import 本模块再反序列化入口。
     """
     import sys as _sys
+    from queue import Empty, Full, Queue
+    from threading import Event, Lock, Thread
 
     doc = job["doc"]
+    logs = Queue(maxsize=CHILD_LOG_QUEUE_LIMIT)
+    finished = Event()
+    overflow_lock = Lock()
+    overflow_alerts = []
+    omitted = omitted_alerts = 0
 
-    def _emit(kind, payload):
-        """往主进程送一条消息。父进程已经退出时**必须丢弃而不是阻塞**:
-        队列底层是有界管道, 没人读时 put 会永远卡住 —— 那样 GUI 一关, 子进程就僵在这里,
-        产物永远停在一半。丢日志是可接受的, 卡死不是。"""
-        for _ in range(3):
-            try:
-                q.put((kind, doc, payload), timeout=5)
-                return True
-            except Exception:
-                pass
-        return False
+    def note_overflow(line):
+        nonlocal omitted, omitted_alerts
+        with overflow_lock:
+            if is_log_alert(line):
+                if len(overflow_alerts) < _OVERFLOW_ALERT_LIMIT:
+                    overflow_alerts.append(line)
+                else:
+                    omitted_alerts += 1
+            else:
+                omitted += 1
+
+    def forward_logs():
+        # 父进程读不动时只阻塞发送线程，文档处理仍可继续。
+        try:
+            while True:
+                try:
+                    line = logs.get(timeout=0.05)
+                except Empty:
+                    if finished.is_set():
+                        return
+                    continue
+                if line is None:
+                    return
+                log_pipe.send(line)
+        except (OSError, EOFError):
+            pass
+        finally:
+            log_pipe.close()
+
+    sender = Thread(target=forward_logs, daemon=True)
+    sender.start()
 
     class _W(io.TextIOBase):
         def write(self, s):
-            for line in str(s).splitlines():
+            text = str(s)
+            for match in _LOG_LINE.finditer(text):
+                start, end = match.span()
+                line = limit_log_line(text[start:min(end, start + LOG_LINE_LIMIT + 1)])
                 if line.strip():
-                    _emit("log", line)
+                    try:
+                        logs.put_nowait(line)
+                    except Full:
+                        note_overflow(line)
             return len(s)
         def flush(self):
             pass
@@ -508,10 +508,50 @@ def _child_entry(job, q, out_root):
     except BaseException as e:            # 子进程里任何异常都要变成结果, 不许静默消失
         res = {"doc": doc, "results": {}, "ok": False,
                "error": "%s: %s" % (type(e).__name__, str(e)[:200])}
-    _emit("done", res)
+    finished.set()
+    try:
+        logs.put_nowait(None)
+    except Full:
+        pass
+    sender.join(timeout=0.5)
+    while True:
+        try:
+            line = logs.get_nowait()
+        except Empty:
+            break
+        if line is not None:
+            note_overflow(line)
+    try:
+        result_pipe.send((res, overflow_alerts, omitted, omitted_alerts))
+    except (OSError, EOFError):
+        pass
+    finally:
+        result_pipe.close()
 
 
-def run_batch(jobs, workers=5, log=print, out_root=None):
+def needs_signal_review(result):
+    stages_run = result.get("results") or {}
+    return any((stages_run.get(stage) or {}).get("ok") for stage in (ACTIVE_METADATA_ID, "ner"))
+
+
+def review_layout_signals(out_root, docs, log=print, *, quiet=False):
+    if not docs:
+        return
+    from layoutx import adaptation_signals
+    try:
+        result = adaptation_signals.review_batch(out_root, docs)
+    except Exception as exc:
+        log("[复核] 信号汇总失败，可用 stages.py review 补跑: %s" % exc)
+        return
+    if not quiet or result["upserts"] or result["removed"]:
+        log("[复核] 已检查 %d 篇 · 写入 %d · 核销 %d" %
+            (result["reviewed"], result["upserts"], result["removed"]))
+    if result["errors"] or result["stale"]:
+        log("[复核] %d 篇读取失败，%d 篇复核期间产物有更新，可用 stages.py review 补跑" %
+            (len(result["errors"]), result["stale"]))
+
+
+def run_batch(jobs, workers=5, log=print, out_root=None, *, review=True):
     """并发跑多篇(一篇一进程), 返回 {doc: result}。
 
     jobs  = [{"doc":..., "ids":[...], "pdf":... or None}, ...]
@@ -519,7 +559,8 @@ def run_batch(jobs, workers=5, log=print, out_root=None):
     日志顺序即到达顺序(多篇交错), 每行带 [doc] 前缀 —— 并发下"哪篇在说什么"比"顺序好看"重要。
     """
     import multiprocessing as mp
-    from queue import Empty
+    from collections import deque
+    from multiprocessing.connection import wait
 
     out_root = out_root or OUT
     jobs = list(jobs)
@@ -528,52 +569,86 @@ def run_batch(jobs, workers=5, log=print, out_root=None):
         return results
     workers = max(1, min(int(workers), len(jobs)))
     ctx = mp.get_context("spawn")
-    q = ctx.Queue()
-    pending = list(jobs)
-    running = {}                       # doc -> Process
+    pending = deque(jobs)              # pop(0) 会逐次搬移剩余元素; 批量上百篇时改用 deque
+    running = {}
+    readers = {}
     nlog = lambda d, s: log("[%s] %s" % (d, s) if workers > 1 else s)
 
     def _start(job):
-        p = ctx.Process(target=_child_entry, args=(job, q, out_root), daemon=False)
-        p.start()
-        running[job["doc"]] = p
+        logs, log_pipe = ctx.Pipe(duplex=False)
+        result, result_pipe = ctx.Pipe(duplex=False)
+        try:
+            p = ctx.Process(target=_child_entry, args=(job, log_pipe, result_pipe, out_root), daemon=False)
+            p.start()
+        except BaseException:
+            logs.close()
+            result.close()
+            raise
+        finally:
+            log_pipe.close()
+            result_pipe.close()
+        doc = job["doc"]
+        running[p] = (doc, logs, result)
+        readers[logs] = (doc, False)
+        readers[result] = (doc, True)
+
+    def _receive(pipe):
+        doc, is_result = readers[pipe]
+        try:
+            payload = pipe.recv()
+        except (EOFError, OSError):
+            readers.pop(pipe)
+            pipe.close()
+            return
+        if not is_result:
+            nlog(doc, payload)
+            return
+        results[doc], alerts, omitted, omitted_alerts = payload
+        readers.pop(pipe)
+        pipe.close()
+        for alert in alerts:
+            nlog(doc, alert)
+        if omitted or omitted_alerts:
+            nlog(doc, "[日志] 子进程队列已满，省略 %d 条明细、%d 条额外告警" % (omitted, omitted_alerts))
 
     try:
         while pending or running:
             while pending and len(running) < workers:
-                _start(pending.pop(0))
-            got = None
-            try:
-                got = q.get(timeout=0.3)
-            except Empty:
-                pass
-            if got:
-                kind, doc, payload = got
-                if kind == "log":
-                    nlog(doc, payload)
-                else:
-                    results[doc] = payload
-            for doc, p in list(running.items()):
+                _start(pending.popleft())
+            ready = wait([*readers, *(p.sentinel for p in running)], timeout=0.3)
+            for pipe in ready:
+                if pipe in readers:
+                    _receive(pipe)
+            for p, (doc, logs, result) in list(running.items()):
                 if not p.is_alive():
                     p.join()
+                    for pipe in (logs, result):
+                        # 发送端只属于已退出的子进程，读完会得到 EOF。
+                        while pipe in readers:
+                            _receive(pipe)
                     if doc not in results:
                         results[doc] = {"doc": doc, "results": {}, "ok": False,
                                         "error": "子进程异常退出(exitcode=%s)" % p.exitcode}
-                    running.pop(doc)
+                    running.pop(p)
+                    p.close()
     finally:
-        for doc, p in running.items():   # Ctrl-C / 上层异常: 不留孤儿进程
+        for pipe in readers:
+            pipe.close()
+        for p in running:   # Ctrl-C / 上层异常: 不留孤儿进程
             try:
                 p.terminate()
             except Exception:
                 pass
-    # 子进程可能在被 terminate 前已写 done 但主循环没读到, 补齐顺序
+    if review:
+        review_layout_signals(out_root, [doc for doc, result in results.items()
+                                         if needs_signal_review(result)], log)
     return {j["doc"]: results.get(j["doc"], {"doc": j["doc"], "results": {}, "ok": False,
                                              "error": "无结果返回"}) for j in jobs}
 
 
 def run_one_child(job, log=print, out_root=None):
     """单篇也走子进程(与批量同一实现): GUI 用它做并发的工作单元。"""
-    return run_batch([job], workers=1, log=log, out_root=out_root)[job["doc"]]
+    return run_batch([job], workers=1, log=log, out_root=out_root, review=False)[job["doc"]]
 
 
 # ---------- CLI ----------
@@ -626,6 +701,7 @@ def _main(argv):
             print("      python stages.py --batch doc1,doc2,... <stage|all> [--workers 5]")
             print("      python stages.py archive <add|list|check|restore|export> ...")
             print("      python stages.py audit [doc] [--all] [--html 报告.html]")
+            print("      python stages.py review <doc ...|--all>")
             print("      python stages.py serve | ui")
             print("文档: 归档/后验/UI 都由本入口转派, 不必再记其它脚本名。")
             print("预设: " + "; ".join("%s=%s" % (n, ",".join(ids)) for n, ids in PRESETS))
@@ -688,6 +764,9 @@ def _main(argv):
     if app == "audit":
         from metapy import audit_value
         return audit_value._main(argv[1:], out_root=ws.out)
+    if app == "review":
+        from layoutx import adaptation_signals
+        return adaptation_signals.review_cli(argv[1:], ws.out)
     if app in ("serve", "web"):
         if os.path.normcase(os.path.realpath(ws.root)) != os.path.normcase(os.path.realpath(HERE)):
             print("浏览器工作台只服务主库。外部工作区请用 stages.py --ws <工作区> ui。")

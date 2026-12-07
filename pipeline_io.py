@@ -3,7 +3,7 @@
 
 pipeline.py 保留同名 re-export；log 在运行时转发到 pipeline.log，兼容工作台日志接管。
 """
-import os, re, io, json, shutil, subprocess, datetime, time, sys
+import os, re, io, json, shutil, subprocess, datetime, time, sys, tempfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 INBOX = os.path.join(ROOT, "inbox")
@@ -19,6 +19,31 @@ def log(*a):
     if main is not None and hasattr(main, "log"):
         return main.log(*a)
     print("[pipeline %s]" % datetime.datetime.now().strftime("%H:%M:%S"), *a)
+
+
+def _multipart_file(pdf_path, fields, file_field="file", boundary=None):
+    """把 multipart 请求体写到临时文件, 返回 (boundary, 已 seek(0) 的文件对象, 字节数)。
+
+    单篇 PDF 常见 4-14MB, 5 篇并发还要乘渠道数; 整读进 BytesIO 会翻几倍内存。
+    这里只占一块临时文件, 交给 urllib/http.client 按块发送。调用方负责 close,
+    重试前 seek(0)。显式返回长度, 避免库把文件对象改成 chunked 上传。
+    """
+    boundary = boundary or ("----kciapi%d" % int(time.time() * 1000))
+    fp = tempfile.TemporaryFile()
+
+    def put(s):
+        fp.write(s.encode("utf-8") if isinstance(s, str) else s)
+
+    put("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+        "Content-Type: application/pdf\r\n\r\n" % (boundary, file_field, os.path.basename(pdf_path)))
+    with io.open(pdf_path, "rb") as src:
+        shutil.copyfileobj(src, fp, 1024 * 1024)
+    put("\r\n")
+    for k, v in fields:
+        put("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, k, v))
+    put("--%s--\r\n" % boundary)
+    fp.seek(0)
+    return boundary, fp, os.fstat(fp.fileno()).st_size
 
 
 # ========== ① 页面渲染 ==========
@@ -200,7 +225,7 @@ def _iou(a, b):
 
 def backfill_empty_blocks(ch_data, CH):
     """merged 合并产物的跨渠道回填: 某渠道空块(非图)若与另一渠道同页非空块 IoU≥0.5,
-    借其文本填入并记 text_from(下游可分辨回填来源)。只在合并层做, 渠道查看器保持原样。"""
+    借其文本填入并记 text_from(下游可分辨回填来源)。只在合并层做, 不修改 raw/ 原始产物。"""
     for ch in CH:
         for p, lst in (ch_data.get(ch) or {}).items():
             for b in lst:
@@ -535,15 +560,22 @@ def fetch_paddle_api(pdf_path, out_dir):
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
             return json.loads(r.read().decode())
 
-    boundary = "----kciapi1"
-    body = io.BytesIO()
-    body.write(("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\nContent-Type: application/pdf\r\n\r\n" % (boundary, os.path.basename(pdf_path))).encode())
-    body.write(io.open(pdf_path, "rb").read()); body.write(b"\r\n")
-    for k, v in [("model", model), ("optionalPayload", json.dumps({"useDocOrientationClassify": False, "useDocUnwarping": False, "useChartRecognition": False}))]:
-        body.write(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" % (boundary, k, v)).encode())
-    body.write(("--%s--\r\n" % boundary).encode())
-    resp = _net_retry("paddle 提交", lambda: http(urllib.request.Request(base + "/api/v2/ocr/jobs", data=body.getvalue(), headers={
-        "Authorization": "Bearer " + token, "Content-Type": "multipart/form-data; boundary=" + boundary}), 120))
+    boundary, body, body_len = _multipart_file(
+        pdf_path,
+        [("model", model),
+         ("optionalPayload", json.dumps({"useDocOrientationClassify": False,
+                                         "useDocUnwarping": False, "useChartRecognition": False}))],
+        file_field="file", boundary="----kciapi1")
+    try:
+        def submit():
+            body.seek(0)
+            return http(urllib.request.Request(base + "/api/v2/ocr/jobs", data=body, headers={
+                "Authorization": "Bearer " + token,
+                "Content-Type": "multipart/form-data; boundary=" + boundary,
+                "Content-Length": str(body_len)}), 120)
+        resp = _net_retry("paddle 提交", submit)
+    finally:
+        body.close()
     if resp.get("code") != 0:
         raise RuntimeError("提交失败: %s" % resp.get("msg"))
     job = resp["data"]["jobId"]
@@ -647,11 +679,17 @@ def fetch_dots_api(pdf_path, out_dir):
         raise RuntimeError("dots /config 缺少 state 组件")
 
     # 1) 上传( multipart 字段名 files )
-    boundary = "----kcidots%d" % int(_t.time() * 1000)
-    body = io.BytesIO()
-    body.write(("--%s\r\nContent-Disposition: form-data; name=\"files\"; filename=\"%s\"\r\nContent-Type: application/pdf\r\n\r\n" % (boundary, os.path.basename(pdf_path))).encode())
-    body.write(io.open(pdf_path, "rb").read()); body.write(b"\r\n--%s--\r\n" % boundary.encode())
-    upath = _net_retry("dots 上传", lambda: http("/gradio_api/upload", body.getvalue(), {"Content-Type": "multipart/form-data; boundary=" + boundary}), tries=3, pause=3.0)[0]
+    boundary, body, body_len = _multipart_file(
+        pdf_path, [], file_field="files", boundary="----kcidots%d" % int(_t.time() * 1000))
+    try:
+        def upload():
+            body.seek(0)
+            return http("/gradio_api/upload", body,
+                        {"Content-Type": "multipart/form-data; boundary=" + boundary,
+                         "Content-Length": str(body_len)})
+        upath = _net_retry("dots 上传", upload, tries=3, pause=3.0)[0]
+    finally:
+        body.close()
     fv = {"path": upath, "orig_name": os.path.basename(pdf_path), "meta": {"_type": "gradio.FileData"}}  # 官方 client 的序列化形态
     log("   dots 已上传: %s" % upath)
 
@@ -794,7 +832,10 @@ def fetch_mineru_api(pdf_path, out_dir):
     from urllib.parse import urlparse
     pu = urlparse(furl)
     conn = http.client.HTTPSConnection(pu.netloc, context=ctx, timeout=600)
-    conn.request("PUT", pu.path + "?" + pu.query, body=io.open(pdf_path, "rb").read(), headers={})
+    with io.open(pdf_path, "rb") as fh:
+        # 签名按空头部算: 显式给 Content-Length, 否则文件对象会被改成 chunked 上传。
+        conn.request("PUT", pu.path + "?" + pu.query, body=fh,
+                     headers={"Content-Length": str(os.fstat(fh.fileno()).st_size)})
     resp = conn.getresponse(); resp.read(); conn.close()
     if resp.status not in (200, 201):
         raise RuntimeError("OSS 上传失败 HTTP %d" % resp.status)

@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import tempfile
+import uuid
 
 from metapy import abstract_doc, front, issue_doc, langid
 from metapy.common import load_audit, save_audit
@@ -71,19 +72,26 @@ def publish_active(doc, source_root, layout_root, meta):
 
     audit_source = os.path.join(layout_root, doc, "metadata_audit.json")
     audit_dest = os.path.join(active_dir, "metadata_audit.json")
+    meta_dest = os.path.join(active_dir, "metadata.json")
     if not os.path.isfile(audit_source):
         raise FileNotFoundError("layoutx 审计产物缺失: %s" % doc)
     with open(audit_source, "rb") as fh:
-        audit = fh.read()
-    json.loads(audit)
-    _replace_bytes(audit_dest, audit)
+        audit = json.loads(fh.read())
+    # 两份产物打同一个代次戳: 进程若在两次 os.replace 之间被杀, load_audit()
+    # 据此拒绝"新审计 + 旧题录"的混读, 而不是把拼不上的诊断当真值返回。
+    gen = uuid.uuid4().hex
+    new_meta = json.dumps(dict(meta, metadata_engine="layoutx", publish_id=gen),
+                          ensure_ascii=False, indent=1).encode("utf-8")
+    new_audit = json.dumps(dict(audit, publish_id=gen),
+                           ensure_ascii=False, indent=1).encode("utf-8")
+    _replace_bytes(meta_dest, new_meta)
     try:
-        _write(active_dir, dict(meta, metadata_engine="layoutx"))
+        _replace_bytes(audit_dest, new_audit)
     except BaseException:
-        if "metadata_audit.json" in originals:
-            _replace_bytes(audit_dest, originals["metadata_audit.json"])
+        if "metadata.json" in originals:
+            _replace_bytes(meta_dest, originals["metadata.json"])
         else:
-            os.unlink(audit_dest)
+            os.unlink(meta_dest)
         raise
 
 
@@ -242,7 +250,7 @@ def _recover_scalar_fields(doc, work_root, work_dir, baseline, fields, parser):
     recovered = []
     for field in missing:
         value = parsed.get(field) or {}
-        if value.get("value") and (value.get("confidence") or {}).get("source") != "sibling_issue":
+        if value.get("value"):
             meta[field] = value
             recovered.append(field)
     _write(work_dir, meta)
@@ -319,7 +327,7 @@ def _apply_source_review(meta, source_dir, work_dir):
     save_audit(work_dir, audit)
 
 
-def complete_metadata(doc, out_root, layout_meta, source_root, *, issue_root=None):
+def complete_metadata(doc, out_root, layout_meta, source_root, *, workbench=False):
     """在独立输出根中计算完整字段，工作台链路启用有来源的补充证据。"""
     dest_dir = os.path.join(out_root, doc)
     with tempfile.TemporaryDirectory(prefix="layoutx_extended_") as work_root:
@@ -328,18 +336,18 @@ def complete_metadata(doc, out_root, layout_meta, source_root, *, issue_root=Non
         source_dir = os.path.join(source_root, doc)
         _link_inputs(source_dir, work_dir)
         _write(work_dir, _base_metadata(doc, layout_meta))
-        baseline = read_baseline(source_dir) if issue_root is not None else {}
-        if issue_root is not None:
+        baseline = read_baseline(source_dir) if workbench else {}
+        if workbench:
             layout_meta = _recover_front_fields(doc, work_root, work_dir, layout_meta, baseline)
             _write(work_dir, _base_metadata(doc, layout_meta))
 
         # 文献区与页底脚注区由 layoutx 定位；摘要和刊源使用本轮六字段做边界判断。
         references.extract_footnotes(doc, work_root)
         references.extract_references(doc, work_root)
-        if issue_root is not None:
+        if workbench:
             _recover_references(doc, work_root, work_dir, baseline)
         abstracts.extract_abstracts(doc, work_root)
-        if issue_root is not None:
+        if workbench:
             _recover_scalar_fields(doc, work_root, work_dir, baseline,
                                    ("abstract", "abstract_en"), abstract_doc)
         after_abstracts = _read(work_dir)
@@ -347,15 +355,12 @@ def complete_metadata(doc, out_root, layout_meta, source_root, *, issue_root=Non
         for field in ("keywords", "keywords_en"):
             if not layout_meta.get(field) and after_abstracts.get(field):
                 layout_meta[field] = after_abstracts[field]
-        if issue_root is None:
-            masthead_result = masthead.extract_masthead(doc, work_root)
-        else:
-            masthead_result = masthead.extract_masthead(doc, work_root, issue_root=issue_root)
+        masthead_result = masthead.extract_masthead(doc, work_root)
         if masthead_result:
             audit = load_audit(work_dir)
             audit["issue"] = masthead_result[1]
             save_audit(work_dir, audit)
-        if issue_root is not None:
+        if workbench:
             _recover_scalar_fields(doc, work_root, work_dir, baseline,
                                    ("journal", "journal_en", "year", "volume", "issue", "pages"), issue_doc)
 
@@ -364,7 +369,7 @@ def complete_metadata(doc, out_root, layout_meta, source_root, *, issue_root=Non
             merged[field] = layout_meta.get(field)
         for field in ("layout", "abstain", "abstain_reason"):
             merged[field] = layout_meta.get(field)
-        if issue_root is not None:
+        if workbench:
             carried = _fill_curated_fields(merged, baseline)
             if carried:
                 layout_meta.update({key: merged[key] for key in carried if key in LAYOUT_FIELDS})
@@ -380,7 +385,7 @@ def complete_metadata(doc, out_root, layout_meta, source_root, *, issue_root=Non
             merged[field] = layout_meta.get(field)
         for field in ("layout", "abstain", "abstain_reason"):
             merged[field] = layout_meta.get(field)
-        if issue_root is not None:
+        if workbench:
             _apply_source_review(merged, source_dir, work_dir)
         merged["generated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         audit = os.path.join(work_dir, "metadata_audit.json")

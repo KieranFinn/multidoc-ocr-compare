@@ -355,7 +355,8 @@ ABS_HEAD_KO = re.compile(u"^(요\\s*약|·?국문\\s*요약|국문\\s*요약|초
 
 ABS_INLINE_KO = re.compile(u"^(요\\s*약|국문\\s*요약|초\\s*록)\\s*[:：]")
 
-ABS_HEAD_EN = re.compile(r"^(<\s*)?(Abstract|ABSTRACT)(\s*>)?$|^\(Abstract\)$")
+ABS_HEAD_EN = re.compile(
+    r"^\s*(?:[■◆●○▪※]{0,2}\s*)?(?:<\s*)?(Abstract|ABSTRACT)(\s*>)?\s*$|^\(Abstract\)$")
 
 KW_LINE = re.compile(u"^(?:[■◆\\[【●○▪※]\\s*|\\*{1,2}\\s*)?\\*{0,2}\\s*"
                      u"(키\\s*워드|중심\\s*어|핵심\\s*어|주요\\s*어|주제\\s*어|"
@@ -502,12 +503,26 @@ def channel_lines(doc_dir):
 
 
 def load_audit(doc_dir):
-    """读诊断 sidecar(metadata_audit.json); 不存在返回 {}(旧产物/未跑 refs 时报告端容忍)。"""
+    """读诊断 sidecar(metadata_audit.json); 不存在返回 {}(旧产物/未跑 refs 时报告端容忍)。
+
+    layoutx 发布给 metadata/audit 打同一个 publish_id。两份文件替换之间被杀时
+    会出现"新审计 + 旧题录", 此时拒绝返回该审计, 避免评审工具把拼不上的依据当真值。
+    老产物没有戳, 或只有一份有戳, 都按兼容路径返回。
+    """
     fp = os.path.join(doc_dir, AUDIT_NAME)
-    if os.path.exists(fp):
-        with io.open(fp, encoding="utf-8") as fh:
-            return json.load(fh)
-    return {}
+    if not os.path.exists(fp):
+        return {}
+    with io.open(fp, encoding="utf-8") as fh:
+        audit = json.load(fh)
+    try:
+        with io.open(os.path.join(doc_dir, "metadata.json"), encoding="utf-8") as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return audit
+    mid, aid = meta.get("publish_id"), audit.get("publish_id")
+    if mid and aid and mid != aid:
+        return {}
+    return audit
 
 def save_audit(doc_dir, audit):
     """写诊断 sidecar(带 generated 时间戳)。"""

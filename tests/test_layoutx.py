@@ -25,6 +25,7 @@ import masthead
 import references
 import profile
 import signature
+import hybrid
 
 MANUAL_REVIEW_PATH = os.path.join(HERE, "manual_review.json")
 SOURCE_AUDIT_PATH = os.path.join(PIPE, "tests", "fixtures", "layoutx", "source_audit_results.json")
@@ -93,6 +94,135 @@ class UnitTests(unittest.TestCase):
             extract.strip_title("BRAF<sup>V600E</sup> Assay and O<sup>2</sup>max<sup>1)</sup>"),
             "BRAFV600E Assay and O2max",
         )
+
+    def test_title_strips_paired_emphasis_ending_in_digits(self):
+        self.assertEqual(
+            extract.strip_title("Reading *Kim Ji-yeong Lahir Tahun 1982* from Perspective of Feminist Translation"),
+            "Reading Kim Ji-yeong Lahir Tahun 1982 from Perspective of Feminist Translation",
+        )
+
+    def test_english_subtitle_uses_the_actual_title_page(self):
+        title = "Psychophysiological Effects of Ganhwa Seon Intensive Practice:"
+        subtitle = "Based on EEG Indices and the Korean Mindful Attention Awareness Scale (K-MAAS)"
+        with tempfile.TemporaryDirectory() as doc_dir:
+            unified = Path(doc_dir) / "unified"
+            unified.mkdir()
+            for page, blocks in ((1, ["An Unrelated English Article Title"]),
+                                 (3, [title, subtitle])):
+                rows = [{"uid": "u%d_%d" % (page, i), "type": "Section-header" if i == 0 else "Text",
+                         "box": [100, 200 + i * 60, 800, 240 + i * 60], "main_text": text}
+                        for i, text in enumerate(blocks)]
+                (unified / ("page_%d.json" % (page - 1))).write_text(
+                    json.dumps({"unified": rows}), encoding="utf-8")
+            self.assertEqual(title, extract.front._join_en_subtitle(title, doc_dir))
+            self.assertEqual(title + " " + subtitle,
+                             extract.front._join_en_subtitle(title, doc_dir, title_page=3))
+
+            (unified / "page_2.json").write_text(json.dumps({"unified": [{
+                "uid": "u3_0", "type": "Section-header", "box": [100, 200, 800, 240],
+                "main_text": title}]}), encoding="utf-8")
+            extended = title + " An Extension Found Only in a Channel"
+            (Path(doc_dir) / "merged.json").write_text(json.dumps({"page_data": [{
+                "page": 3, "channels": {"mineru": [{"text": extended}]}}]}), encoding="utf-8")
+            self.assertEqual(title, extract.front._join_en_subtitle(
+                title, doc_dir, title_page=3, toc_fallback=False))
+
+    def test_english_title_prefix_requires_channel_support(self):
+        current = "Confucian Ethics and the Shift from Control to Communal Harmony"
+        page = {"page": 9, "unified": [{
+            "uid": "u8_3", "type": "Section-header", "box": [90, 240, 590, 300],
+            "main_text": "Reimagining Military Cities\n" + current,
+        }]}
+        with mock.patch.object(extract, "english_channel_support", return_value=2):
+            text, unit = extract.english_title_prefix_candidate([page], current, "paper")
+            self.assertEqual("Reimagining Military Cities " + current, text)
+            self.assertEqual(9, unit["page"])
+        with mock.patch.object(extract, "english_channel_support", return_value=1):
+            self.assertIsNone(extract.english_title_prefix_candidate([page], current, "paper"))
+        page["unified"][0]["main_text"] = "군사적 질서에서 공동체적 조화로\n" + current
+        with mock.patch.object(extract, "english_channel_support", return_value=2):
+            self.assertIsNone(extract.english_title_prefix_candidate([page], current, "paper"))
+        page["unified"][0]["main_text"] = "KEYWORDS\n" + current
+        with mock.patch.object(extract, "english_channel_support", return_value=2):
+            self.assertIsNone(extract.english_title_prefix_candidate([page], current, "paper"))
+
+    def test_prefix_layout_matcher_is_fingerprint_based(self):
+        approved = ("header", 1, "multi", "roman", "normal", "tail", "none", "noissn", "2col")
+        other = ("header", 2, "single", "roman", "normal", "first", "none", "noissn", "1col")
+        self.assertTrue(extract._prefix_matcher({"fp": {"cluster_key": approved}}))
+        self.assertTrue(extract._prefix_matcher({"fp": {"cluster_key": other}}))
+        self.assertFalse(extract._prefix_matcher({"fp": {"cluster_key": ("other",)}}))
+        self.assertFalse(extract._prefix_matcher({}))
+
+    def test_hybrid_dispatch_prefers_specialized_and_supports_ab_disable(self):
+        rule = "test.title_en.specialized"
+        hybrid.register(rule, "title_en", lambda ctx: ctx["hit"], lambda ctx: "specialized")
+        try:
+            value, selected, attempts = hybrid.dispatch("title_en", {"hit": True}, lambda: "generic")
+            self.assertEqual(("specialized", rule), (value, selected))
+            self.assertIn(rule, attempts)
+            hybrid.configure([rule])
+            value, selected, attempts = hybrid.dispatch("title_en", {"hit": True}, lambda: "generic")
+            self.assertEqual(("generic", None), (value, selected))
+            self.assertNotIn(rule, attempts)
+        finally:
+            hybrid.unregister(rule)
+            hybrid.configure()
+
+    def test_hybrid_dispatch_falls_back_when_candidate_is_rejected(self):
+        rule = "test.title_en.rejected"
+        hybrid.register(rule, "title_en", lambda ctx: True, lambda ctx: None)
+        try:
+            value, selected, attempts = hybrid.dispatch("title_en", {}, lambda: "generic")
+            self.assertEqual(("generic", None), (value, selected))
+            self.assertIn(rule, attempts)
+        finally:
+            hybrid.unregister(rule)
+
+    def test_multiline_english_title_does_not_become_author(self):
+        title = "Reimagining Military Cities Confucian Ethics and the Shift from Control to Communal Harmony"
+        page = {"page": 9, "h": 1754, "w": 1241, "unified": [{
+            "uid": "u8_3", "type": "Section-header", "box": [90, 240, 590, 360],
+            "main_text": "Reimagining Military Cities\n"
+                         "Confucian Ethics and the Shift from Control to Communal Harmony\n"
+                         "Jung, Du-Ho | Gyeongsang National University",
+        }]}
+        evidence = extract.tail_byline_evidence([page], {"value": title})
+        self.assertEqual(["Jung, Du-Ho"], evidence["names"])
+        self.assertEqual("u8_3", evidence["title_uid"])
+
+    def test_title_line_break_is_not_a_byline(self):
+        title = "Architecture for Rapid Establishing Defense Cloud Deployment via Commercial Infrastructure"
+        self.assertEqual(title, extract.strip_english_byline(title, "paper"))
+
+    def test_english_title_support_ignores_emphasis_markup(self):
+        old = "Reading *Kim Ji-yeong Lahir Tahun 1982* from Perspective of Feminist Translation"
+        new = "Reading Kim Ji-yeong Lahir Tahun 1982 from Perspective of Feminist Translation"
+        with mock.patch.object(extract, "prior_metadata", return_value={"title_en": {"value": old}}), \
+                mock.patch.object(extract, "doc_channel_texts", return_value=[("dots", old), ("paddle", new)]):
+            self.assertEqual(new, extract.conservative_title_en("paper", new))
+
+    def test_format_equivalent_candidate_cannot_add_markup_noise(self):
+        old = "Comparison of Security Policies between the Trump and Biden Governments toward China"
+        with mock.patch.object(extract, "prior_metadata", return_value={"title_en": {"value": old}}):
+            for new in (old + " $ ^{*} $", old + "-"):
+                with self.subTest(new=new):
+                    self.assertEqual(old, extract.conservative_title_en("paper", new))
+
+    def test_abstract_fallback_accepts_only_a_title_shaped_replacement(self):
+        old = "This study " + "examines the evidence and its implications. " * 12
+        title = "A Study on Scent Marketing Experiences of Performing Arts Audiences"
+        reference = "Lonely: A Study of Youth. International Journal of Research 19(21), 13805."
+        with mock.patch.object(extract, "prior_metadata", return_value={"title_en": {"value": old}}):
+            self.assertEqual(title, extract.conservative_title_en("paper", title))
+            self.assertEqual(old, extract.conservative_title_en("paper", reference))
+
+    def test_unmarked_capitalized_tail_is_not_assumed_to_be_a_byline(self):
+        title = "A Study of Narrative Methods in Modern Korean Literature Shin Seung Bok"
+        self.assertEqual(title, extract.strip_english_byline(title, "paper"))
+        marked = "A Study of Narrative Methods in Modern Korean Literature Kim, Ji-Hoon · Park, Seo-Yeon (Yonsei University)"
+        self.assertEqual("A Study of Narrative Methods in Modern Korean Literature",
+                         extract.strip_english_byline(marked, "paper"))
 
     def test_body_phrase_with_context_in_parentheses_is_not_an_affiliation(self):
         self.assertFalse(extract.looks_affil("철학(교사 요인), 그리고 피드백을 바라보는 관점과"))
@@ -787,6 +917,21 @@ class ExtendedMetadataTests(unittest.TestCase):
                 fields, "sample", {0: {"h": 1000, "unified": []}}, [0], {}, set())
         self.assertIsNone(evidence)
         self.assertEqual("Journal of North Korea Studies", fields["journal"]["value"])
+
+    def test_primary_printed_journal_requires_corroboration_to_remove_glued_article_type(self):
+        front = [0, 120, 500, 140]
+        name = "Pediatr Emerg Med J"
+        citation = name + " 2025;12(2):78-82"
+        for clean_channels in (1, 2):
+            rows = [(channel, "Page-header", front, citation)
+                    for channel in ("dots", "paddle")[:clean_channels]]
+            rows.append(("mineru", "Page-header", front, "Case report" + citation))
+            fields = {"journal": {"value": "Case report" + name, "uid": "u1"}}
+            with mock.patch.object(masthead, "channel_blocks", return_value={1: rows}):
+                evidence = masthead._prefer_primary_printed_journal(
+                    fields, "sample", {0: {"h": 1000, "unified": []}}, [0], {}, set())
+            self.assertEqual(name if clean_channels == 2 else "Case report" + name, fields["journal"]["value"])
+            self.assertEqual("nlm_rubric" if clean_channels == 2 else None, evidence and evidence["cue"])
 
     def test_publication_rubric_does_not_win_running_journal(self):
         from metapy import issue

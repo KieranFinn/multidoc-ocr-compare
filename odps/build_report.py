@@ -1,6 +1,8 @@
 import argparse
+import base64
 from collections import Counter, defaultdict
 from pathlib import Path
+import gzip
 import html
 import json
 import re
@@ -654,7 +656,8 @@ def compare(field, local, odps, meta, odps_year=None):
     elif field == "journal" and (journal_repeat_is_format(lv, ov) or journal_dot_is_format(lv, ov)):
         status = "format"
     elif field == "journal" and (alias_row := journal_alias(
-            lv, ov, display(odps_year) or display(field_value(meta, "year")))):
+            lv, ov, display(odps_year) or display(field_value(meta, "year")),
+            local_volume=numeric(display(field_value(meta, "volume")), "volume"))):
         # JX-03: 注册证据齐全的同刊异名单列; 原值不改, 形态仍记 text。
         status, shape = "alias", "text"
     else:
@@ -678,6 +681,8 @@ def compare(field, local, odps, meta, odps_year=None):
                       eissn=alias_row.get("eissn", ""), doiPrefix=alias_row.get("doi_prefix", ""),
                       years=list(alias_row.get("years", ())), cross=alias_row.get("cross", 0),
                       evidence=alias_row["evidence"])
+        if "volumes" in alias_row:
+            detail["matchedVolume"] = display(field_value(meta, "volume"))
         return [status, shape, flags, lv, ov, None, detail]
     return [status, shape, flags, lv, ov, None]
 
@@ -757,6 +762,7 @@ def build(book, output, roots, main_map):
     lookup, references, workspace_arts = load_odps(book, roots)
     legacy = load_json(main_map) if main_map else {}
     records, gaps, coverage = [], [], []
+    viewers = {}
     inventory = {"local": {ws: {} for ws in roots}, "ODPS": {ws: {} for ws in roots}}
     overall_odps = {}
     for row in lookup.values():
@@ -764,7 +770,8 @@ def build(book, output, roots, main_map):
     inventory["ODPS"]["all"] = overall_odps
     used_art_by_workspace = defaultdict(set)
     for ws, root in roots.items():
-        local = {p.parent.name: p for p in local_metadata_root(root).glob("*/metadata.json")}
+        local = {p.parent.name: p for p in local_metadata_root(root).glob("*/metadata.json")
+                 if not p.parent.name.startswith("demo_")}
         active = set(local)
         counts, stamps = Counter(), []
         for art in workspace_arts[ws]:
@@ -792,6 +799,9 @@ def build(book, output, roots, main_map):
             records.append([ws, doc, art, title or display(row["a_title"]), basis, generated, matches,
                             [display(local_data["title_en"]), display(odps_data["title_en"]),
                              display(row["a_title"])]])
+            viewer = local_metadata_root(root) / doc / "viewer_compare.html"
+            if viewer.is_file():
+                viewers[ws + "/" + doc] = viewer.as_uri()
             counts["matched"] += 1
         for doc, arts in references[ws].items():
             if doc not in local and not (arts & used_art_by_workspace[ws]):
@@ -821,9 +831,10 @@ def build(book, output, roots, main_map):
     payload = dict(fields=fields, states=STATES, shapes=SHAPES, flags=LANGUAGE_FLAGS,
                    inventory=inventory, inventoryUse=inventory_use,
                    gapStates=GAPS, workspaces=list(roots), coverage=coverage, odpsTotal=len(lookup),
-                   records=records, gaps=gaps)
+                   records=records, gaps=gaps, viewers=viewers)
     serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("<", r"\u003c")
-    rendered = Path(__file__).with_name("report.html").read_text(encoding="utf-8").replace("<!-- KCI_DATA -->", serialized)
+    packed = base64.b64encode(gzip.compress(serialized.encode("utf-8"), compresslevel=6)).decode("ascii")
+    rendered = Path(__file__).with_name("report.html").read_text(encoding="utf-8").replace("<!-- KCI_DATA -->", packed)
     output.parent.mkdir(parents=True, exist_ok=True)
     temp = output.with_name("." + output.name + ".tmp")
     try:

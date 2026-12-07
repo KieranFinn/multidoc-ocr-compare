@@ -11,7 +11,7 @@
   定位: 折叠匹配只是入场测试; 产出一律为原文切片(裸 in 可验);
         位置 = 全文枚举(跨块给 segments, 主块取重叠大者);
         右向字面外延(版本号/括号课题号)打 extended;
-  出口: 产物 ner_lite.json + 审计 ner_lite_audit.json + _audit.html;
+  出口: 产物 ner_lite.json + 审计 ner_lite_audit.json; 最终 metadata.json 同步 records 到 entities;
         批注闭合词典 GLOSSARY + lint(非法立即拒, 纪律对自己元数据执行);
         失败不覆盖: 全批次网络错误且零产出时保留上次有效产物(审计照落并标 kept_previous_product)。
 
@@ -21,7 +21,6 @@
 """
 import datetime
 import glob
-import html
 import io
 import json
 import os
@@ -544,29 +543,10 @@ def write_outputs(doc, product, audit, dst=None):
             json.dumps(product, ensure_ascii=False, indent=1))
     io.open(os.path.join(d, "ner_lite_audit.json"), "w", encoding="utf-8").write(
         json.dumps(audit, ensure_ascii=False, indent=1))
-    io.open(os.path.join(d, "_audit.html"), "w", encoding="utf-8").write(render_html(audit))
+    stale_html = os.path.join(d, "_audit.html")
+    if os.path.isfile(stale_html):
+        os.remove(stale_html)
     return d
-
-
-def render_html(audit):
-    c = audit["counts"]
-    rows_n = "".join(
-        "<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-            i, html.escape(str(n.get("kind") or "-")),
-            html.escape(str(n.get("name") or n.get("raw") or "-"))[:80],
-            n["verdict"], n.get("drop_reason") or "-",
-            html.escape(str(n.get("batch") or "-")))
-        for i, n in enumerate(audit["nominations"]))
-    return (u"""<!doctype html><meta charset="utf-8"><title>ner_lite audit %s</title>
-<style>body{font-family:sans-serif;font-size:13px}table{border-collapse:collapse;margin:8px 0}
-td,th{border:1px solid #999;padding:2px 6px}th{background:#eee}
-.admit{color:#060}td.drop{color:#a00}</style>
-<h3>ner_lite 审计 · %s · %s</h3><div>计数: %s</div>
-<h4>提名(%d)</h4><table><tr><th>#</th><th>kind</th><th>name/raw</th><th>verdict</th><th>reason</th><th>batch</th></tr>%s</table>
-<p>产物与逐条位置见 ner_lite.json; 本页=裁决留痕(含被丢弃提名与模型原话)。</p>""" % (
-        audit["doc"], audit["doc"], audit.get("model") or "-",
-        html.escape(json.dumps(c, ensure_ascii=False)),
-        len(audit["nominations"]), rows_n))
 
 
 # ---------- mock 自检 ----------
@@ -729,6 +709,8 @@ def main(argv):
     for doc in docs:
         product, audit = run_doc(doc, model)
         d = write_outputs(doc, product, audit)
+        import final_output
+        final_output.sync_metadata(doc, OUT)
         print("%s -> %s  %s" % (doc, d, json.dumps(audit["counts"], ensure_ascii=False)))
     return 0
 

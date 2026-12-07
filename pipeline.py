@@ -27,7 +27,6 @@ _TEX_SYM = _viewer._TEX_SYM
 _TEX_ONE = _viewer._TEX_ONE
 _TEX_FRAC = _viewer._TEX_FRAC
 _TEX_BIG = _viewer._TEX_BIG
-VIEWER_TMPL = _viewer.VIEWER_TMPL
 _TAB_BAD = _viewer._TAB_BAD
 _TAB_ON = _viewer._TAB_ON
 _BLK_TAG_OK = _viewer._BLK_TAG_OK
@@ -81,7 +80,6 @@ _cmp_preview = _viewer._cmp_preview
 _cmp_group_masks = _viewer._cmp_group_masks
 _tag = _viewer._tag
 _blk_text = _viewer._blk_text
-build_viewer = _viewer.build_viewer
 _dice_verdict = _viewer._dice_verdict
 _token_diff = _viewer._token_diff
 _char_diff = _viewer._char_diff
@@ -118,24 +116,31 @@ def _load_fresh_unified(udir, t0):
     return upages, True
 
 
-def _cached_channel_dir(out, ch):
+def _channel_cache_ready(cached, ch, n_pages=None):
+    """缓存是否可用。dots/paddle 不能只看 page_0.json: 半截缓存会被当命中,
+    下游页数守卫再把它整路判失败, 明明可以重取却留一个空渠道。
+    n_pages 由本轮页图给出; 调用方拿不到页数时(None)保持旧判据。
+    """
+    if ch == "mineru":
+        return any(x.endswith("_content_list_v2.json") for _, _, fs in os.walk(cached) for x in fs)
+    if not os.path.isfile(os.path.join(cached, "page_0.json")):
+        return False
+    if n_pages:
+        return all(os.path.isfile(os.path.join(cached, "page_%d.json" % p)) for p in range(n_pages))
+    return True
+
+
+def _cached_channel_dir(out, ch, n_pages=None):
     """只查缓存(不调 API), 命中返回缓存目录, 否则 None。
 
-    与 fetch_channels 内 _resolve_* 的缓存判据逐字一致:
-      mineru: raw/mineru_api 下存在 *_content_list_v2.json
-      dots/paddle: raw/<ch>_api/page_0.json
     抽出来是为了在抢 ocr_api 名额**之前**先做一遍预检——缓存命中不该排队。
+    判据与 fetch_channels 内 _resolve_* 共用 _channel_cache_ready, 不再各写一份。
     """
     cached = os.path.join(out, "raw", ch + "_api")
-    if ch == "mineru":
-        if any(x.endswith("_content_list_v2.json") for _, _, fs in os.walk(cached) for x in fs):
-            return cached
-    elif os.path.exists(os.path.join(cached, "page_0.json")):
-        return cached
-    return None
+    return cached if _channel_cache_ready(cached, ch, n_pages) else None
 
 
-def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None):
+def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n_pages=None):
     """② 渠道获取(独立可跑, stages.py 与 main 共用一份实现)。
 
     返回 (chans, SRC_KIND)。chans_in 里已给的渠道(命令行/inbox 指定)原样保留不再获取;
@@ -165,7 +170,7 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None):
     for ch in ("mineru", "dots", "paddle"):
         if chans.get(ch):
             continue
-        hit = _cached_channel_dir(out, ch)
+        hit = _cached_channel_dir(out, ch, n_pages)
         if hit:
             chans[ch] = hit
             SRC_KIND[ch] = "API缓存"
@@ -203,7 +208,7 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None):
         if not (CFG.get("dots_api") or {}).get("enabled", True):
             return None
         cached = os.path.join(out, "raw", "dots_api")
-        if os.path.exists(os.path.join(cached, "page_0.json")):
+        if _channel_cache_ready(cached, "dots", n_pages):
             log_("② 渠道[dots] 复用缓存: %s" % cached)   # 复用已有 API 结果; 强制重跑请删除 raw\dots_api
             SRC_KIND["dots"] = "API缓存"
             return cached
@@ -220,7 +225,7 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None):
         if not (CFG.get("paddle_api") or {}).get("enabled", True):
             return None
         cached = os.path.join(out, "raw", "paddle_api")
-        if os.path.exists(os.path.join(cached, "page_0.json")):
+        if _channel_cache_ready(cached, "paddle", n_pages):
             log_("② 渠道[paddle] 复用缓存: %s" % cached)  # 复用已有 API 结果, 省配额; 强制重跑请删除 raw\paddle_api
             SRC_KIND["paddle"] = "API缓存"
             return cached
@@ -256,38 +261,14 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None):
     return chans, SRC_KIND
 
 
-def write_index(doc, out, report, cmp_fp, sizes, pdf_name):
-    """⑤ 结果总览 index.html(独立可跑: 数据来自 report, 由调用方给)。
-
-    report 每行 = (渠道标题, 状态, 块数, 韩文字符, U+FFFD, 查看器, 保留源文件数)。
-    """
-    rows = "\n".join(
-        "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % r
-        for r in report)
-    cmp_cell = '<td><a href="viewer_compare.html">1:3 对照</a></td>' if os.path.exists(cmp_fp) else "<td>-</td>"
-    rows = rows.replace("</tr>", cmp_cell + "</tr>")
-    idx = """<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8"><title>%s 三渠道对比</title>
-<style>body{font-family:"Microsoft YaHei";max-width:1080px;margin:40px auto;background:#f4f5f7;padding:0 16px}
-h1{font-size:20px}table{border-collapse:collapse;background:#fff;width:100%%}td,th{border:1px solid #e5e7eb;padding:8px 12px;font-size:14px}
-th{background:#eef2ff}a{color:#2563eb}</style></head><body>
-<h1>%s — 三渠道解析对比</h1><p>生成时间: %s ｜ 页数: %d ｜ 原文件: %s ｜ 各渠道源文件(md/json)保留在 raw\\ 子目录</p>
-<table><tr><th>渠道</th><th>状态</th><th>块数</th><th>韩文字符</th><th>U+FFFD</th><th>查看器</th><th>保留源文件数</th>%s</tr>%s</table>
-<p>查看器内悬停/点击区块，左右两栏同步高亮；md 模式渠道无块级联动。<a href="viewer_compare.html">→ 打开 1:3 对照查看器</a></p>
-</body></html>""" % (doc, doc, datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), len(sizes), pdf_name,
-                     "<th>三合一</th>" if os.path.exists(cmp_fp) else "", rows)
-    with io.open(os.path.join(out, "index.html"), "w", encoding="utf-8") as fh:
-        fh.write(idx)
-    return os.path.join(out, "index.html")
-
-
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("pdf")
     ap.add_argument("--mineru"); ap.add_argument("--dots"); ap.add_argument("--paddle")
     ap.add_argument("--out")
     ap.add_argument("--channels", help="备用配置路径: 覆盖模块级 CFG(离线 demo/CI 用, 不叠加 local 与环境变量)")
-    ap.add_argument("--no-unify", action="store_true", help="不跑归一化层(unify.py), 只出单渠道+1:3 对照")
-    ap.add_argument("--no-merge", action="store_true", help=r"不出跨渠道合并产物 merged\page_N.json / merged.json / merged.md")
+    ap.add_argument("--no-unify", action="store_true", help="不跑归一化层(unify.py), 只出 1:3 对照")
+    ap.add_argument("--no-merge", action="store_true", help=r"不出跨渠道合并产物 merged\page_N.json / merged.json")
     a = ap.parse_args(argv)
     global CFG
     _io.CFG_FP = CFG_FP
@@ -315,7 +296,7 @@ def _run(a):
     workspace_root = os.path.dirname(os.path.dirname(os.path.abspath(out)))
     chans, SRC_KIND = fetch_channels(doc, a.pdf, out,
                                      {"mineru": a.mineru, "dots": a.dots, "paddle": a.paddle},
-                                     workspace_root=workspace_root)
+                                     workspace_root=workspace_root, n_pages=len(sizes))
 
     jobs = [
         ("mineru", "MinerU（云端 API·非OCR）", lambda s: adapt_mineru(s, sizes, mineru_calib_key(s),
@@ -331,7 +312,7 @@ def _run(a):
         if not src or not os.path.exists(src):
             log("渠道[%s] 无输入，跳过" % key)
             per_ch[key] = None
-            report.append((title, "未提供", 0, 0, 0, "-", 0)); continue
+            report.append((title, "未提供", 0, 0, 0, 0)); continue
         log("③ 处理渠道[%s]: %s" % (key, src))
         try:
             nraw = preserve_raw(src, os.path.join(out, "raw", key))
@@ -346,41 +327,30 @@ def _run(a):
             res = fn(src)
             per_ch[key] = res
             if res is None:
-                report.append((title, "适配失败", 0, 0, 0, "-", nraw)); continue
+                report.append((title, "适配失败", 0, 0, 0, nraw)); continue
             if isinstance(res, str):  # md 模式
                 hang = len(re.findall(r"[\uac00-\ud7a3]", res))
-                report.append((title, "OK(md无块级)", 0, hang, res.count("\ufffd"), "viewer_%s.html" % key, nraw))
+                report.append((title, "OK(md无块级)", 0, hang, res.count("\ufffd"), nraw))
             elif len(res) != len(sizes):  # 页数守卫: 防串文档的二次保险
                 log("渠道[%s] 页数不匹配(渠道%d页 vs 文档%d页), 疑似其他文档产物, 跳过" % (key, len(res), len(sizes)))
                 per_ch[key] = None
-                report.append((title, "页数不匹配(%d≠%d)" % (len(res), len(sizes)), 0, 0, 0, "-", nraw)); continue
+                report.append((title, "页数不匹配(%d≠%d)" % (len(res), len(sizes)), 0, 0, 0, nraw)); continue
             else:
                 alltext = "".join(b.get("text", "") for lst in res.values() for b in lst)
                 hang = len(re.findall(r"[\uac00-\ud7a3]", alltext))
                 fffd = alltext.count("\ufffd")
                 nblk = sum(len(v) for v in res.values())
-                report.append((title, "OK", nblk, hang, fffd, "viewer_%s.html" % key, nraw))
+                report.append((title, "OK", nblk, hang, fffd, nraw))
         except Exception as e:
             log("渠道[%s] 处理失败: %s" % (key, e))
             per_ch[key] = None
-            report.append((title, "失败: %s" % e, 0, 0, 0, "-", 0))
+            report.append((title, "失败: %s" % e, 0, 0, 0, 0))
     # 跨页并入检测依赖跨渠道证据(页首空块 + 另家同区域文本 + 上页页尾悬置/文本被吞), 须全渠道适配完统一标记
     mark_crosspage_merge(per_ch, sizes)
-    # 第二遍: 建单渠道查看器(此时 xmerge 标记已就位)
-    for key, title, fn in jobs:
-        vw = os.path.join(out, "viewer_%s.html" % key)
-        src = chans.get(key)
-        res = per_ch.get(key)
-        if res is None:
-            if os.path.exists(vw): os.remove(vw)  # 清掉旧文档的残留查看器
-            continue
-        if isinstance(res, str):
-            build_viewer(vw, "%s ｜ %s" % (doc, title), sizes, md_text=res)
-        else:
-            build_viewer(vw, "%s ｜ %s" % (doc, title), sizes, per_page=res,
-                          calib_note=("%s -> %s" % (key, mineru_calib_key(src))) if key == "mineru" else None,
-                          # img 前缀: out 内源(_api 缓存)=basename(src); out 外来源(inbox 等)=归档目录 raw/<ch>(preserve_raw 归仓位)
-                          img_prefix=_out_rel(src, out) or ("raw/%s/" % key))
+    for key, _title, _fn in jobs:
+        stale_viewer = os.path.join(out, "viewer_%s.html" % key)
+        if os.path.isfile(stale_viewer):
+            os.remove(stale_viewer)
 
     cmp_fp = os.path.join(out, "viewer_compare.html")
     unified_driven = False
@@ -393,7 +363,7 @@ def _run(a):
                 import merge_out
                 info = merge_out.merge_doc(doc, out, sizes=sizes, in_memory=per_ch)
                 merged_this_run = True
-                log("④ 合并产物: merged\\page_N.json x%d + merged.json + merged.md (%d 块)" % (info["pages"], info["blocks"]))
+                log("④ 合并产物: merged\\page_N.json x%d + merged.json (%d 块)" % (info["pages"], info["blocks"]))
             except Exception as e:
                 log("④ 合并产物失败(不阻断查看器): %s" % e)
         # 归一化层必须本轮重算；失败/--no-unify 时保留旧数据，但不把旧数据用于本次查看器。
@@ -455,6 +425,8 @@ def _run(a):
                     echo=lambda s: log(u"  ner_lite| %s" % s), out_root=_out_root)
             from workspaces import entity_output
             _nl.write_outputs(doc, _product, _audit, dst=entity_output(_out_root))
+            import final_output
+            final_output.sync_metadata(doc, _out_root)
             log(u"⑥ ner_lite: 提名 %d 准入 %d 记录 %d" % (
                 _audit["counts"]["nominations"], _audit["counts"]["admitted"],
                 _audit["counts"]["records"]))
@@ -488,10 +460,12 @@ def _run(a):
         except Exception:
             pass
 
-    write_index(doc, out, report, cmp_fp, sizes, os.path.basename(a.pdf))
+    stale_index = os.path.join(out, "index.html")
+    if os.path.isfile(stale_index):
+        os.remove(stale_index)
     log("⑤ 完成 ->", out)
     log("   _elapsed_ms=%d" % (int(time.time() * 1000) - _start_ms))  # 工作台据此判定成功(不看旧 index 的 mtime)
-    for r in report: log("   %s | %s | 块 %s | 韩文 %s | FFFD %s | 源文件 %s" % (r[0], r[1], r[2], r[3], r[4], r[6]))
+    for r in report: log("   %s | %s | 块 %s | 韩文 %s | FFFD %s | 源文件 %s" % (r[0], r[1], r[2], r[3], r[4], r[5]))
 
 
 

@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
 """摘要的 layout 候选：显式头位置、同栏收集、关键词/新节边界。"""
+import difflib
 import io
 import json
 import os
 import re
+import unicodedata
 
 from metapy import langid
 from metapy.abs import (ABS_HEAD_EN, ABS_HEAD_KO, ABS_INLINE_KO, ABSTRACT_START,
-                        KW_LINE, _ABS_ANY, _ABS_BOLD_KO, _ABS_BRACKET_KO,
-                        _ABS_PLAIN_KO, _ABS_STOP, _collect_abstract, _english_lead_line,
-                        _latin_abs_res)
+                         KW_LINE, _ABS_ANY, _ABS_BOLD_KO, _ABS_BRACKET_KO,
+                         _ABS_PLAIN_KO, _ABS_STOP, _collect_abstract, _english_lead_line,
+                         _fold, _latin_abs_res)
 from metapy.common import (KW_LINE as COMMON_KW_LINE, _col_of_b, _gdice, _hangul_ratio, channel_blocks, channel_lines,
                            _page_col_boundary, is_abs_boundary, read_unified)
 
@@ -46,6 +48,21 @@ def _head_marked_korean(pdata):
     return None
 
 
+# 摘要头词表只在 _ABS_ANY 一处维护。这里不再另写一份头列表: 凡 _ABS_ANY 认识
+# 的韩文头(국문초록/국문요약/한글요약/요약/초록, 含装饰符与冒号变体)都走韩摘分支,
+# 英文 Abstract/Summary 留给英摘分支。
+_KO_HEAD_DECOR = re.compile(r"^[\\s*#■◆●○▪※<(【〈\\[]+|[\\s>）】〉\\]:：.]+$")
+
+
+def _korean_inline_body(line):
+    """行首是韩文摘要头时返回头后正文, 否则 None; 头词表取自 _ABS_ANY。"""
+    m = _ABS_ANY.match(line or "")
+    if not m or m.start(1) <= 0:
+        return None
+    head = _KO_HEAD_DECOR.sub("", (line or "")[:m.start(1)])
+    return m.group(1).strip() if re.search(u"[가-힣]", head) else None
+
+
 def _inline_korean(pdata):
     for u in pdata[0]["unified"]:
         if u.get("cross_page", {}).get("role") or u["type"] in ("Page-header", "Page-footer", "Page-number"):
@@ -53,48 +70,56 @@ def _inline_korean(pdata):
         lines = (u.get("main_text") or "").splitlines()
         for i, line in enumerate(lines):
             s = line.strip()
+            cands = []
             for kind, pat in (("inline", ABS_INLINE_KO), ("bold", _ABS_BOLD_KO),
                               ("bracket", _ABS_BRACKET_KO), ("plain", _ABS_PLAIN_KO)):
                 if pat.match(s) and (kind == "inline" or len(pat.sub("", s).strip()) >= 10):
                     rest = pat.sub("", s).strip()
                     if kind == "inline" and ":" in s:
                         rest = re.split(r"[:：]", s, maxsplit=1)[-1].strip()
-                    body = [rest] if rest else []
-                    for nxt in lines[i + 1:]:
-                        if is_abs_boundary(nxt.strip()) or _ABS_ANY.match(nxt.strip()):
-                            break
-                        body.append(nxt.strip())
-                    # 续段常落在独立 Text 块: 同页、头块下方、同栏、韩文主导,
-                    # 关键词行/新节头即止; 相邻正文与参考文献块不得并入。
-                    boundary0 = _page_col_boundary(pdata[0])
-                    head_col = _col_of_b(u, boundary0, pdata[0]["w"])
-                    for v in sorted(pdata[0]["unified"], key=lambda x: (x["box"][1], x["box"][0])):
-                        if v["uid"] == u["uid"] or v["box"][1] <= u["box"][3] - 2:
-                            continue
-                        # 只接紧邻头块的续段; 远处的正文/参考文献块不并。
-                        if v["box"][1] > u["box"][3] + 60:
-                            break
-                        if v.get("cross_page", {}).get("role") or v["type"] in (
-                                "Page-header", "Page-footer", "Page-number", "Footnote"):
-                            continue
-                        if v["type"] == "Section-header":
-                            break
-                        lines_v = [x.strip() for x in (v.get("main_text") or "").splitlines() if x.strip()]
-                        # 关键词/投稿日期先于栏判据: 跨栏的关键词块同样是摘要尾界。
-                        if any(is_abs_boundary(s) or _ABS_ANY.match(s) or _ABS_STOP.match(s)
-                               for s in lines_v):
-                            break
-                        if not _same_abstract_column(v, (u["box"][0], u["box"][2]),
-                                                     boundary0, pdata[0]["w"], head_col):
-                            continue
-                        for s in lines_v:
-                            if re.search(u"[가-힣]", s):
-                                body.append(s)
-                    text = "\n".join(x for x in body if x).strip()
-                    if text:
-                        return {"value": text, "page": 1, "box": u["box"],
-                                "confidence": {"level": "mid", "source": "layoutx_inline",
-                                               "uid_head": u["uid"]}}
+                    cands.append((kind, rest))
+            ko_body = _korean_inline_body(s)
+            if ko_body is not None:
+                cands.append(("head_ko", ko_body))
+            for kind, rest in cands:
+                body = [rest] if rest else []
+                for nxt in lines[i + 1:]:
+                    if is_abs_boundary(nxt.strip()) or _ABS_ANY.match(nxt.strip()):
+                        break
+                    body.append(nxt.strip())
+                # 续段常落在独立 Text 块: 同页、头块下方、同栏、韩文主导,
+                # 关键词行/新节头即止; 相邻正文与参考文献块不得并入。
+                boundary0 = _page_col_boundary(pdata[0])
+                head_col = _col_of_b(u, boundary0, pdata[0]["w"])
+                for v in sorted(pdata[0]["unified"], key=lambda x: (x["box"][1], x["box"][0])):
+                    if v["uid"] == u["uid"] or v["box"][1] <= u["box"][3] - 2:
+                        continue
+                    # 只接紧邻头块的续段; 远处的正文/参考文献块不并。
+                    if v["box"][1] > u["box"][3] + 60:
+                        break
+                    if v.get("cross_page", {}).get("role") or v["type"] in (
+                            "Page-header", "Page-footer", "Page-number", "Footnote"):
+                        continue
+                    if v["type"] == "Section-header":
+                        break
+                    lines_v = [x.strip() for x in (v.get("main_text") or "").splitlines() if x.strip()]
+                    # 关键词/投稿日期先于栏判据: 跨栏的关键词块同样是摘要尾界。
+                    if any(is_abs_boundary(s) or _ABS_ANY.match(s) or _ABS_STOP.match(s)
+                           for s in lines_v):
+                        break
+                    if not _same_abstract_column(v, (u["box"][0], u["box"][2]),
+                                                 boundary0, pdata[0]["w"], head_col):
+                        continue
+                    for s in lines_v:
+                        if re.search(u"[가-힣]", s):
+                            body.append(s)
+                text = "\n".join(x for x in body if x).strip()
+                if kind == "head_ko" and (len(text) < 60 or not re.search(u"[가-힣]", text)):
+                    continue  # 韩文头后必须确有成段韩文正文, 防止短标签/引文误命中
+                if text:
+                    return {"value": text, "page": 1, "box": u["box"],
+                            "confidence": {"level": "mid", "source": "layoutx_inline",
+                                           "uid_head": u["uid"]}}
     return None
 
 
@@ -522,6 +547,12 @@ def _english_without_header(pdata, pages):
                             continue
                         if u["type"] == "Section-header" and started:
                             break  # 下一节标题即摘要段落边界
+                        if started and lines:
+                            def _dup_key(s):
+                                return re.sub(r"[^0-9a-z]+", "", (s or "").lower())
+                            block_text = _dup_key(u.get("main_text") or "")
+                            if block_text and block_text in _dup_key(" ".join(lines)):
+                                continue  # 跨页重复尾段
                     for line in (u.get("main_text") or "").splitlines():
                         s = line.strip()
                         if is_abs_boundary(s):
@@ -606,7 +637,9 @@ def _title_fold(value):
         return None
     if re.search(r"https?://|www\.|\bdoi\b|10\.\d{4,}/", s, re.I):
         return None
-    fold = re.sub(r"\s+", "", s)
+    # 与 _collect_abstract 的 _fold 同一口径：NFKC 折兼容字形、弯撇号归直、去大小写。
+    s = unicodedata.normalize("NFKC", s).replace(u"’", "'").replace(u"‘", "'")
+    fold = _fold(s)
     if len(fold) < 15 or len(re.findall(r"[A-Za-z]", s)) < 15:
         return None
     return fold
@@ -763,6 +796,34 @@ def extract_abstracts(doc, out_root):
         result["abstract"] = _inline_korean(pdata) or _unmarked_korean(pdata)
     if not result["abstract"].get("value"):
         result["abstract"] = _channel_korean(doc_dir) or result["abstract"]
+    else:
+        # 统一块被标 review(渠道异读)、或正文明显断在句中时, 取渠道读法里更完整的版本。
+        # 前缀高度一致才认作同一摘要; 渠道尾部的署名/页脚行按句末标点截掉。
+        conf = result["abstract"].get("confidence") or {}
+        head_uid = conf.get("uid_head")
+        reviewed = any(u.get("uid") == head_uid and u.get("review")
+                       for u in pdata[0]["unified"])
+        cur = (result["abstract"].get("value") or "").strip()
+        truncated = bool(cur) and not re.search(r"[.!?。！？…\"”’)\]}]$", cur)
+        if reviewed or truncated:
+            alt = _channel_korean(doc_dir) or {}
+            lines = [x.strip() for x in (alt.get("value") or "").splitlines() if x.strip()]
+            while lines and not re.search(r"[.!?。！？…][\"”’)\]}]*$", lines[-1]):
+                lines.pop()
+            a = re.sub(r"\s+", "", cur)
+            b = re.sub(r"\s+", "", "\n".join(lines))
+            if a and b and len(a) >= 60 and \
+                    difflib.SequenceMatcher(None, a[:60], b[:60]).ratio() >= 0.9:
+                better = (reviewed and abs(len(b) - len(a)) <= 40
+                          and difflib.SequenceMatcher(None, a, b).ratio() >= 0.95) \
+                    or (truncated and len(b) >= len(a) + 20)
+                if better:
+                    result["abstract"] = dict(alt, value="\n".join(lines),
+                                              box=result["abstract"].get("box"),
+                                              page=1,
+                                              confidence=dict(conf,
+                                                              level="mid",
+                                                              source="layoutx_inline_channel"))
 
     hen = _head(pdata, [0], ABS_HEAD_EN)
     tail = False

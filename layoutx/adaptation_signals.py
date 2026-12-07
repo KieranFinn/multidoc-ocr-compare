@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""layoutx 版面适配信号池：正常输出不变，把可疑结构留给后续规则开发。
+"""从已发布的 LayoutX 产物批后生成复核清单。
 
 每个工作区维护 <工作区>/layout_adaptation_signals.json。重跑后信号消失自动核销；
 也可用 CLI resolve 显式核销已通过新规则验证的文档。文件同时保存相似特征聚合，
@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+import threading
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,10 +29,16 @@ try:
 except ImportError:
     import profile
 from crossproc import Slots
+import qc
+from workspaces import entity_root
 
 FIELDS = ("title", "title_en", "authors", "affiliations", "keywords", "keywords_en")
+QC_FIELDS = {label: key for key, label in qc.QC_REQUIRED}
+QC_FIELDS.update({"正文": "body", "/".join(label for _, label in qc.QC_ONE_OF): "citations_or_footnotes"})
+POOL_NAME = "layout_adaptation_signals.json"
 SCHEMA_VERSION = 1
 READY_FOR_LLM = 5
+_REVIEW_LOCK = threading.Lock()  # compare.configure 使用进程内全局配置
 
 
 def _now():
@@ -92,11 +99,11 @@ def _heuristics(meta, fp, signals):
             _signal(signals, "suspect_keyword_prose", field, "关键词疑似混入正文")
 
 
-def build_record(doc, fp, old, new, verdict, root):
+def build_record(doc, fp, old, new, verdict, root, *, qc_issues=()):
     """抽取结束后生成一条信号；没有可行动信号时返回 None。"""
     signals = []
     comparisons = {}
-    for field in FIELDS:
+    for field in FIELDS if old else ():
         rec = (verdict.get("fields") or {}).get(field) or {}
         assessment = rec.get("assessment")
         if not rec.get("same") and assessment in ("new_worse", "different_unresolved"):
@@ -105,12 +112,14 @@ def build_record(doc, fp, old, new, verdict, root):
             comparisons[field] = [{k: _brief(e.get(k)) for k in ("value", "channel_supported", "excerpt")}
                                   for e in rec["evidence"][:3]]
     _heuristics(new, fp, signals)
+    for label in qc_issues:
+        _signal(signals, "missing_required", QC_FIELDS[label], "质检缺项：%s" % label)
     if not signals:
         return None
 
     prof = profile.compute_profile(root, doc)
-    priority = {"new_worse": 0, "different_unresolved": 1, "author_abstain": 2,
-                "missing_title": 3, "keyword_label_without_output": 4}
+    priority = {"new_worse": 0, "missing_required": 1, "different_unresolved": 2,
+                "author_abstain": 3, "missing_title": 4, "keyword_label_without_output": 5}
     primary = sorted(signals, key=lambda x: (priority.get(x["kind"], 5), x["field"], x["kind"]))[0]
     labels = prof.get("labels") or {}
     group_key = {
@@ -298,29 +307,83 @@ def _mutate(path, callback):
             return result
 
 
-def sync(path, doc, record):
-    """有信号则 upsert；重跑无信号则删除该 doc 的旧记录。"""
-    if record is not None and record.get("doc") != doc:
-        raise ValueError("信号 doc 与同步目标不一致")
-
+def _sync_many(path, updates, *, current=None):
+    """一次载入和保存整批变更，保留本次未复核的记录。"""
     def update(state):
-        rows = [x for x in state["records"] if x.get("doc") != doc]
-        previous = next((x for x in state["records"] if x.get("doc") == doc), None)
-        if record is None:
-            if previous is None:
-                return "noop", None
-            state["records"] = rows
-            return "resolved", {"doc": doc}
+        rows = {row["doc"]: row for row in state["records"]}
+        added, removed, stale = 0, 0, 0
         now = _now()
-        new_record = dict(record)
-        new_record["first_seen"] = (previous or {}).get("first_seen") or now
-        new_record["last_seen"] = now
-        new_record["seen_count"] = int((previous or {}).get("seen_count") or 0) + 1
-        rows.append(new_record)
-        state["records"] = rows
-        return "upsert", {"doc": doc, "group_key": new_record["group_key"]}
+        for doc, record in updates.items():
+            if current is not None and not current(doc):
+                stale += 1
+                continue
+            previous = rows.get(doc)
+            if record is None:
+                if rows.pop(doc, None) is not None:
+                    removed += 1
+                continue
+            if record.get("doc") != doc:
+                raise ValueError("信号 doc 与同步目标不一致")
+            if record.get("input_stamp") and previous and all(
+                    previous.get(key) == value for key, value in record.items()):
+                continue
+            rows[doc] = dict(record, first_seen=(previous or {}).get("first_seen") or now,
+                             last_seen=now, seen_count=int((previous or {}).get("seen_count") or 0) + 1)
+            added += 1
+        if added or removed:
+            state["records"] = list(rows.values())
+        action = "upsert" if added else "resolved" if removed else "noop"
+        return action, {"upserts": added, "removed": removed, "stale": stale}
 
     return _mutate(path, update)
+
+
+def sync(path, doc, record):
+    """保留单篇信号维护接口。"""
+    result = _sync_many(path, {doc: record})
+    if result["action"] != "noop":
+        result["doc"] = doc
+    if result["action"] == "upsert":
+        result["group_key"] = record["group_key"]
+    return result
+
+
+def review_batch(out_root, docs, *, path=None):
+    """读取已发布的产物，按文档 ID 更新一批复核记录。docs=None 时扫描工作区。"""
+    from layoutx import compare, extended
+
+    out_root = os.path.abspath(out_root)
+    ner_root = entity_root(out_root)
+    path = path or os.path.join(os.path.dirname(out_root), POOL_NAME)
+    if docs is None:
+        docs = (name for name in os.listdir(out_root)
+                if os.path.isfile(os.path.join(out_root, name, "metadata.json")))
+    updates, stamps, errors = {}, {}, {}
+    with _REVIEW_LOCK:
+        compare.configure(root=out_root, manual="-")
+        for doc in dict.fromkeys(docs):
+            if doc in ("", ".", "..") or os.path.basename(doc) != doc:
+                raise ValueError("无效文档 ID: %s" % doc)
+            dd = os.path.join(out_root, doc)
+            try:
+                stamp = qc._qc_input_key(doc, out_root, ner_root)
+                with io.open(os.path.join(dd, "metadata.json"), encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                if meta.get("metadata_engine") != "layoutx":
+                    continue
+                old = extended.read_baseline(dd)
+                verdict = compare.verdict(doc, old, meta) if old else {}
+                fp = {"cluster_key": (meta.get("layout") or {}).get("fingerprint")}
+                issues = qc.qc_of(doc, out_dir=out_root, ner_root=ner_root, meta=meta)["issues"]
+                record = build_record(doc, fp, old, meta, verdict, out_root, qc_issues=issues)
+                if record is not None:
+                    record["input_stamp"] = json.dumps(stamp)
+                updates[doc], stamps[doc] = record, stamp
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                errors[doc] = str(exc)
+    result = (_sync_many(path, updates, current=lambda doc: qc._qc_input_key(doc, out_root, ner_root) == stamps[doc])
+              if updates else {"action": "noop", "summary": {}, "upserts": 0, "removed": 0, "stale": 0})
+    return dict(result, reviewed=len(updates) - result["stale"], errors=errors, path=path)
 
 
 def resolve(path, docs):
@@ -351,6 +414,19 @@ def main():
         print(json.dumps(_load(os.path.abspath(args.file)), ensure_ascii=False, indent=2))
     else:
         print(json.dumps(resolve(args.file, args.docs), ensure_ascii=False, indent=2))
+
+
+def review_cli(argv, out_root):
+    ap = argparse.ArgumentParser(description="从已发布的 LayoutX 结果生成批后复核信号")
+    ap.add_argument("docs", nargs="*")
+    ap.add_argument("--all", action="store_true", help="复核工作区中已有的发布结果")
+    ap.add_argument("--output", help="将该批信号写入指定文件")
+    args = ap.parse_args(argv)
+    if args.all == bool(args.docs):
+        ap.error("请指定文档 ID 或 --all")
+    result = review_batch(out_root, None if args.all else args.docs, path=args.output)
+    print(json.dumps(result, ensure_ascii=False, indent=1))
+    return int(bool(result["errors"] or result["stale"]))
 
 
 if __name__ == "__main__":

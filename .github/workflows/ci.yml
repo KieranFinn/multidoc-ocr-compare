@@ -83,10 +83,15 @@ jobs:
         run: |
           set -e
           O=tests/fixtures/offline_ocr/demo/out/demo_kr
-          for f in index.html viewer_mineru.html viewer_dots.html viewer_paddle.html \
-                   viewer_compare.html merged.json merged.md merged/page_0.json \
+          for f in viewer_compare.html merged.json merged/page_0.json \
                    unified/page_0.json unified/_unified_summary.json pages/page_0.jpg metadata.json; do
             test -s "$O/$f" || { echo "MISSING $O/$f"; exit 1; }
+          done
+          for ch in mineru dots paddle; do
+            test ! -e "$O/viewer_${ch}.html" || { echo "UNEXPECTED viewer_${ch}.html"; exit 1; }
+          done
+          for f in index.html merged.md; do
+            test ! -e "$O/$f" || { echo "UNEXPECTED $f"; exit 1; }
           done
           echo "artifacts OK"
       - name: Assert channel data survived (3 channels + per-channel blocks)
@@ -95,6 +100,8 @@ jobs:
           import json
           p = "tests/fixtures/offline_ocr/demo/out/demo_kr"
           d = json.load(open(p + "/merged.json", encoding="utf-8"))
+          final = json.load(open(p + "/metadata.json", encoding="utf-8"))
+          assert isinstance(final.get("entities"), list), final.keys()
           ch = d["channels"]
           assert set(ch) == {"mineru", "dots", "paddle"}, ch
           assert all(v["blocks"] > 0 for v in ch.values()), ch

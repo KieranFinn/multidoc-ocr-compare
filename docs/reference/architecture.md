@@ -14,15 +14,16 @@ input.pdf
   ├─③ adapt_*()            统一中间表示 {页号: [{"cat","box","text","img"}]}
   │      box 一律换算到 150dpi 页图像素(见 docs/calibration.md)
   │
-  ├─④ merge_out.py         逐页合并三渠道 -> merged/page_N.json + merged.json + merged.md
+  ├─④ merge_out.py         逐页合并三渠道 -> merged/page_N.json + merged.json
   │
   ├─⑤ unify.py             跨渠道对齐成"归并组" -> unified/page_N.json + _unified_summary.json
   │
-  └─⑥ build_viewer()       viewer_<渠道>.html / viewer_compare.html / index.html
+  └─⑥ build_compare_viewer() viewer_compare.html
 ```
 
 ④⑤⑥ 都在 `pipeline.main` 内按顺序调用, 任一步失败只记日志、不阻断后续查看器
 (可用 `--no-merge` / `--no-unify` 显式跳过)。顺序是硬约束: `unify` 读 `merged/`。
+渠道适配是主链和 `merge` 的内部步骤，不再作为独立阶段注册，也不生成单渠道查看器。
 
 ## 统一中间表示
 
@@ -45,11 +46,9 @@ input.pdf
 
 ```
 out/<文档名>/
-├── index.html                 总览: 每渠道页数/块数/韩文/U+FFFD + 四类查看器入口
-├── viewer_mineru.html         单渠道: 原图 + 块框 + 块文本(悬停/点击联动)
-├── viewer_dots.html
-├── viewer_paddle.html
-├── viewer_compare.html        1:3 对照: 每页四栏, 渠道分色, 仅同渠道联动
+├── viewer_compare.html        唯一展示产物: 原图、三渠道、元数据与实体对照
+├── metadata.json              唯一最终交付 JSON: 正式字段 + entities
+├── metadata_audit.json        正式审计
 ├── pages/                     page_N.jpg (150dpi) + .src_mtime
 ├── raw/
 │   ├── mineru_api/            引擎原生产物(缓存; 也是重跑复用的唯一依据)
@@ -57,10 +56,8 @@ out/<文档名>/
 │   ├── paddle_api/
 │   ├── mineru/                归档副本(仅当源不在 raw/ 下时才建, 见下)
 │   └── <来源目录>/_calib_key  有标记时记录实际坐标标定
-├── merged/                    page_N.json
-├── merged.json / merged.md
-├── metadata.json              正式元数据
-├── metadata_audit.json        正式审计
+├── merged/                    page_N.json（对照与重跑依赖）
+├── merged.json                文档级三渠道原文
 └── unified/                   page_N.json + _unified_summary.json
 ```
 
@@ -85,20 +82,20 @@ MinerU 现在只从云端 API 产(1017x1008 空间), 但历史目录里存在桌
 
 ## 失败语义
 
-- 某渠道拿不到产物: 该渠道查看器不生成, `index.html` 标注"未提供", 其余照常。
+- 某渠道拿不到产物: 该渠道在对照查看器标为"未提供"，其余渠道照常。
 - 适配器返回 `None` 或页数对不上: 记日志并按实际页数截断(`pi >= len(sizes)` 即停), 不静默补空页。
 - dots 的页 JSON 可能是双重编码/被截断(上游导出 bug): `_parse_page_json` 先 json, 失败再正则抢救
   完整块, 并在日志里写明"经抢救"。
-- U+FFFD 计数进总览表: 它是"文本完整性"的信号, 不是渲染问题。
+- U+FFFD 计数写入运行日志: 它是"文本完整性"的信号, 不是渲染问题。
 - `merge` / `unify` 失败不阻断查看器; 但若 `unified/` 是老产物(本次没重算), main 会用
   `_unified_summary.json` 的 mtime 与本次启动时刻比对, 过期则保留在磁盘。初版和终版查看器在本次运行中跳过这份旧归一化层。
 
 ## 元数据层
 
-自动入库和桌面工作台都在归一化后运行 `m3 → layoutx_live`。跨页拼接回写 `unified/`。layoutx 使用 `merged/` 和 `unified/`，发布工作台元数据与审计，同时写入 `out/_layoutx/` 镜像。实体结果保存在 `out/_ner/`。已有外部工作区仍可使用原来的平级目录。
+自动入库和桌面工作台都在归一化后运行 `m3 → layoutx_live`。跨页拼接回写 `unified/`。layoutx 使用 `merged/` 和 `unified/`，发布工作台元数据与审计，同时写入 `out/_layoutx/` 镜像。NER 原始结果保存在 `out/_ner/`，其全部 `records` 同步到正式 `metadata.json` 的 `entities` 数组。已有外部工作区仍可使用原来的平级目录。
 
 ```sh
-python stages.py <doc> m3,layoutx_live,viewer,index
+python stages.py <doc> m3,layoutx_live,ner,viewer
 ```
 
 layoutx 复用 `metapy/` 的解析规则和校验。工作台首次发布前会把原有元数据和审计保存在文档的 `_legacy_metadata/` 下。

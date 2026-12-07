@@ -58,13 +58,13 @@ def affiliation_present(meta, org_entity_count=0):
     return bool(org_entity_count)
 
 
-def _body_stats(doc, dd):
+def _body_stats(doc, dd, *, cache=True):
     """一次扫描同时计算正文达标和主导语种，判定口径与分别扫描保持一致。
     2026-11-20 俄葡法适配: 西里尔字母单列(→俄语); 拉丁主导时用 langid 功能词
     打分细分 葡萄牙语/法语/英文(标签经 langid.LABELS 映射, GUI 语言列直接显示)。"""
     sp = os.path.join(dd, "unified", "_unified_summary.json")
     mt = os.path.getmtime(sp) if os.path.isfile(sp) else 0
-    hit = _BODY_CACHE.get(doc)
+    hit = _BODY_CACHE.get(doc) if cache else None
     if hit and hit[0] == mt:
         return hit[1], hit[2]
     from metapy import langid
@@ -115,7 +115,8 @@ def _body_stats(doc, dd):
             else:
                 lang = "混合"
     ok = total >= 500
-    _BODY_CACHE[doc] = (mt, ok, lang)
+    if cache:
+        _BODY_CACHE[doc] = (mt, ok, lang)
     return ok, lang
 
 
@@ -219,7 +220,7 @@ def _special_type(blocks, meta, book_review):
 # 4 个工作区 novol 篇数均为 0 —— 第三档已是死代码。缺卷期一律照常报缺, 不再结构豁免。
 
 
-def qc_of(doc, out_dir=None, ner_root=None):
+def qc_of(doc, out_dir=None, ner_root=None, *, meta=None):
     """质检: 返回 issues/level/label，以及单独用于展示的 language 和 special_type。
 
     out_dir / ner_root 可覆盖(归档预览时传 archive/<doc>/out 之类);
@@ -228,11 +229,12 @@ def qc_of(doc, out_dir=None, ner_root=None):
     out_dir = out_dir or OUT
     ner_root = ner_root or entity_root(out_dir)
     dd = os.path.join(out_dir, doc)
-    lang = language_of(doc, dd)
+    body_present, lang = _body_stats(doc, dd, cache=meta is None)
     miss = []
     mfp = os.path.join(dd, "metadata.json")
-    m = {}
-    if os.path.isfile(mfp):
+    if meta is not None:
+        m = meta
+    elif os.path.isfile(mfp):
         try:
             with io.open(mfp, encoding="utf-8") as fh:
                 m = json.load(fh) or {}
@@ -285,7 +287,7 @@ def qc_of(doc, out_dir=None, ner_root=None):
         if affiliation_present(m, 1 if in_ner else 0):
             miss.remove("机构")
     # 正文: 与查看器同口径(见 body_ok)
-    if not body_ok(doc, dd):
+    if not body_present:
         miss.append("正文")
     # 引文句 / 脚注: 二存一
     if all(_empty(m.get(k)) for k, _zh in QC_ONE_OF):

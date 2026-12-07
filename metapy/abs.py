@@ -16,7 +16,7 @@ _ABS_BRACKET_KO = re.compile(u"^【\\s*(?:한글\\s*요약|국문\\s*요약|요\
 # 文末(FI1632041 p31), SpringerOpen 把 Abstract 单独成块, unified 归并时这些低频块会被
 # 并入邻块或整块丢弃, 而 merged.json 的三渠道原文仍在。只在首页/既有形态都没抓到时启用。
 _ABS_ANY = re.compile(
-    u"^\\s*(?:[*#■◆]{0,2}\\s*)?[<(【〈\\[]?\\s*"
+    u"^\\s*(?:[*#■◆●○▪※]{0,2}\\s*)?[<(【〈\\[]?\\s*"
     u"(?:국문\\s*초록|국문\\s*요약|한글\\s*요약|요\\s*약|초\\s*록|摘\\s*要|Abstract|ABSTRACT|Summary|SUMMARY)"
     u"\\s*[>)】〉\\]]?\\s*[:：.]?\\s*(.*)$", re.I)
 _ABS_STOP = re.compile(u"^(?:참고\\s*문헌|Reference|References|Bibliography|목\\s*차|차\\s*례|"
@@ -182,6 +182,13 @@ def _english_lead_line(s):
         return True
     if re.match(r"^[A-Z][A-Za-z\-']+,\s*[A-Z]", s) and re.search(r"\([^)]{4,120}\)\s*[,.]?$", s):
         return True
+    # 尾页英文题名下的署名块：'LI HAO' / '(Department of Korean History, Seoul National University)'。
+    # 成段正文首句远长于 40 字，不会被这两条结构判据误伤。
+    if len(s) <= 40 and re.fullmatch(r"[A-Z][A-Za-z.\-']*(?:\s+[A-Z][A-Za-z.\-']*){0,3}", s):
+        return True
+    if re.match(r"^\([^)]{4,120}\)$", s) and re.search(
+            r"\b(?:University|College|Institute|Department|School|Research|Academy)\b", s, re.I):
+        return True
     return False
 
 
@@ -233,6 +240,14 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
             if boundary is not None and u["type"] in ("Section-header", "Text") \
                     and _col_of_b(u, boundary, j["w"]) != head_col:
                 continue   # 双栏: 非头块同栏的块整体跳过
+            if out_lines:
+                # 跨页续块整块是已收正文的重复尾段（OCR 把上页末句又印/读一次）时跳过。
+                # 比较时忽略连字符/标点，避免 post-conventional 与 postconventional 漏判。
+                def _dup_key(s):
+                    return re.sub(r"[^0-9a-z]+", "", (s or "").lower())
+                block_text = _dup_key(u.get("main_text") or "")
+                if block_text and block_text in _dup_key(" ".join(out_lines)):
+                    continue
             if u["type"] == "Section-header" and u["uid"] != head_u["uid"] \
                     and u["box"][1] >= head_u["box"][3] - 2:
                 f0 = _fold((u["main_text"] or "").split("\n")[0])

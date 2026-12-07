@@ -25,6 +25,8 @@ import regress
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CH = ("mineru", "dots", "paddle")
+COVERAGE_TARGET = 0.98
+ORPHAN_RATE_TARGET = 0.02
 
 # —— 阈值(可调) ——
 IOU_11 = 0.3        # 1:1 对齐 IoU 门槛
@@ -469,7 +471,8 @@ def ref_region(doc_dir, n):
         fp = os.path.join(doc_dir, "merged", "page_%d.json" % p)
         if not os.path.exists(fp):
             continue
-        j = json.load(io.open(fp, encoding="utf-8"))
+        with io.open(fp, encoding="utf-8") as fh:
+            j = json.load(fh)
         for b in j["merged"]:
             if b.get("cat") == "Section-header" and regress.REF_HEAD.search(b.get("text") or ""):
                 ref_from = p
@@ -479,7 +482,8 @@ def ref_region(doc_dir, n):
         fp = os.path.join(doc_dir, "merged", "page_%d.json" % p)
         if not os.path.exists(fp):
             continue
-        j = json.load(io.open(fp, encoding="utf-8"))
+        with io.open(fp, encoding="utf-8") as fh:
+            j = json.load(fh)
         for b in j["merged"]:
             if b.get("cat") == "Section-header" and regress.ABSTRACT_HEAD.search(b.get("text") or ""):
                 # Abstract 与文献头同页(尾页左文献/右摘要形态, 13563529 实证): 该页仍计入
@@ -498,12 +502,20 @@ def unify_doc(doc, out_root):
                    for f in os.listdir(os.path.join(doc_dir, "merged")) if re.match(r"page_\d+\.json$", f))
     ref_from, ref_to = ref_region(doc_dir, len(pages))
     os.makedirs(udir, exist_ok=True)
+    # 只写本轮页还不够: read_unified() 按目录列页, 上一轮残留的 page_N.json
+    # 会继续被下游读取(两页重跑成一页时 _unified_summary 写 1 页, 读取器却看到 2 页)。
+    keep = set(pages)
+    for f in os.listdir(udir):
+        m = re.match(r"page_(\d+)\.json$", f)
+        if m and int(m.group(1)) not in keep and os.path.isfile(os.path.join(udir, f)):
+            os.remove(os.path.join(udir, f))
     stats = {"groups": 0, "oto": 0, "orphan": 0, "mapped_blocks": 0, "raw_blocks": 0,
              "levels": {"high": 0, "mid": 0, "low": 0},
              "kinds": {}, "orphans": [],
              "ch_defects": {ch: collections.Counter() for ch in CH}}
     for p in pages:
-        j0 = json.load(io.open(os.path.join(doc_dir, "merged", "page_%d.json" % p), encoding="utf-8"))
+        with io.open(os.path.join(doc_dir, "merged", "page_%d.json" % p), encoding="utf-8") as fh:
+            j0 = json.load(fh)
         H = j0["h"]
         heights = sorted(max(1.0, b["box"][3] - b["box"][1]) for b in j0["merged"])
         h_line = heights[len(heights) // 2] if heights else 18.0
@@ -544,9 +556,10 @@ def unify_doc(doc, out_root):
                 stats["mapped_blocks"] += n_blk
         unified.sort(key=lambda u: (round(u["box"][1] / 18.0), u["box"][0]))
         _mark_dup_covered(unified)
-        io.open(os.path.join(udir, "page_%d.json" % p), "w", encoding="utf-8").write(json.dumps({
-            "doc": doc, "page": p + 1, "w": j0["w"], "h": H, "in_ref": in_ref,
-            "unified": unified}, ensure_ascii=False))
+        with io.open(os.path.join(udir, "page_%d.json" % p), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "doc": doc, "page": p + 1, "w": j0["w"], "h": H, "in_ref": in_ref,
+                "unified": unified}, ensure_ascii=False))
     cov = stats["mapped_blocks"] / max(1, stats["raw_blocks"])
     oto = stats["oto"] / max(1, stats["groups"])
     orph = stats["orphan"] / max(1, stats["groups"])
@@ -557,11 +570,11 @@ def unify_doc(doc, out_root):
                "metrics": metrics, "levels": stats["levels"], "kinds": stats["kinds"],
                "ch_defects": {ch: dict(v) for ch, v in stats["ch_defects"].items()},
                "orphans": stats["orphans"]}
-    io.open(os.path.join(udir, "_unified_summary.json"), "w", encoding="utf-8").write(
-        json.dumps(summary, ensure_ascii=False, indent=1))
+    with io.open(os.path.join(udir, "_unified_summary.json"), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(summary, ensure_ascii=False, indent=1))
     print("== %s ==" % doc)
-    print("  映射覆盖率 %5.1f%% (目标>=98%%)  1:1 映射率 %5.1f%%  orphan 率 %5.1f%% (目标<=2%%)" % (
-        cov * 100, oto * 100, orph * 100))
+    print("  映射覆盖率 %5.1f%% (目标>=%g%%)  1:1 映射率 %5.1f%%  orphan 率 %5.1f%% (目标<=%g%%)" % (
+        cov * 100, COVERAGE_TARGET * 100, oto * 100, orph * 100, ORPHAN_RATE_TARGET * 100))
     print("  置信: high=%d mid=%d low=%d  分歧: %s" % (
         stats["levels"]["high"], stats["levels"]["mid"], stats["levels"]["low"],
         ", ".join("%s=%d" % (k, v) for k, v in sorted(stats["kinds"].items()))))

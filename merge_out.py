@@ -2,7 +2,6 @@
 r"""out\ 全渠道分页合并器(按文档产出): 复用 pipeline 适配器(150dpi 页图像素坐标), 每个文档生成:
   out\<doc>\merged\page_<N>.json   该页跨渠道合并块(带渠道标签, 阅读序排序)
   out\<doc>\merged.json            该文档全量合并数据
-  out\<doc>\merged.md              该文档人读版合并清单
 用法: python merge_out.py [--out <dir>]
 """
 import os, re, io, json, argparse, shutil, datetime
@@ -114,46 +113,9 @@ def merge_doc(doc, doc_dir, sizes=None, in_memory=None):
                               for b in page_index[p] if b["ch"] == ch] for ch in ch_data}})
     io.open(os.path.join(doc_dir, "merged.json"), "w", encoding="utf-8").write(
         json.dumps(payload, ensure_ascii=False))
-    # 文档级 Markdown: 渲染式文档(无块标签, 直接可读); 页眉页脚页码剔除, 分页降为源码注释;
-    # 表格块嵌入清洗后的 HTML(任何 Markdown 阅读器可渲染); merged.json 仍保留全量带坐标数据
-    SKIP_MD = {"Page-header", "Page-footer", "Page-number"}
-    L = ["# %s — 全渠道渲染文档" % doc, "",
-         "生成时间: %s ｜ 按渠道渲染为独立文档, 阅读序排列, 表格为内嵌 HTML" % payload["generated"], ""]
-    for ch in CH:
-        if ch in ch_data:
-            L.append("\n\n---\n\n# %s（%d 块）" % (ch, payload["channels"][ch]["blocks"]))
-        elif ch in ch_md:
-            L.append("\n\n---\n\n# %s（md 模式, %d 字符, 无块级）" % (ch, len(ch_md[ch])))
-            continue
-        else:
-            L.append("\n\n---\n\n# %s（无产物）" % ch)
-            continue
-        first_head = True
-        for p in range(n):
-            for b in page_index[p]:
-                if b["ch"] != ch or b["cat"] in SKIP_MD:
-                    continue
-                t = b["text"].strip()
-                if not t:
-                    continue
-                if b["cat"] == "Table" and t.startswith("<") and "<table" in t:
-                    if b.get("cap"):
-                        L.append("\n*%s*" % re.sub(r"\s+", " ", b["cap"]))
-                    h = pipeline._TAB_BAD.sub("", t)
-                    h = pipeline._TAB_ON.sub("", h)
-                    L.append("\n" + h)
-                elif b["cat"] == "Section-header":
-                    L.append("\n\n%s %s" % ("# " if first_head else "## ", re.sub(r"\s+", " ", t)))
-                    first_head = False
-                elif b["cat"] == "Caption":
-                    L.append("\n*%s*" % re.sub(r"\s+", " ", t))
-                elif b["cat"] == "Footnote":
-                    for ln in t.splitlines():
-                        L.append("\n> %s" % ln)
-                else:
-                    L.append("\n" + t)
-            L.append("\n<!-- p%d -->" % (p + 1))
-    io.open(os.path.join(doc_dir, "merged.md"), "w", encoding="utf-8").write("\n".join(L))
+    stale_md = os.path.join(doc_dir, "merged.md")
+    if os.path.isfile(stale_md):
+        os.remove(stale_md)
     return {"doc": doc, "pages": n, "blocks": sum(len(x) for x in page_index)}
 
 
@@ -183,7 +145,7 @@ def main():
             continue
         info = merge_doc(doc, ddir)
         print("合并: %-28s %d 页 %d 块" % (info["doc"], info["pages"], info["blocks"]))
-    print("完成: 每文档 -> merged\\page_N.json + merged.json + merged.md")
+    print("完成: 每文档 -> merged\\page_N.json + merged.json")
 
 
 if __name__ == "__main__":

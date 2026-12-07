@@ -307,7 +307,7 @@ JOURNAL_TITLE_VARIANTS = (
     dict(main="분석과 대안", tail="Analyses & Alternatives",
          variants=("분석과 대안", "Analyses & Alternatives"),
          kci="SER000005356", issn="2508-822X", eissn="2508-8238", doi_prefix="10.22931/aanda",
-         years=("2022", "2025"), evidence="KCI 双语刊名; https://journal.kci.go.kr/aanda/info/journalInfo"),
+         years=("2021", "2025"), evidence="KCI 双语刊名; https://journal.kci.go.kr/aanda/info/journalInfo"),
     dict(main="한국빅데이터학회 학회지", tail="한국빅데이터학회지",
          variants=("한국빅데이터학회 학회지", "한국빅데이터학회지"),
          kci="SER000005171", issn="2508-1829", eissn="2713-6361", doi_prefix="10.36498/kbigdt",
@@ -319,8 +319,9 @@ JOURNAL_TITLE_VARIANTS = (
          evidence="KCI 双语刊名; https://www.kci.go.kr/kciportal/po/search/poCitaView.kci?sereId=SER000004731"),
     dict(main="글로컬 어문학 문화 연구", tail="한국연구",
          variants=("글로컬 어문학 문화 연구", "한국연구"),
-         kci="SER000005429", doi_prefix="10.23073/riks", years=("2025", "2025"),
-         evidence="KCI 2025-08-07 登记更名; 旧刊头保留; "
+         kci="SER000005429", doi_prefix="10.23073/riks", years=("2024", "2025"),
+         volumes={"2024": ("16", "17", "18"), "2025": ("19",)},
+         evidence="KCI 2025-08-07 登记更名，按本地卷号确认出版方旧刊头; "
                   "https://www.kci.go.kr/kciportal/po/search/poCitaView.kci?sereId=SER000005429"),
     dict(main="Journal of Endocrine Surgery", tail="The Korean Journal of Endocrine Surgery / Korean J Endocr Surg",
          variants=("Journal of Endocrine Surgery", "Journal of Endocrine Surgery ( )",
@@ -331,6 +332,16 @@ JOURNAL_TITLE_VARIANTS = (
          variants=("사물인터넷융복합논문지", "사물인터넷융복합논문지 (JKIOTS)", "한국사물인터넷학회논문지"),
          kci="SER000005386", issn="2466-0078", doi_prefix="10.20465/kiots", years=("2021", "2021"),
          evidence="出版方 2021 年 7 卷 3 期起更名; 旧刊头保留; https://sites.google.com/site/journalkiots/"),
+    dict(main="宗學硏究", tail="宗學研究",
+         variants=("宗學硏究", "宗學研究"),
+         kci="SER000005709", issn="2671-8065", doi_prefix="10.23222/jjos", years=("2022", "2025"),
+         evidence="同一印刷刊头的异体字，ISSN 2671-8065; https://www.kci.go.kr/kciportal/po/search/poCitaView.kci?sereId=SER000005709"),
+    dict(main="산업연구(JIET)", tail="산업연구",
+         variants=("산업연구(JIET)", "산업연구(JIET) (산업연구)", "산업연구"),
+         kci="SER000005103", issn="1225-7265", eissn="2765-7523", doi_prefix="10.23161/jiet",
+         years=("2022", "2025"), volumes={"2022": ("6",), "2023": ("7",), "2024": ("8",), "2025": ("9",)},
+         evidence="按本地卷号识别产业研究院刊物，与同名的檀国大学期刊区分; "
+                  "https://www.kci.go.kr/kciportal/landing/journalHome.kci?sere_id=SER000005103"),
 )
 
 
@@ -357,7 +368,7 @@ def _alias_applies(row, year):
     return not years or bool(re.fullmatch(r"\d{4}", str(year)) and years[0] <= str(year) <= years[-1])
 
 
-def journal_alias(local, odps, year=None):
+def journal_alias(local, odps, year=None, *, local_volume=None):
     """Match exact registered title variants in the applicable publication years."""
     for plain, extended in ((local, odps), (odps, local)):
         p = _alias_norm(plain)
@@ -374,6 +385,8 @@ def journal_alias(local, odps, year=None):
     left, right = _registered_title_key(local), _registered_title_key(odps)
     row = _REGISTERED_TITLE_VARIANTS.get(left)
     if left != right and row is not None and _REGISTERED_TITLE_VARIANTS.get(right) is row:
+        if "volumes" in row and local_volume not in row["volumes"].get(str(year), ()):
+            return None
         return row if _alias_applies(row, year) else None
     return None
 
@@ -407,109 +420,6 @@ def build_registry(out_root="out", write=True):
             json.dumps(corpus, ensure_ascii=False, indent=1, sort_keys=True))
     invalidate_registry()
     return reg
-
-
-# ---- 同刊卷期账本 + sibling 推断(2026-11-18) ----
-# 语料自带的冗余: 某刊带 DOI 的篇构成 (年,卷,期,页码区间) 账本。同刊某篇缺卷/期时,
-# 其印刷页码完整落入某卷期跨度且不撞该卷期已知文章区间 → 唯一解才继承(只填空)。
-_ILL_CACHE = {"sig": None, "ledger": {}}
-
-
-def _ledger_signature(out_root):
-    n, mt = 0, 0
-    for d in os.listdir(out_root):
-        mp = os.path.join(out_root, d, "metadata.json")
-        if os.path.isfile(mp):
-            n += 1
-            mt = max(mt, os.path.getmtime(mp))
-    return os.path.normcase(os.path.realpath(out_root)), n, mt
-
-
-def issue_ledger(out_root="out"):
-    """{刊名fold: {'issues': {(年,卷,期): [篇号区间...]}, 'span': {(年,卷,期): (最小页,最大页)}}}"""
-    sig = _ledger_signature(out_root)
-    if _ILL_CACHE["sig"] == sig:
-        return _ILL_CACHE["ledger"]
-    ledger = {}
-    for doc in sorted(os.listdir(out_root)):
-        mp = os.path.join(out_root, doc, "metadata.json")
-        if not os.path.isfile(mp):
-            continue
-        try:
-            m = json.load(io.open(mp, encoding="utf-8"))
-        except Exception:
-            continue
-        jv = (m.get("journal") or {}).get("value")
-        vol = (m.get("volume") or {}).get("value")
-        iss = (m.get("issue") or {}).get("value")
-        yr = (m.get("year") or {}).get("value")
-        pg = (m.get("pages") or {}).get("value") or ""
-        mm = re.match(r"^(\d+)\s*-\s*(\d+)$", str(pg))
-        if not (jv and vol is not None and iss is not None and mm):
-            continue
-        key = _FOLD(jv)
-        ent = ledger.setdefault(key, {"issues": {}, "span": {}, "documents": {}})
-        ik = (yr, vol, iss)
-        f, l = int(mm.group(1)), int(mm.group(2))
-        ent["issues"].setdefault(ik, []).append((f, l))
-        ent["documents"].setdefault(ik, []).append((doc, f, l))
-        sf, sl = ent["span"].get(ik, (f, l))
-        ent["span"][ik] = (min(sf, f), max(sl, l))
-    _ILL_CACHE["sig"] = sig
-    _ILL_CACHE["ledger"] = ledger
-    return ledger
-
-
-def year_by_volume(journal, volume, ledger):
-    """同刊同卷 → 唯一出版年; 多年份冲突或无佐证返回 None(不臆造)。
-
-    2026-12-02 收敛轮(T04): 1124 单缺出版年 201 篇中 128 篇可由同刊同卷的
-    ≥2 篇已修好篇目反查到唯一年份(如 기술경영 vol.10 → 2025, 9 篇佐证)。
-    ledger 复用 issue_ledger(out_root), 不另建台账。
-    """
-    if journal is None or volume is None:
-        return None
-    # 刊名污染守卫: ISSN 串/数字残片不能当同刊匹配键(1124 1 篇实证)。
-    if re.search(r"(?i)ISSN|pISSN|eISSN|\d{4}-\d{4}", str(journal)):
-        return None
-    ent = ledger.get(_FOLD(str(journal)))
-    if not ent:
-        return None
-    years = set()
-    for (year, vol, _iss), docs in ent.get("issues", {}).items():
-        if year is not None and str(vol) == str(volume) and docs:
-            years.add(year)
-    if len(years) == 1:
-        return years.pop()
-    return None
-
-
-def fit_issue(journal, year, pages, ledger, *, exclude_doc=None):
-    """同刊卷期推断: 页码区间完整落入某卷期跨度且不与已知文章重叠 → 唯一解返回
-    (年,卷,期); 无候选/多候选/页码冲突 → None(调用方如实不填)。"""
-    ent = ledger.get(_FOLD(journal))
-    mm = re.match(r"^(\d+)\s*-\s*(\d+)$", str(pages or ""))
-    if not ent or not mm:
-        return None
-    f, l = int(mm.group(1)), int(mm.group(2))
-    fits = []
-    for ik, (sf, sl) in ent["span"].items():
-        if year is not None and ik[0] is not None and ik[0] != year:
-            continue
-        others = ent["issues"].get(ik, [])
-        if exclude_doc and ik in ent.get("documents", {}):
-            others = [(a, b) for doc, a, b in ent["documents"][ik] if doc != exclude_doc]
-            if not others:
-                continue
-            sf = min(a for a, _ in others)
-            sl = max(b for _, b in others)
-        if not (sf <= f and l <= sl):
-            continue
-        if any(not (l < a or b < f) for a, b in others):
-            continue
-        fits.append(ik)
-    return fits[0] if len(fits) == 1 else None
-
 
 
 def family_of(meta=None, page0_text=None):

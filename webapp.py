@@ -20,6 +20,7 @@ TRIAL_ROOT = entity_root(OUT)
 os.makedirs(UP, exist_ok=True)
 JOBS = {}          # job_id -> {state, log[], doc, err}
 JOB_LOCK = threading.Lock()
+JOURNAL_LOCK = threading.Lock()  # 台账是跨线程追加的, 与 JOBS 的锁分开, 避免嵌套
 RUN_LOCK = threading.Lock()  # 批处理串行锁: 同时丢多个 PDF 按顺序逐个解析
 MIME = {".html": "text/html; charset=utf-8", ".jpg": "image/jpeg", ".png": "image/png",
         ".json": "application/json", ".md": "text/plain; charset=utf-8", ".css": "text/css", ".js": "text/javascript"}
@@ -89,7 +90,85 @@ def _save_cfg(updates):
     return {x: _load_cfg().get(x, {}) for x in API_SECTIONS}
 
 
-def _new_job(job, doc, rescue=""):
+def _journal_path():
+    """台账跟着当前输出目录走(外部工作区/测试会改 OUT), 不在导入时写死。"""
+    return os.path.join(OUT, "_jobs.jsonl")
+
+
+def _journal(event):
+    """追加一条台账记录。写失败只提示, 绝不影响正在跑的解析。"""
+    fp = _journal_path()
+    try:
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with JOURNAL_LOCK:
+            if os.path.isfile(fp) and os.path.getsize(fp) > 2 * 1024 * 1024:
+                with io.open(fp, encoding="utf-8") as fh:
+                    tail = fh.readlines()[-1000:]
+                tmp = fp + ".tmp"
+                with io.open(tmp, "w", encoding="utf-8") as fh:
+                    fh.writelines(tail)
+                os.replace(tmp, fp)
+            with io.open(fp, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except Exception as e:
+        print("[台账] 写入失败(不影响解析): %s" % e)
+
+
+def journal_terminal(job):
+    """把任务的终态记进台账。只有 new 没有 done 的任务, 重启后按中断恢复。"""
+    j = JOBS.get(job) or {}
+    with JOB_LOCK:
+        _journal({"event": "done", "job": job, "doc": j.get("doc", ""),
+                  "ts": time.time(), "state": j.get("state", ""),
+                  "stage": j.get("stage", ""), "err": j.get("err", "")})
+
+
+def recover_jobs():
+    """启动时读台账: 没写终态的任务恢复成"进程重启中断", 直接显示在当前任务列表里。
+
+    恢复时补写 done, 这样下次重启不会重复恢复同一批。台账本身坏了就跳过, 不阻塞服务。
+    """
+    fp = _journal_path()
+    if not os.path.isfile(fp):
+        return 0
+    pending = {}
+    try:
+        with io.open(fp, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                jid = ev.get("job")
+                if not jid:
+                    continue
+                if ev.get("event") == "new":
+                    pending[jid] = ev
+                elif ev.get("event") == "done":
+                    pending.pop(jid, None)
+    except Exception as e:
+        print("[台账] 读取失败, 跳过恢复: %s" % e)
+        return 0
+    recovered = 0
+    for jid, ev in pending.items():
+        with JOB_LOCK:
+            if jid in JOBS:
+                continue
+            _new_job(jid, ev.get("doc", ""), rescue=ev.get("rescue", ""), journal=False)
+            j = JOBS[jid]
+            j["state"] = "error"
+            j["stage"] = "进程重启中断"
+            j["err"] = "进程重启中断: 上次运行没有写下终态, 请重新上传 PDF 或重跑"
+            j["logline"] = j["err"]
+            j["started_at"] = ev.get("ts")
+            j["finished_at"] = time.time()
+            _settle_stages(j, False)
+            recovered += 1
+        journal_terminal(jid)
+    return recovered
+
+
+def _new_job(job, doc, rescue="", journal=True):
     now = time.time()
     JOBS[job] = {
         "state": "排队中", "log": [], "doc": doc, "err": "", "logline": "",
@@ -99,6 +178,8 @@ def _new_job(job, doc, rescue=""):
         "channel_err": {k: "" for k in CHANNEL_KEYS},
         "stages": {k: "waiting" for k, _label in PIPELINE_STAGES},
     }
+    if journal:
+        _journal({"event": "new", "job": job, "doc": doc, "ts": now, "rescue": rescue})
 
 
 def _active_job_id(doc):
@@ -278,8 +359,8 @@ def run_pipeline(job, pdf_path):
                 JOBS[job]["doc"] = doc
                 t0 = time.time()
                 pipeline.main(argv)
-                idx = os.path.join(OUT, doc, "index.html")   # 只认本次跑出来的 index: 上一轮残留的旧文件不能算成功
-                ok = os.path.exists(idx) and os.path.getmtime(idx) >= t0 - 2
+                final_json = os.path.join(OUT, doc, "metadata.json")
+                ok = os.path.exists(final_json) and os.path.getmtime(final_json) >= t0 - 2
                 fails = []
                 if ok:
                     try:
@@ -290,7 +371,7 @@ def run_pipeline(job, pdf_path):
                 with JOB_LOCK:
                     if not ok:
                         JOBS[job]["state"] = "error"
-                        JOBS[job]["stage"] = "未生成本次总览"
+                        JOBS[job]["stage"] = "未生成本次最终 JSON"
                     elif fails:
                         JOBS[job]["state"] = "degraded"
                         JOBS[job]["stage"] = "阶段失败: " + ",".join(fails)
@@ -318,6 +399,7 @@ def run_pipeline(job, pdf_path):
         _reconcile_channels(JOBS[job])
         _settle_stages(JOBS[job], JOBS[job]["state"] in ("done", "degraded"))
         JOBS[job]["finished_at"] = JOBS[job].get("finished_at") or time.time()
+        journal_terminal(job)
 
 
 PAGE = u"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
@@ -545,9 +627,25 @@ def _rescue_run(job, pdf, doc):
         print("[rescue] merged 刷新失败 %s: %s" % (doc, e))
 
 def rescue_scan():
-    r"""失败渠道兜底补跑: out\<doc> 已有 index.html 但某渠道既无 raw\<ch> 也无 raw\<ch>_api
+    r"""失败渠道兜底补跑: out\<doc> 已有 metadata.json 但某渠道既无 raw\<ch> 也无 raw\<ch>_api
     (渠道从未成功获取), 且 uploads 里 PDF 还在 -> 自动重跑该文档。
-    重跑走缓存: 成功渠道秒回, 只重取缺失渠道; 产物快照同步刷新。一次只补一个, 防并发重跑。"""
+    重跑走缓存: 成功渠道秒回, 只重取缺失渠道; 产物快照同步刷新。一次只补一个, 防并发重跑。
+    只补"配了且还能取"的渠道: 禁用的 / 没 token 的渠道永远不会成功, 每轮扫到就重跑只会空转。"""
+    try:
+        import pipeline_io
+        cfg = pipeline_io.load_cfg()
+    except Exception:
+        cfg = {}
+    eligible = []
+    for ch in ("mineru", "dots", "paddle"):
+        sec = cfg.get(ch + "_api") or {}
+        if not sec.get("enabled", True):
+            continue
+        if ch in ("mineru", "paddle") and not sec.get("token"):
+            continue
+        eligible.append(ch)
+    if not eligible:
+        return
     try:
         docs = os.listdir(OUT)
     except OSError:
@@ -556,9 +654,9 @@ def rescue_scan():
         dd = os.path.join(OUT, d)
         if not os.path.isdir(dd) or d.startswith("_"):
             continue
-        if not os.path.exists(os.path.join(dd, "index.html")):
+        if not os.path.exists(os.path.join(dd, "metadata.json")):
             continue  # 还没跑过的文档由 watch_uploads 的正常路径处理
-        miss = [ch for ch in ("mineru", "dots", "paddle")
+        miss = [ch for ch in eligible
                 if not os.path.exists(os.path.join(dd, "raw", ch))
                 and not os.path.exists(os.path.join(dd, "raw", ch + "_api"))]
         if not miss:
@@ -586,8 +684,8 @@ def watch_uploads():
         fp = os.path.join(UP, f)
         if not (f.lower().endswith(".pdf") and os.path.isfile(fp)): continue
         d = doc_of(f)
-        idx = os.path.join(ROOT, "out", d, "index.html")
-        if os.path.exists(idx) and os.path.getmtime(idx) >= mtime(fp):
+        final_json = os.path.join(ROOT, "out", d, "metadata.json")
+        if os.path.exists(final_json) and os.path.getmtime(final_json) >= mtime(fp):
             seen[fp] = mtime(fp)
         elif archive.is_archived(d):
             # 已归档: 产物已搬去 archive/, 上面那条"产物比 PDF 新"永不成立。
@@ -683,6 +781,9 @@ if __name__ == "__main__":
     print("  用法2: 把 PDF 复制到  %s" % UP)
     print("  本窗口保持开着服务才运行; 关闭窗口 = 停止服务")
     print("=" * 60)
+    interrupted = recover_jobs()  # 台账里没写终态的任务, 恢复成可见的"进程重启中断"
+    if interrupted:
+        print("[台账] 已恢复 %d 条未完成的任务为进程重启中断" % interrupted)
     threading.Thread(target=watch_uploads, daemon=True).start()
     threading.Timer(5.0, rescue_scan).start()  # 启动即扫一遍: 上次会话渠道失败的文档自动补
     try:

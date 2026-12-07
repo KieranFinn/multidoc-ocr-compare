@@ -14,6 +14,7 @@ from metapy import front, langid
 from fingerprint import clean, is_abstract, is_keywords, listed_byline, load, margin, title_candidate
 import profile as layout_profile
 import signature
+import hybrid
 
 ROOT = os.path.join(PIPE, "out")
 NEW = layout_mirror(ROOT)
@@ -599,6 +600,7 @@ def strip_title(text):
     for line in raw_lines:
         # markdown 标题前缀与 OCR 斜体星号不是题名文字（'## Title'、'*Yugosanpyeon*'）。
         line = re.sub(r"^\s*#{1,6}\s*", "", line)
+        line = re.sub(r"\*([A-Za-z][^*\n]*?[A-Za-z0-9])\*", r"\1", line)
         line = re.sub(r"\*(?=[A-Za-z])|(?<=[A-Za-z])\*", "", line)
         line, _ = split_trailing_byline(line)
         # 保留序数、科学符号及拉丁词内的数字，去除题名末尾的纯脚注编号。
@@ -784,17 +786,34 @@ def english_titleish(text):
 
 
 def conservative_title_en(doc, text):
-    """英题新增副题/署名尾注且无渠道证据时保留旧值。"""
+    """英题保守回填：排版异读按归一化计票，长摘要可让位于明确的题名候选。"""
     old = (prior_metadata(doc).get("title_en") or {}).get("value")
-    if not old or not text or fold(old) == fold(text) or not english_titleish(old):
+    if not old or not text:
         return text
-    old_sup = text_channel_support(doc, old, fold)
-    new_sup = text_channel_support(doc, text, fold)
+    if len(old) > 240 and re.match(r"^(?:this|the)\s+(?:study|paper|research)\b", old, re.I):
+        if len(text) <= 240 and english_titleish(text) and not text.rstrip().endswith("."):
+            return text
+        return old
+    if fold(old) == fold(text) or not english_titleish(old):
+        return text
+    equivalent = _norm_en_text(old) == _norm_en_text(text)
+    if equivalent:
+        noise = re.compile(r"\$\s*\^|</?(?:sup|sub)>|[*†‡]|[\x00-\x1f]|[-–—]\s*$", re.I)
+        old_noise = len(noise.findall(old))
+        new_noise = len(noise.findall(text))
+        if old_noise != new_noise:
+            return text if new_noise < old_noise else old
+    normalizer = _norm_en_text if equivalent else fold
+    old_sup = text_channel_support(doc, old, normalizer)
+    new_sup = text_channel_support(doc, text, normalizer)
     if new_sup >= 2 and new_sup > old_sup:
         return text
     # 主标题原样保留、尾部按版面子块补入的内容在渠道原文可查时，属于抽取改善。
-    if fold(old) in fold(text):
-        tail = text[text.find(old) + len(old):].strip(" -–—:：")
+    # 弯/直撇号与大小写异读用归一化比对，避免旧英题被无意义地回退。
+    o = old.replace("’", "'").replace("‘", "'")
+    t = text.replace("’", "'").replace("‘", "'")
+    if o in t:
+        tail = t[t.find(o) + len(o):].strip(" -–—:：")
         if len(tail) >= 12 and text_channel_support(doc, tail, fold) >= 1:
             return text
     if old_sup >= 1 and new_sup < 2:
@@ -1020,23 +1039,6 @@ def strip_english_byline(text, doc=None):
     """英文题名后紧跟的'姓名·姓名 (机构)'署名行不是题名。"""
     for pattern in EN_AUTHOR_TAIL:
         text = pattern.sub("", text)
-    # 尾部独立罗马署名（'... press Shin Seung Bok'）：只有该署名在渠道原文里
-    # 单独成行、且剥离后仍是完整题名时才剥，不碰题名自身的专有名词。
-    if doc and text:
-        tokens = re.findall(r"[A-Z][A-Za-z'-]+", text)
-        standalone = {}
-        for ch, body in doc_channel_texts(doc):
-            for line in body.splitlines():
-                standalone.setdefault(line.strip(), set()).add(ch)
-        for n in (3, 2):
-            if len(tokens) <= n + 4:
-                continue
-            tail = " ".join(tokens[-n:])
-            if not text.endswith(tail) or len(standalone.get(tail, ())) < 2:
-                continue
-            head = text[:-len(tail)].rstrip(" ,;:-–")
-            if len(head.split()) >= 5 and re.search(r"\b(?:of|on|for|and|the|in|with|from)\b", head, re.I):
-                return head
     return text
 
 
@@ -1075,7 +1077,11 @@ def merge_english_subtitles(candidates, ps):
     """同页紧邻的 '- Focusing on ...' 是题名的副题，须与主标题合并。"""
     out = []
     for i, (score, text, u, page) in enumerate(candidates):
-        if re.match(r"^[-–]\s+\S", text):
+        # '- Focusing on …' 是显式副题；无破折号但紧贴上题、以大写开头且未以句号
+        # 收尾的拉丁行同样是断行副题（页宽所限印成两块）。
+        continuation = bool(re.match(r"^[-–]\s+\S", text)) or bool(
+            re.match(r"^[A-Z][A-Za-z“\(]", text) and not re.search(r"[.!?]$", text))
+        if continuation:
             best = None
             height = ps[page - 1]["h"] if 0 < page <= len(ps) else 1000
             for j, (s2, t2, u2, p2) in enumerate(candidates):
@@ -1083,7 +1089,9 @@ def merge_english_subtitles(candidates, ps):
                     continue
                 gap = u["box"][1] - u2["box"][3]
                 if -12 <= gap <= .08 * height and abs(u["box"][0] - u2["box"][0]) < 200:
-                    combined = t2 + " " + text
+                    raw_first = (u.get("main_text") or "").splitlines()[0].strip()
+                    sep = ": " if raw_first.startswith((":", "：")) else " "
+                    combined = t2 + sep + text
                     if len(combined) <= 360:
                         box = [min(u2["box"][0], u["box"][0]), u2["box"][1],
                                max(u2["box"][2], u["box"][2]), u["box"][3]]
@@ -1184,15 +1192,69 @@ def extend_english_title_from_block(ps, front_u, text, doc):
         if gap < -4 or gap > .08 * height:
             continue
         lines = [x.strip() for x in (u.get("main_text") or "").splitlines() if x.strip()]
-        if not lines or not re.match(r"^[-–]\s+\S", lines[0]):
+        if not lines:
             continue
+        dashed = bool(re.match(r"^[-–]\s+\S", lines[0]))
+        if not dashed and not re.match(r"^[A-Z][A-Za-z“\(]", lines[0]):
+            continue  # 非破折号续题必须以大写拉丁词开头
         first = strip_title(lines[0])
         letters = len(re.findall(r"[A-Za-z]", first))
-        if (letters < 20 or re.search(r"[가-힣]|@|www\.|https?://|\b(?:University|College|Institute|Department|Professor|Researcher|Corresponding)\b", first, re.I)
-                or re.match(r"^[-–]\s*(?:Abstract|Keywords?)\b", first, re.I)):
+        if (letters < 20 or len(first) > 240
+                or re.search(r"[가-힣]|@|www\.|https?://|\b(?:University|College|Institute|Department|Professor|Researcher|Corresponding)\b", first, re.I)
+                or re.match(r"^[-–]\s*(?:Abstract|Keywords?)\b", first, re.I)
+                or re.search(r"[.!?]$", first)):
             continue
-        return text.rstrip(" -–—") + " - " + first.lstrip("-– ").strip()
+        return text.rstrip(" -–—") + (" - " if dashed else " ") + first.lstrip("-– ").strip()
     return text
+
+
+def english_title_prefix_candidate(ps, current, doc):
+    key = _norm_en_text(current)
+    if len(key) < 20:
+        return None
+    best = None
+    for page in ps:
+        for u in page.get("unified") or []:
+            if u.get("type") != "Section-header":
+                continue
+            lines = [strip_title(line) for line in (u.get("main_text") or "").splitlines()]
+            lines = [line for line in lines if line and not re.search(r"[|｜┃@]", line)]
+            for end, line in enumerate(lines):
+                if _norm_en_text(line) != key or end == 0:
+                    continue
+                prefix = lines[:end]
+                prefix_text = " ".join(prefix)
+                latin_prefix = re.sub(r"\([^)]*[가-힣][^)]*\)", "", prefix_text)
+                if (re.search(r"[가-힣]", latin_prefix)
+                        or re.match(r"^\s*[<「『(]?\s*(?:예문|예시|keywords?|references?|fig(?:ure)?|table)\b", prefix_text, re.I)
+                        or any(is_abstract(x) or is_keywords(x) or re.search(r"[.!?]$", x) for x in prefix)):
+                    continue
+                text = clean(" ".join(prefix + [line]))
+                added = len(text.split()) - len(current.split())
+                if not (1 <= added <= 20 and len(text) <= 360 and english_titleish(text)):
+                    continue
+                support = english_channel_support(doc, text, page["page"], u.get("box"))
+                if support < 2:
+                    continue
+                score = (support, -added, -page["page"])
+                if best is None or score > best[0]:
+                    best = (score, text, dict(u, page=page["page"]))
+    return best[1:] if best else None
+
+
+_PREFIX_LAYOUTS = frozenset({
+    ("header", 1, "multi", "roman", "normal", "tail", "none", "noissn", "2col"),
+    ("header", 2, "single", "roman", "normal", "first", "none", "noissn", "1col"),
+})
+
+
+def _prefix_matcher(context):
+    return tuple((context.get("fp") or {}).get("cluster_key") or ()) in _PREFIX_LAYOUTS
+
+
+hybrid.register("title_en.multiline_prefix", "title_en", _prefix_matcher,
+                lambda context: english_title_prefix_candidate(
+                    context["ps"], context["current"], context["doc"]))
 
 
 def global_english_title(ps, front_title, front_u, doc):
@@ -1211,7 +1273,8 @@ def global_english_title(ps, front_title, front_u, doc):
         if len(re.findall(r"\b(?:19|20)\d{2}\b", text)) >= 2 or re.match(r"^(?:[IVXⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]{1,5}\.|\d+[.)])\s", text):
             front_title = None
         if front_title and not re.search(r"[가-힣]", re.sub(r"\([^)]*[가-힣][^)]*\)", "", text)) and len(re.findall(r"[A-Za-z]", text)) >= 12 and not re.search(r"<table>|^\[.*/|\b(?:Vol\.?|pp\.)\b|\b(?:Received|Accepted|Revised)\b\s*[:：]?\s+(?:[A-Z][a-z]+,?\s+\d|\d)|^#+|www\.|^\.\s*\d{4}|^[a-z]|^[A-Z][a-z]+,.*\b(?:19|20)\d{2}\b|^\([a-z]\).*Figure\s+\d+|^Figure\s+\d+|^†?\s*Corresponding\s+Author|\bis\s+expected\s+to\b|__|^Tel\s*:|^※\s*Keywords|^\$|\btxtin\b|\b(?:New York|Intermission)\b.*\b(?:19|20)\d{2}\b|\b(?:Universitat|World Englishes|ESP Review|Special Education|Cambridge Scholars)\b.*\b(?:19|20)\d{2}\b", text):
-            return extend_english_title_from_block(ps, front_u, strip_english_byline(text, doc), doc), front_u
+            text = extend_english_title_from_block(ps, front_u, strip_english_byline(text, doc), doc)
+            return text, front_u
     if citation and citation[0]:
         return citation
     candidates = []
@@ -2216,6 +2279,14 @@ def extract_affiliations(p0, title, authors, doc):
         aff = re.sub(r"^(?!한국\s|중국\s|일본\s)[가-힣]{2,4}(?<!대)[*†‡¹²³⁴⁵⁶⁷⁸⁹]*(?:\s*[·•]\s*[가-힣]{2,4}[*†‡¹²³⁴⁵⁶⁷⁸⁹]*)?\s+(?=.*(?:대학교|대학원|연구소|연구원|학과|학부|국방부))", "", aff)
         # 署名行残留在机构名前的人名/音译片段（'리우 커 대구가톨릭대학교' → '대구가톨릭대학교'）
         aff = re.sub(r"^(?!(?:한국|중국|일본|러시아|전)\s)(?:[가-힣]{1,4}(?<!대)\s+)+(?=[가-힣]{2,}(?:대학교|대학원|대학|연구소|연구원|학과|학부|센터)(?![가-힣]))", "", aff)
+        # 机构前的署名残片（'水 李好, 서울대학교 국사학과 박사수료'）: 逗号前是
+        # 1~4 字人名(可含星标/汉字), 逗号后才是机构时, 只保留机构部分。
+        if re.search(r"[,，]", aff):
+            head, tail = re.split(r"[,，]", aff, 1)
+            if (re.fullmatch(r"[\s*∗†‡¹²³⁴⁵⁶⁷⁸⁹]*[一-鿿가-힣][一-鿿가-힣\s]{0,7}[\s*∗†‡¹²³⁴⁵⁶⁷⁸⁹]*", head)
+                    and head.strip() not in ("한국", "중국", "일본", "러시아")
+                    and looks_affil(tail.strip())):
+                aff = tail.strip()
         if looks_affil(aff) and re.search(r"(?:박사|석사)\s*수료", aff):
             for part in re.split(r"(?<=\.)\s+", aff):
                 part = role.sub("", part).strip(" ,·•")
@@ -2499,13 +2570,18 @@ def tail_byline_evidence(ps, title_en):
             if (not text or re.search(r"[가-힣]", text)
                     or title_u.get("type") not in ("Section-header", "Text")):
                 continue
-            folded = title_fold(text)
-            if not any(folded == k or (folded.startswith(k) and len(folded) - len(k) <= 20)
-                       for k in keys):
+            raw_lines = [x for x in text.splitlines() if x.strip()]
+            matched_lines = set()
+            for start in range(len(raw_lines)):
+                for end in range(start, len(raw_lines)):
+                    folded = title_fold(" ".join(raw_lines[start:end + 1]))
+                    if any(folded == k or (folded.startswith(k) and len(folded) - len(k) <= 20)
+                           for k in keys):
+                        matched_lines.update(range(start, end + 1))
+            if not matched_lines:
                 continue
             box = title_u.get("box") or [0, 0, 0, 0]
-            lines = [(x, title_u) for x in text.splitlines()
-                     if x.strip() and not any(title_fold(x).startswith(k) for k in keys)]
+            lines = [(x, title_u) for i, x in enumerate(raw_lines) if i not in matched_lines]
             for u in units:
                 if (u is title_u or u.get("type") in ("Page-header", "Page-footer", "Page-number")):
                     continue
@@ -2616,10 +2692,17 @@ def extract(fp, clusters):
                 en, en_u = (title, fp["title"]) if title and not re.search(r"[가-힣]", title) else ("", None)
                 break
             if roman and en.endswith(roman):
-                en = en[:-len(roman)].rstrip()
+                en = en[:-len(roman)].rstrip(" ,;:-–")
         en = re.sub(r"\s+[A-Z][A-Za-z-]+\s+[A-Z][A-Za-z-]+\s+\$\s*\^\s*\{[^}]*\}\s*\$?$", "", en)
         en = re.sub(r"\s+(?:Military\s+Science\s+and\s+Technology\s+Soldier|Consolidated\s+Maintenance\s+Depot).*$", "", en, flags=re.I)
     en = conservative_title_en(fp["doc"], en)
+    hybrid_context = {"doc": fp["doc"], "fp": fp, "ps": ps, "current": en}
+    (en, en_u), hybrid_selected, hybrid_attempts = hybrid.dispatch(
+        "title_en", hybrid_context, lambda: (en, en_u))
+    if en and en.rstrip().endswith((":", "：")):
+        en = front._join_en_subtitle(en, os.path.join(ROOT, fp["doc"]),
+                                     title_page=en_u.get("page", 1) if en_u else 1,
+                                     toc_fallback=False)
     primary_ko, primary_en = keywords(ps), keywords(ps, True)
     ko_kw = prefer_channel_keywords(primary_ko, channel_keywords(fp["doc"]), fp["doc"])
     en_kw = prefer_channel_keywords(primary_en, channel_keywords(fp["doc"], True), fp["doc"])
@@ -2719,7 +2802,9 @@ def extract(fp, clusters):
     base.update({"layout": {"cluster_id": observed_cluster_id, "observed_cluster_id": observed_cluster_id,
                  "template_id": template["cluster_id"] if matched else None, "template": template,
                  "confidence": 1.0 if matched else .45, "fingerprint": list(key), "title_channel": source,
-                 "profile_rules": layout_profile.RULES_VERSION, "signature_rules": signature.RULES_VERSION},
+                 "profile_rules": layout_profile.RULES_VERSION, "signature_rules": signature.RULES_VERSION,
+                 "hybrid_rules": hybrid.VERSION, "hybrid_selected": hybrid_selected,
+                 "hybrid_attempted": hybrid_attempts},
                  "title": value(title, fp["title"]), "title_en": value(en, en_u, en_u.get("page", 1) if en_u else 1), "authors": authors,
                  "affiliations": affs, "keywords": ko_kw, "keywords_en": en_kw,
                  "abstain": abstain, "abstain_reason": abstain_reason})
@@ -2766,6 +2851,8 @@ def main():
     ap.add_argument("--fingerprints", default=os.path.join(HERE, "fingerprints.jsonl"))
     ap.add_argument("--disable-signature-rules", nargs="*", default=(),
                     help="A/B 开关：关闭指定署名 parser（规则 id 见 signature.RULES）")
+    ap.add_argument("--disable-hybrid-rules", nargs="*", default=(),
+                    help="A/B 开关：关闭指定混合分派规则")
     args = ap.parse_args()
     output = os.path.normcase(os.path.realpath(args.out))
     for path in (args.root, ROOT, layout_mirror(args.root), layout_mirror(ROOT)):
@@ -2774,6 +2861,7 @@ def main():
             ap.error("--out 必须是独立输出目录，不能指向正式产物或工作台镜像")
     configure(args.root, args.out)
     signature.configure_rules(args.disable_signature_rules)
+    hybrid.configure(args.disable_hybrid_rules)
     clusters = load(args.clusters)["cluster_list"]
     with open(args.fingerprints, encoding="utf-8") as fh:
         fps = [json.loads(x) for x in fh if x.strip()]

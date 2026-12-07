@@ -115,7 +115,7 @@ function renderDetail(j) {
     if (!j) { detailEl.innerHTML = '<div class="detail-empty">选择左侧任务后查看管道状态</div>'; return }
     var info = stateInfo(j.state), base = '/out/' + encodeURIComponent(j.doc) + '/';
     var links = (j.state === 'done' || j.state === 'degraded')
-        ? '<div class="links"><a href="' + base + 'index.html" target="_blank">结果总览</a><a href="' + base + 'viewer_compare.html" target="_blank">打开对照查看器 →</a></div>' : '';
+        ? '<div class="links"><a href="' + base + 'metadata.json" target="_blank">最终 JSON</a><a href="' + base + 'viewer_compare.html" target="_blank">打开对照查看器 →</a></div>' : '';
     var steps = PIPELINE.map(function (s, i) {
         var st = statusOf(j.stages, s[0]);
         return '<div class="pipeline-step ' + st[1] + '"><div class="step-top"><span class="step-number">' + (i + 1) + '</span><i class="step-dot"></i></div><h4>' + s[1] + '</h4><div class="step-state">' + st[0] + '</div></div>';

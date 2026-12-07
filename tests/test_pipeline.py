@@ -21,19 +21,143 @@ from tests import golden
 
 
 class RunLogTest(unittest.TestCase):
-    def test_default_hides_debug_details_but_keeps_progress_and_errors(self):
+    def test_window_log_buffer_drops_details_before_warnings_and_results(self):
+        import gui
+        buffer = gui._LogBuffer(limit=3)
+        for line in ("明细 1", "明细 2", "明细 3", "明细 4",
+                     "[paper] [阶段] layoutx_live 警告: 栏目不明确", "[完成] paper"):
+            buffer.append("work", line, gui._log_priority(line))
+        rows, omitted = buffer.take(10)
+        self.assertEqual(3, omitted)
+        self.assertEqual([
+            ("work", "明细 3"),
+            ("work", "[paper] [阶段] layoutx_live 警告: 栏目不明确"),
+            ("work", "[完成] paper"),
+        ], rows)
+        self.assertEqual(([], 0), buffer.take(10))
+
+    def test_window_log_buffer_stays_bounded_during_an_alert_flood(self):
+        import gui
+        buffer = gui._LogBuffer(limit=2)
+        for line in ("[警告] 1", "[警告] 2", "[失败] paper", "[完成] other"):
+            buffer.append("work", line, gui._log_priority(line))
+        self.assertEqual(([("work", "[失败] paper"), ("work", "[完成] other")], 2), buffer.take(10))
+
+    def test_single_log_line_is_capped(self):
+        line = stages.limit_log_line("x" * (stages.LOG_LINE_LIMIT * 2))
+        self.assertEqual(stages.LOG_LINE_LIMIT, len(line))
+        self.assertTrue(line.endswith("…"))
+
+    def test_default_hides_routine_stage_logs_and_keeps_alerts(self):
         import gui
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("KCI_VERBOSE_LOG", None)
             self.assertFalse(gui.keep_run_log("[pipeline] detail"))
             self.assertFalse(gui.keep_run_log("  batch 1/4 已返回 (10 字符)"))
-            self.assertTrue(gui.keep_run_log("[阶段] ner 完成 1s"))
+            self.assertFalse(gui.keep_run_log("[阶段] ner 完成 1s"))
+            self.assertFalse(gui.keep_run_log("[阶段] layoutx_live layoutx 元数据 …"))
+            self.assertFalse(gui.keep_run_log("② 渠道[mineru] 复用缓存(预检, 不占名额)"))
+            self.assertFalse(gui.keep_run_log("  p17  dots    Text  www.kci.go.kr"))
+            self.assertTrue(gui.keep_run_log("[阶段] layoutx_live 警告: ref_yield_guard=RED"))
+            self.assertTrue(gui.keep_run_log("② paddle 云端 API 失败: timeout"))
             self.assertTrue(gui.keep_run_log("batch 1/4 网络错误: timeout"))
 
     def test_verbose_mode_keeps_debug_details(self):
         import gui
         with mock.patch.dict(os.environ, {"KCI_VERBOSE_LOG": "1"}):
             self.assertTrue(gui.keep_run_log("[pipeline] detail"))
+            self.assertTrue(gui.keep_run_log("[阶段] ner 完成 1s"))
+
+    def test_runner_shows_milestones_and_summarizes_all_stages(self):
+        import gui
+        ids = [stage for stage in stages.ORDER if stage != "ner"]
+        results = {stage: {"ok": True, "elapsed": 0} for stage in ids}
+        results["acquire"]["log_details"] = {"ocr_sources": dict.fromkeys(gui.CH, "API缓存")}
+        results["unify"]["log_details"] = {"quality_warning": "未对齐块 7.50%（目标 ≤ 2%）"}
+        results["layoutx_live"]["elapsed"] = 1
+        milestone_details = {
+            "acquire": "已获取: 三路缓存",
+            "merge": "merged: 32 页 / 779 块",
+            "unify": "映射覆盖率 98.07% · 一对一 67.00% · 未对齐 15 组（7.50%，目标 ≤ 2%）",
+        }
+
+        def fake_run(job, log, **_):
+            for stage in job["ids"]:
+                log("[阶段] %s %s …" % (stage, stages.BY_ID[stage][2]))
+                log("[阶段] %s 完成 0s %s" % (stage, milestone_details.get(stage, "明细")))
+            log("    p17  dots    Text  www.kci.go.kr")
+            return {"ok": True, "results": results}
+
+        logs = []
+        with mock.patch.dict(os.environ, {"KCI_VERBOSE_LOG": "0"}), \
+                mock.patch.object(stages, "run_one_child", side_effect=fake_run), \
+                mock.patch.object(gui, "append_history"):
+            gui.Runner(logs.append)._run_one("paper", None, ids, (), "test")
+        self.assertEqual(5, len(logs))
+        self.assertEqual("[OCR] paper · 三路缓存", logs[0])
+        self.assertEqual("[合并] paper · 32 页 · 779 块", logs[1])
+        self.assertIn("未对齐 15 组（7.50%，目标 ≤ 2%）", logs[2])
+        self.assertEqual("[元数据] paper · 开始抽取", logs[3])
+        self.assertIn("%d/%d 段成功" % (len(ids), len(ids)), logs[4])
+        self.assertIn("元数据 1s", logs[4])
+        self.assertIn("对照查看器已更新", logs[4])
+
+    def test_runner_failure_names_the_stage_and_reason_once(self):
+        import gui
+        result = {"ok": False, "error": "输入缺页", "results": {
+            "unify": {"ok": False}, "viewer": {"ok": False, "skipped": True}}}
+
+        def fake_run(job, log, **_):
+            log("[阶段] unify 失败 0s: 输入缺页")
+            return result
+
+        logs = []
+        with mock.patch.dict(os.environ, {"KCI_VERBOSE_LOG": "0"}), \
+                mock.patch.object(stages, "run_one_child", side_effect=fake_run), \
+                mock.patch.object(gui, "append_history"):
+            gui.Runner(logs.append)._run_one("paper", None, ["unify", "viewer"], (), "test")
+        self.assertEqual(1, len(logs))
+        self.assertIn("归一化层 · 输入缺页", logs[0])
+
+    def test_quiet_review_keeps_errors(self):
+        from layoutx import adaptation_signals
+        logs = []
+        state = {"reviewed": 1, "upserts": 0, "removed": 0, "stale": 0, "errors": {}}
+        with mock.patch.object(adaptation_signals, "review_batch", return_value=state):
+            stages.review_layout_signals("out", ["paper"], logs.append, quiet=True)
+            self.assertEqual([], logs)
+            state["errors"] = {"paper": "元数据读取失败"}
+            stages.review_layout_signals("out", ["paper"], logs.append, quiet=True)
+        self.assertEqual(1, len(logs))
+        self.assertIn("1 篇读取失败", logs[0])
+
+    def test_heartbeat_starts_at_fifteen_seconds_and_resets_when_idle(self):
+        import gui
+        app = mock.Mock(_webapp_on=False, _was_busy=False, _last_beat=0, _running_view_key=((), ()))
+        app.runner.status.return_value = "处理中"
+        app.runner.timing_totals.return_value = (0, 0)
+        app.runner.running = app.runner.queued = {}
+        app.runner.cur_doc.return_value = "paper"
+        for elapsed in (0, 14, 15, 16, 30, None, 14, 15):
+            app.runner.is_busy.return_value = elapsed is not None
+            app.runner.elapsed.return_value = elapsed
+            gui.App._tick_status(app)
+        self.assertEqual([mock.call("[心跳] 正在跑 paper, 已 15s"),
+                          mock.call("[心跳] 正在跑 paper, 已 30s"),
+                          mock.call("[心跳] 正在跑 paper, 已 15s")], app._log.call_args_list)
+
+    def test_refresh_only_logs_new_document_count(self):
+        import gui
+        ws = mock.Mock(root="work")
+        app = mock.Mock(_scan_gen=1, _qc_generation=0, _fill_gen=0, _logged_scan_counts={})
+        app._scan_queue = gui.queue.Queue()
+        app._visible_docs.return_value = []
+        for docs in ({"one": {}}, {"one": {}}, {"one": {}, "two": {}}):
+            app._scan_queue.put((1, ws, docs, {}, None))
+        with mock.patch.dict(os.environ, {"KCI_VERBOSE_LOG": "0"}):
+            gui.App._drain_scan(app)
+        self.assertEqual([mock.call("[载入] 已扫描 1 篇, 表格分批填充中"),
+                          mock.call("[载入] 已扫描 2 篇, 表格分批填充中")], app._log.call_args_list)
 
 
 class NerFoldMapTest(unittest.TestCase):
@@ -94,12 +218,18 @@ class UnifiedSafetyTest(unittest.TestCase):
                 mock.patch.object(pipeline, "adapt_mineru", return_value={0: []}), \
                 mock.patch.object(pipeline, "adapt_dots", return_value={0: []}), \
                 mock.patch.object(pipeline, "adapt_paddle", return_value={0: []}), \
-                mock.patch.object(pipeline, "build_viewer"), \
                 mock.patch.object(pipeline, "build_compare_viewer") as compare, \
                 mock.patch.object(merge_out, "merge_doc", return_value={"pages": 1, "blocks": 0}):
             pipeline.main([str(self.root / "paper.pdf"), "--out", str(self.doc_dir),
                            "--channels", str(self.cfg), *extra])
         return compare
+
+    def test_stale_single_channel_viewers_are_removed(self):
+        for ch in ("mineru", "dots", "paddle"):
+            (self.doc_dir / ("viewer_%s.html" % ch)).write_text("stale", encoding="utf-8")
+        self._run_main()
+        for ch in ("mineru", "dots", "paddle"):
+            self.assertFalse((self.doc_dir / ("viewer_%s.html" % ch)).exists())
 
     def test_no_unify_preserves_existing_directory(self):
         (self.doc_dir / "merged.json").write_text(json.dumps({
@@ -597,9 +727,24 @@ class StageRunTest(unittest.TestCase):
         self.assertEqual(b'{"legacy":true}', (self.doc_dir / extended.BASELINE_DIR / audit.name).read_bytes())
         self.assertEqual(json.loads(previous), extended.read_baseline(str(self.doc_dir)))
 
+    def test_final_metadata_contains_all_ner_records(self):
+        import final_output
+        import workspaces
+
+        (self.doc_dir / "metadata.json").write_text('{"doc":"paper"}', encoding="utf-8")
+        ner_dir = pathlib.Path(workspaces.entity_output(str(self.out_root)), "paper")
+        ner_dir.mkdir(parents=True)
+        records = [{"kind": "org", "name": "Example University"},
+                   {"kind": "software", "name": "SPSS"}]
+        (ner_dir / "ner_lite.json").write_text(json.dumps({"records": records}), encoding="utf-8")
+        self.assertEqual(final_output.sync_metadata("paper", str(self.out_root)), 2)
+        metadata = json.loads((self.doc_dir / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(metadata["entities"], records)
+
     def test_retired_stage_is_rejected_before_any_write(self):
         self.assertIn(stages.ACTIVE_METADATA_ID, stages.ORDER)
         self.assertNotIn("front", stages.BY_ID)
+        self.assertNotIn("adapt", stages.BY_ID)
         with mock.patch.dict(stages.RUNNERS, {"front": mock.Mock()}) as runners:
             outcome = stages.run("paper", ["m3", "front"], out_root=str(self.out_root))
             runners["front"].assert_not_called()
@@ -608,10 +753,10 @@ class StageRunTest(unittest.TestCase):
         self.assertIn("front", outcome["error"])
 
     def test_lean_convergence_chain_excludes_fetch_ocr_and_llm_stages(self):
-        self.assertEqual(stages.LEAN_IDS, list(stages.META_IDS) + ["viewer", "index"])
+        self.assertEqual(stages.LEAN_IDS, list(stages.META_IDS) + ["viewer"])
         for sid in ("render", "acquire", "adapt", "ner", "refs", "frefs", "front", "abs", "issue", "cspan"):
             self.assertNotIn(sid, stages.LEAN_IDS)
-        for sid in ("m3", stages.ACTIVE_METADATA_ID, "viewer", "index"):
+        for sid in ("m3", stages.ACTIVE_METADATA_ID, "viewer"):
             self.assertIn(sid, stages.LEAN_IDS)
 
     def test_first_run_rechecks_dependencies_and_executes_full_chain(self):
@@ -652,18 +797,17 @@ class StageRunTest(unittest.TestCase):
     def test_missing_dependency_fails_instead_of_reporting_partial_success(self):
         (self.doc_dir / "pages").mkdir()
         (self.doc_dir / "pages" / "page_0.jpg").write_bytes(b"jpg")
-        index = mock.Mock(return_value="index")
-        with mock.patch.dict(stages.RUNNERS, {"viewer": mock.Mock(), "index": index}, clear=True), \
+        viewer = mock.Mock(return_value="viewer")
+        with mock.patch.dict(stages.RUNNERS, {"viewer": viewer}, clear=True), \
                 mock.patch.object(stages, "_check_registry"), \
                 mock.patch.object(stages, "_sizes", return_value=[(100, 100)]):
-            result = stages.run("paper", ["viewer", "index"], pdf=str(self.pdf),
+            result = stages.run("paper", ["viewer"], pdf=str(self.pdf),
                                 out_root=str(self.out_root), log=lambda _s: None)
 
         self.assertFalse(result["ok"])
         self.assertIn("merged", result["error"])
         self.assertFalse(result["results"]["viewer"]["ok"])
-        self.assertTrue(result["results"]["index"]["skipped"])
-        index.assert_not_called()
+        viewer.assert_not_called()
 
     def test_workbench_builds_document_table_and_log_on_startup(self):
         try:
@@ -850,7 +994,7 @@ class StageRunTest(unittest.TestCase):
         finally:
             app.destroy()
 
-    def test_workbench_does_not_call_index_without_metadata_complete(self):
+    def test_workbench_requires_final_metadata_for_completion(self):
         try:
             import gui
         except ImportError as exc:
@@ -859,7 +1003,6 @@ class StageRunTest(unittest.TestCase):
         uploads = self.root / "uploads"
         uploads.mkdir()
         (uploads / "paper.pdf").write_bytes(b"pdf")
-        (self.doc_dir / "index.html").write_text("ok", encoding="utf-8")
         for ch in ("mineru", "dots", "paddle"):
             raw = self.doc_dir / "raw" / ch
             raw.mkdir(parents=True)
@@ -890,14 +1033,14 @@ class RunnerStopTest(unittest.TestCase):
         with mock.patch.object(gui.stages, "run_one_child", side_effect=fake_run), \
                 mock.patch.object(gui, "append_history"):
             runner = gui.Runner(logs.append, parallel=1)
-            self.assertTrue(runner.submit("doc1", "doc1.pdf", ["index"]))
+            self.assertTrue(runner.submit("doc1", "doc1.pdf", ["viewer"]))
             self.assertTrue(started.wait(2))
-            runner.submit("doc2", "doc2.pdf", ["index"])
-            runner.submit("doc3", "doc3.pdf", ["index"])
+            runner.submit("doc2", "doc2.pdf", ["viewer"])
+            runner.submit("doc3", "doc3.pdf", ["viewer"])
 
             running, cancelled = runner.stop_after_current()
             self.assertEqual((running, cancelled), (1, 2))
-            self.assertFalse(runner.submit("doc4", "doc4.pdf", ["index"]))
+            self.assertFalse(runner.submit("doc4", "doc4.pdf", ["viewer"]))
             self.assertTrue(runner.is_busy())
             gate.set()
             deadline = time.time() + 3
@@ -1247,10 +1390,10 @@ class WorkspaceTest(unittest.TestCase):
                 mock.patch.object(gui, "append_history"):
             runner = gui.Runner(logs.append, parallel=2, out_root=os.path.join(tmp, "main"),
                                 history_fp=os.path.join(tmp, "main.jsonl"))
-            runner.submit("one", "one.pdf", ["index"])
+            runner.submit("one", "one.pdf", ["viewer"])
             runner.out_root = os.path.join(tmp, "lab")
             runner.history_fp = os.path.join(tmp, "lab.jsonl")
-            runner.submit("two", "two.pdf", ["index"])
+            runner.submit("two", "two.pdf", ["viewer"])
             deadline = time.time() + 5
             while len(calls) < 2 and time.time() < deadline:
                 time.sleep(0.05)
@@ -1286,8 +1429,8 @@ class WorkspaceTest(unittest.TestCase):
                     return {"ok": True, "results": {}, "error": ""}
                 with mock.patch.object(gui.stages, "run_one_child", side_effect=fake_run), \
                         mock.patch.object(gui, "append_history"):
-                    self.assertTrue(r1.submit("same", "one.pdf", ["index"]))
-                    self.assertTrue(r2.submit("same", "two.pdf", ["index"]))
+                    self.assertTrue(r1.submit("same", "one.pdf", ["viewer"]))
+                    self.assertTrue(r2.submit("same", "two.pdf", ["viewer"]))
                 app._log("one-log", workspace_root=one.root)
                 app._log("two-log", workspace_root=two.root)
                 app._drain()
@@ -1519,7 +1662,7 @@ class DashboardTest(unittest.TestCase):
                 pipeline.log("  ner_lite| batch 0 网络错误: HTTP Error 401")
                 pipeline.log("⑥ ner_lite: 提名 0 准入 0 记录 0")
                 os.makedirs(os.path.join(webapp.OUT, doc), exist_ok=True)
-                pathlib.Path(webapp.OUT, doc, "index.html").write_text("ok", encoding="utf-8")
+                pathlib.Path(webapp.OUT, doc, "metadata.json").write_text("{}", encoding="utf-8")
 
             with mock.patch.object(webapp, "JOBS", jobs), \
                     mock.patch.object(webapp, "OUT", tmp), \
@@ -1542,7 +1685,8 @@ class DashboardTest(unittest.TestCase):
     def test_same_document_has_only_one_active_job(self):
         import webapp
         jobs = {}
-        with mock.patch.object(webapp, "JOBS", jobs):
+        with mock.patch.object(webapp, "JOBS", jobs), \
+                mock.patch.object(webapp, "_journal"):
             self.assertTrue(webapp._create_job_if_absent("j1", "paper"))
             self.assertFalse(webapp._create_job_if_absent("j2", "paper"))
             self.assertEqual(len(jobs), 1)

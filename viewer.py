@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""单渠道/1:3 对照查看器、轻量 Markdown/TeX 渲染与 metadata 面板。
+"""1:3 对照查看器、轻量 Markdown/TeX 渲染与 metadata 面板。
 
 不读取或改写 OCR 数据；pipeline.py 保留同名 re-export。
 """
 import os, re, io, json, html, hashlib
 import qc   # 公共判据(正文/机构三源)唯一实现处, 2026-11-17 收敛
+from odps.viewer_panel import viewer_panel_markup
 from pipeline_io import _cin, _fold_sym, _gdice, _iou
 
 NS = {"Section-header":"sec","Text":"txt","Footnote":"ftn","Picture":"pic","Caption":"cap",
@@ -142,59 +143,6 @@ document.addEventListener('click',function(e){var j=e.target.closest?e.target.cl
  var id=el.dataset.b;act(id,true);setTimeout(function(){if(pinned!==id)act(id,false);},1600);});
 """
 
-
-VIEWER_TMPL = u"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
-<title>@@TITLE@@</title>
-<style>
-body{font-family:"Microsoft YaHei",sans-serif;margin:0;background:#f4f5f7;color:#222}
-header{position:sticky;top:0;background:#1f2937;color:#fff;padding:10px 18px;z-index:9}
-header b{font-size:15px}nav{display:inline-block;margin-left:16px}
-nav a{color:#9ca3af;margin:0 4px;text-decoration:none;font-size:14px}nav a:hover{color:#fff}
-.back{color:#fbbf24;margin-right:12px;text-decoration:none}
-.wrap{max-width:1560px;margin:0 auto;padding:14px}
-section{margin:20px 0}h2{font-size:15px;color:#374151;border-left:4px solid #2563eb;padding-left:8px}
-.stat{color:#6b7280;font-weight:normal;font-size:12px;margin-left:10px}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.pane{background:#fff;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden}
-.ptitle{background:#eef2ff;color:#3730a3;font-size:12px;padding:5px 10px;border-bottom:1px solid #e5e7eb}
-.imgw{position:relative}
-.imgw img{width:100%;display:block}
-.imgw svg{position:absolute;left:0;top:0;width:100%;height:100%}
-.r{fill-opacity:.14;stroke-width:1.2,stroke-opacity:.9;cursor:pointer;vector-effect:non-scaling-stroke}
-.r.txt{fill:#6b7280;stroke:#6b7280}.r.sec{fill:#2563eb;stroke:#2563eb}
-.r.ftn{fill:#d97706;stroke:#d97706}.r.pic{fill:#7c3aed;stroke:#7c3aed}
-.r.cap{fill:#0891b2;stroke:#0891b2}.r.hd,.r.ft,.r.pn{fill:none;stroke:#dc2626;stroke-dasharray:5 3}
-.r.tbl{fill:#059669;stroke:#059669}.r.fm{fill:#db2777;stroke:#db2777}
-.r.on{fill-opacity:.38;stroke-opacity:1;stroke-width:3.2}
-.txt{padding:8px 10px;max-height:980px;overflow:auto;font-size:14px;line-height:1.8}
-.blk table{border-collapse:collapse;margin:4px 0;font-size:12px}.blk td,.blk th{border:1px solid #d1d5db;padding:2px 6px}
-.blk{border-left:4px solid #e5e7eb;padding:4px 8px;margin:4px 0;border-radius:0 6px 6px 0;cursor:pointer;background:#fafafa}
-.blk .tag{display:inline-block;font-size:10px;color:#9ca3af;border:1px solid #e5e7eb;border-radius:4px;padding:0 5px;margin-right:6px;background:#fff}
-.blk.on{background:#fef9c3;box-shadow:0 0 0 2px #f59e0b inset}
-.blk.emp{background:#fef2f2;border-left-color:#dc2626}
-.bad{background:#fee2e2;color:#dc2626;padding:0 3px;border-radius:3px;font-weight:bold}
-a.bad,a.empf{cursor:pointer;text-decoration:none}
-.empf{background:#f3e8ff;color:#7c3aed;padding:0 5px;border-radius:3px;font-weight:bold;font-size:12px}
-i.fr{font-style:normal;white-space:nowrap}
-.tcap{font-size:12px;color:#374151;padding:3px 0 5px;font-weight:bold}
-.pfig img{max-width:100%;border:1px solid #e5e7eb;border-radius:4px;display:block}
-svg.picr{width:100%;height:auto;display:block;border:1px solid #e5e7eb;border-radius:4px;background:#fff}
-.r.emp{stroke:#dc2626;stroke-dasharray:4 3}
-.lg{display:inline-block;margin-left:14px;font-size:12px}.lg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 3px;vertical-align:-1px}
-.fullmd{padding:14px 18px;font-size:14px;line-height:1.9;max-width:1100px;margin:0 auto;background:#fff;min-height:600px}
-</style></head><body>
-<header><a class="back" href="index.html">‹ 三渠道总览</a><b>@@TITLE@@</b><nav>跳页：@@NAV@@</nav>@@LAYBTN@@
-<span class="lg"><i style="background:#2563eb"></i>标题 <i style="background:#6b7280"></i>正文 <i style="background:#d97706"></i>脚注 <i style="background:#7c3aed"></i>图片 <i style="background:#0891b2"></i>图注 <i style="background:#059669"></i>表格 <i style="background:#fff;border:1px dashed #dc2626"></i>页眉页脚页码 <i style="background:#fee2e2;border:1px solid #dc2626"></i>空块</span>
-</header>
-@@BODY@@
-<script>
-@@CORE@@
-var ghide=null;   /* _JS_CORE 的 clearTimeout(ghide) 在这里也要有定义 */
-function scheduleHide(){}
-function hideAllMasks(){}
-function showPinned(){}
-</script>
-</body></html>"""
 
 _TAB_BAD = re.compile(r"</?(script|style|iframe|object|embed|form|button|a|link|meta)\b[^>]*>", re.I)
 _TAB_ON = re.compile(r"\son\w+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", re.I)
@@ -336,65 +284,6 @@ def _blk_text(b, img_prefix=None, page_img=None):
     return '<span style="color:#9ca3af;font-style:italic">%s</span>' % ph
 
 
-def build_viewer(out_fp, title, sizes, per_page=None, md_text=None, calib_note=None, img_prefix=None):
-    n = len(sizes)
-    nav = "".join('<a href="#p%d">%d</a>' % (i, i+1) for i in range(n))
-    secs, data = [], {}
-    if md_text is None:
-        for p in range(n):
-            W, H = sizes[p]
-            blocks = (per_page or {}).get(p) or []
-            if blocks:
-                rb, rects = [], []
-                nemp, first_emp, first_ffd = 0, None, None
-                for i, b in enumerate(blocks):
-                    bid = "%d_%d" % (p, i)
-                    raw = b.get("text") or ""
-                    data[bid] = {"cat": b["cat"], "txt": raw[:60]}
-                    is_emp = not raw.strip() and b.get("cat") != "Picture"
-                    if is_emp:
-                        nemp += 1; first_emp = first_emp or bid
-                    if "\ufffd" in raw:
-                        first_ffd = first_ffd or bid
-                    anchor = ""
-                    if bid == first_emp: anchor = ' id="emp_%s"' % bid
-                    elif bid == first_ffd: anchor = ' id="ffd_%s"' % bid
-                    cls = "blk emp" if is_emp else "blk"
-                    rb.append('<div class="%s" data-b="%s"%s><span class="tag">%s</span>%s</div>' % (cls, bid, anchor, _tag(b), _blk_text(b, img_prefix, ("pages/page_%d.jpg" % p, (W, H)))))
-                    box = b["box"]
-                    rcls = NS.get(b["cat"], "txt") + (" emp" if is_emp else "")
-                    rects.append('<rect data-b="%s" class="r %s" x="%s" y="%s" width="%s" height="%s"/>' % (
-                        bid, rcls, box[0], box[1], max(2, box[2]-box[0]), max(2, box[3]-box[1])))
-                fffd = sum((b.get("text") or "").count("\ufffd") for b in blocks)
-                flag = ""
-                if fffd:
-                    flag += ' <a class="bad jump" data-t="ffd_%s" title="跳到本页首个含错误字符的块">FFFD×%d</a>' % (first_ffd, fffd)
-                if nemp:
-                    flag += ' <a class="empf jump" data-t="emp_%s" title="跳到本页首个空块">空块×%d</a>' % (first_emp, nemp)
-                body = '''<div class="grid">
-  <div class="pane"><div class="ptitle">原文件（悬停/点击区块联动）</div>
-   <div class="imgw"><img src="pages/page_%d.jpg"/><svg viewBox="0 0 %d %d" preserveAspectRatio="none">%s</svg></div></div>
-  <div class="pane"><div class="ptitle">解析输出（块级）</div><div class="txt">%s</div></div>
- </div>''' % (p, W, H, "".join(rects), "\n".join(rb))
-            else:
-                flag = ""
-                body = '''<div class="grid">
-  <div class="pane"><div class="ptitle">原文件</div><img src="pages/page_%d.jpg"/></div>
-  <div class="pane"><div class="ptitle">解析输出</div><div class="txt" style="color:#9ca3af">该渠道此页无结构化输出</div></div>
- </div>''' % p
-            secs.append('<section id="p%d"><h2>第 %d 页%s <span class="stat" id="st_p%d"></span></h2>%s</section>' % (p, p+1, flag, p, body))
-        body_html = '<div class="wrap">%s</div>' % "\n".join(secs)
-    else:
-        body_html = '<div class="fullmd">%s</div>' % md2html(md_text)
-    v = VIEWER_TMPL.replace("@@CORE@@", _JS_CORE).replace("@@TITLE@@", title).replace("@@NAV@@", nav)
-    v = v.replace("@@LAYBTN@@", "")
-    v = v.replace("@@BODY@@", body_html).replace("@@DATA@@", json.dumps(data, ensure_ascii=False))
-    if calib_note:
-        v = v.replace("<head>", "<head>\n<!-- calib: %s -->" % calib_note, 1)
-    with io.open(out_fp, "w", encoding="utf-8") as fh:
-        fh.write(v)
-    return len(data)
-
 COMPARE_TMPL = u"""<!DOCTYPE html><html lang="zh"><head><meta charset="utf-8">
 <title>@@TITLE@@</title>
 <style>
@@ -510,7 +399,7 @@ svg.picr{width:100%;height:auto;display:block;border:1px solid #e5e7eb;border-ra
 .dot.m{background:#60a5fa}.dot.d{background:#fbbf24}.dot.p{background:#34d399}
 .lg{display:inline-block;margin-left:14px;font-size:12px}.lg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 3px;vertical-align:-1px}
 </style></head><body>
-<header><a class="back" href="index.html">‹ 三渠道总览</a><b>@@TITLE@@</b><nav>跳页：@@NAV@@</nav>@@LAYBTN@@
+<header><b>@@TITLE@@</b><nav>跳页：@@NAV@@</nav>@@LAYBTN@@
 <span class="lg"><i style="background:#2563eb"></i>标题 <i style="background:#6b7280"></i>正文 <i style="background:#d97706"></i>脚注 <i style="background:#7c3aed"></i>图片 <i style="background:#0891b2"></i>图注 <i style="background:#059669"></i>表格 <i style="background:#fff;border:1px dashed #dc2626"></i>页眉页脚页码 <i style="background:#fee2e2;border:1px solid #dc2626"></i>空块</span>
 </header>
 @@BODY@@
@@ -657,7 +546,7 @@ if(lb){lb.onclick=function(){document.body.classList.toggle('boxov');lb.classLis
  if(location.hash==='#meta'){document.body.classList.add('boxov');lb.classList.add('on');}}
 </script>
 <div id="citepop"><div id="citepoptitle">原图块定位</div><svg id="citesvg" preserveAspectRatio="xMidYMid meet"></svg></div>
-</body></html>"""
+@@ODPS_PANEL@@</body></html>"""
 
 def _dice_verdict(d):
     """dice 值配色结论(深色遮罩底色上的可读色)。"""
@@ -787,13 +676,20 @@ def _esc(s):
     return html.escape(str(s if s is not None else ""), quote=False)
 
 
-def _mf_row(lv, uid, inner, box=None):
+def _mf_preview(value, limit):
+    """列表预览：超长时显式加省略号，并把全文挂到 title 提示，避免看起来像抽取残缺。"""
+    s = str(value or "")
+    return (_esc(s), None) if len(s) <= limit else (_esc(s[:limit]) + "…", s)
+
+
+def _mf_row(lv, uid, inner, box=None, tip=None):
     """metadata 行(总览/本页横带共用, 2026-11-10 收敛双份闭包): 置信色条 + 可选证据 uid 锚。
     box=[page,x1,y1,x2,y2] 时另写字段级定位(如合并块内的作者行), 查看器悬停/点击优先于整块。"""
     u = ' data-u="%s"' % html.escape(str(uid), quote=True) if uid else ""
     b = ' data-bx="%s"' % html.escape(",".join(str(float(x)) for x in box), quote=True) \
         if box and len(box) == 5 else ""
-    return '<div class="mf %s"%s%s>%s</div>' % (lv, u, b, inner)
+    t = ' title="%s"' % html.escape(str(tip), quote=True) if tip else ""
+    return '<div class="mf %s"%s%s%s>%s</div>' % (lv, u, b, t, inner)
 
 
 def _mf_dot():
@@ -916,12 +812,14 @@ def _meta_cell(meta, pno, audit=None, evidence=None):
 
     t = meta.get("title") or {}
     if t.get("value") and (t.get("page") or 1) == pno:
+        pv, tip = _mf_preview(t["value"], 90)
         grp.append(("题录", _mf_row((t.get("confidence") or {}).get("level", "mid"), _uid(t["value"], t.get("uid")),
-                                 _mf_dot() + "<b>标题</b> " + esc(t["value"][:90]))))
+                                 _mf_dot() + "<b>标题</b> " + pv, tip=tip)))
     te = meta.get("title_en") or {}
     if te.get("value") and (te.get("page") or 1) == pno:
+        pv, tip = _mf_preview(te["value"], 90)
         grp.append(("题录", _mf_row((te.get("confidence") or {}).get("level", "mid"), _uid(te["value"], te.get("uid")),
-                                 _mf_dot() + "<b>标题(英)</b> " + esc(te["value"][:90]))))
+                                 _mf_dot() + "<b>标题(英)</b> " + pv, tip=tip)))
     aus = [a for a in (meta.get("authors") or []) if (a.get("page") or 1) == pno]
     for a in aus:
         nm = a.get("name") or ""
@@ -1175,12 +1073,14 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None):
 
     t = meta.get("title") or {}
     if t.get("value"):
+        pv, tip = _mf_preview(t["value"], 120)
         grp.append(("题录", _mf_row((t.get("confidence") or {}).get("level", "mid"), _uid(t["value"], t.get("uid")),
-                                 _mf_dot() + "<b>标题</b> " + _pg_hint(t) + esc(t["value"][:120]))))
+                                 _mf_dot() + "<b>标题</b> " + _pg_hint(t) + pv, tip=tip)))
     te = meta.get("title_en") or {}
     if te.get("value"):
+        pv, tip = _mf_preview(te["value"], 120)
         grp.append(("题录", _mf_row((te.get("confidence") or {}).get("level", "mid"), _uid(te["value"], te.get("uid")),
-                                 _mf_dot() + "<b>标题(英)</b> " + _pg_hint(te) + esc(te["value"][:120]))))
+                                 _mf_dot() + "<b>标题(英)</b> " + _pg_hint(te) + pv, tip=tip)))
     aus = meta.get("authors") or []
     for a in aus:
         nm = a.get("name") or ""
@@ -1524,6 +1424,7 @@ def build_compare_viewer(out_fp, title, sizes, per_ch, src_dirs=None, unified_pa
         ubox.setdefault(gid, {"box": None})
         ubox[gid]["panes"] = g["panes"]
     v = v.replace("@@UBOX@@", json.dumps(ubox, ensure_ascii=False))
+    v = v.replace("@@ODPS_PANEL@@", viewer_panel_markup(out_fp))
     with io.open(out_fp, "w", encoding="utf-8") as fh:
         fh.write(v)
     return len(data)

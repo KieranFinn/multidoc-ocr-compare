@@ -1,14 +1,15 @@
 # 版面画像说明书（layout profile）
 
-> 规则版本：`profile-v1` / `signature-v3`。本文件描述画像维度、每种署名写法的解析策略和证据要求。
-> 画像只描述文档自身，不做字段抽取；策略分派发生在通用抽取无结果时。
+> 规则版本：`profile-v1` / `signature-v3` / `hybrid-v1`。本文件描述画像维度、每种署名写法的解析策略和证据要求。
+> 画像只描述文档自身，不做字段抽取；混合分派先识别版面，命中已准入规则后专用先产候选，未命中或候选未过证据门槛时回退通用抽取。
 
 ## 1. 设计原则
 
 1. **相对量**：所有几何特征以页宽 `w`、页高 `h` 或标题框高度 `th` 为分母；没有绝对像素阈值。
 2. **画像驱动**：连续特征（比例、块数、渠道支持率）+ 离散标签（title_zone / byline_shape / signature_styles / columns / channel_agreement / issn / abstract_pos / keyword_pos）。
+   DOI 前缀或刊名族只能与稳定形态共同限定规则适用范围，不得单独触发规则或替代字段证据。
 3. **证据优先**：每个 parser 必须给出 `evidence`（原文行、框坐标、跨渠道票数）；票数不足直接弃权，不硬出结果。
-4. **可回滚**：规则注册表 `profile.PROFILE_RULES` / `signature.RULES` 标注适用画像、证据来源、引入原因；抽取入口支持 `--disable-signature-rules` 单独关闭某条规则做 A/B。
+4. **可回滚**：规则注册表 `profile.PROFILE_RULES` / `signature.RULES` 标注适用画像、证据来源、引入原因；抽取入口支持 `--disable-signature-rules` 单独关闭某条规则做 A/B。混合分派规则由 `layoutx/hybrid.py` 注册，使用 `--disable-hybrid-rules` 独立关闭，并在 metadata 的 `layout.hybrid_rules/hybrid_selected/hybrid_attempted` 记录版本与分派结果。
 
 ## 2. 画像维度
 
@@ -65,6 +66,8 @@
 
 ## 5. 置信度与弃权
 
+- 对外标量字段的 `confidence.level` 只表示**多渠道一致性**，不表示字段正确性；多渠道一致仍可能共同出错。
+- 规则来源、单渠道证据和内部解析评分分别记录在 `confidence.source`、`evidence` 或内部字段中，不得仅凭规则命中或单渠道读法把对外一致性标为 `high`。
 - 标量字段通常包含 `value` 和 `confidence`；作者补捞项可带 `_parser`、`_confidence`、`evidence.channel_votes`。
 - 弃权原因包括无可用模板 `no_template` 和缺少作者证据 `no_author_evidence`。
 - 弃权率由 `compare.py` 输出的 diff 中 `abstain` 字段统计；弃权样本的错误率以同一样本的字段级 `new_worse` 作为可测代理（无全量人工真值，不外推人工准确率）。
@@ -83,7 +86,16 @@ python layoutx/compare.py --root <out目录> --new <new目录> --manual - --diff
 
 # A/B 关闭单条规则
 python layoutx/extract.py ... --disable-signature-rules pipe_sep roman_star
+python layoutx/extract.py ... --disable-hybrid-rules title_en.multiline_prefix
 ```
+
+## 7. 当前已准入的混合分派规则
+
+| 规则 ID | 生效字段 | 适用指纹 | 证据与拒绝边界 |
+|---|---|---|---|
+| `title_en.multiline_prefix` | `title_en` | `header / multi / roman / normal / tail / none / noissn / 2col`；`header / single / roman / normal / first / none / noissn / 1col` | 初筛 89 个候选，最终采用 `13563558`、`13623312` 两个已核样本。仅允许同一 `Section-header` 块内的英文前缀＋当前英题，完整读法至少两渠道支持。韩文前缀、`KEYWORDS` 等栏目头、例句、摘要、署名和单渠道读法均拒绝；`13570876` 的 `KEYWORDS` 前缀为反例。 |
+
+启用该规则时，两个样本均恢复完整英题；关闭 `title_en.multiline_prefix` 后回退到各自旧值。其它指纹仍走通用路径。规则注册在 `layoutx/extract.py`，实际分派由 `layoutx/hybrid.py` 执行，metadata 的 `layout.hybrid_selected` 记录是否真正采用。
 
 对照程序优先读取文档目录的 `_legacy_metadata/metadata.json`。仍在使用旧引擎的正式元数据也可作基线；已发布 layoutx 且未留存旧基线的篇目计入 `missing_baseline`。
 

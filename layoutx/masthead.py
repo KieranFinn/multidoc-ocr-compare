@@ -447,6 +447,11 @@ _PRINTED_KO_NAME = re.compile(r"[가-힣一-鿿][가-힣一-鿿0-9·ㆍ・:：&(
 _JOURNAL_NAME_SUFFIX = re.compile(r"(?:학회지|학술지|학보|논문지|학연구|저널|논총|학지)$")
 _PRINTED_PUBLISHER_SUFFIX = re.compile(r"(?:학회|협회|학술원|연구원|연구소)$")
 _HANGUL_AUTHOR_SEQUENCE = re.compile(r"[가-힣]{2,4}(?:[,·ㆍ][가-힣]{2,4}){1,5}")
+_PRINTED_NLM_CITATION = re.compile(r"\s+(?:19|20)\d{2}\s*;\s*\d{1,4}(?:\s*\(\d{1,3}\))?\s*:")
+_PRINTED_ARTICLE_RUBRICS = {"case report", "letter", "original article", "review article",
+                             "research article", "brief report", "editorial"}
+_PRINTED_RUBRIC_KEYS = {_title_key(rubric) for rubric in _PRINTED_ARTICLE_RUBRICS}
+_ISSUE_RUBRIC = re.compile(r"(?:특별|특집|증간|기념|창간)\s*호")
 
 
 def _primary_journal_cue(text):
@@ -469,6 +474,7 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
     primary = result["journal"]
     existing = primary["value"] or ""
     old_key = _title_key(existing)
+    is_latin = bool(re.search(r"[A-Za-z]{2}", existing) and not re.search(r"[가-힣]", existing))
     votes = {}
     front = pdata[pages[0]]
     height = (front.get("h") or 1)
@@ -479,6 +485,12 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
         if not has_context:
             return
         for line in text.splitlines():
+            if is_latin and kind == "Page-header" and (nlm := _PRINTED_NLM_CITATION.search(line)):
+                printed = line[:nlm.start()].strip()
+                key = _title_key(printed)
+                if key and old_key.endswith(key) and old_key[:-len(key)] in _PRINTED_RUBRIC_KEYS:
+                    votes.setdefault(key, []).append((page, channel, uid, printed, "nlm_rubric", line.strip()))
+                    continue
             name, cue = _primary_journal_cue(line)
             if cue is None and (kind != "Page-header" and not in_front_band):
                 continue
@@ -492,7 +504,9 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
             if nearby_citation and len(name.split()) <= 3 and len(_title_key(name)) <= 14:
                 cue = cue or "adjacent_issue"
             if (not _PRINTED_KO_NAME.fullmatch(name) or grammar._JOURNAL_NOISE.fullmatch(name)
-                    or _HANGUL_AUTHOR_SEQUENCE.fullmatch(re.sub(r"\s+", "", name))):
+                    or _ISSUE_RUBRIC.fullmatch(name)
+                    or (_HANGUL_AUTHOR_SEQUENCE.fullmatch(re.sub(r"\s+", "", name))
+                        and not name.endswith("연구"))):
                 continue
             key = _title_key(name)
             if len(key) < 3 or _fold(name) in excluded or any(
@@ -546,7 +560,6 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
             for r in rows)
         distinct_pages = len({r[0] for r in corroboration})
         quote = any(r[4] == "quoted_issue" for r in anchored)
-        is_latin = bool(re.search(r"[A-Za-z]{2}", existing) and not re.search(r"[가-힣]", existing))
         if not (len(anchored_channels) >= 2 or (anchored and distinct_pages >= 2 and len(channels) >= 2)
                 or (quote and earlier and len(channels) >= 2)
                 or (standalone_journal and len(channels) >= 2 and (is_latin or not existing))):
@@ -703,19 +716,19 @@ def _correct_printed_journal(result, pdata, pages, meta):
                              "confidence": {"level": "high", "source": "layoutx_printed_masthead"}}
 
 
-def extract_masthead(doc, out_root, *, issue_root=None):
+def extract_masthead(doc, out_root):
     doc_dir = os.path.join(out_root, doc)
     metadata_path = os.path.join(doc_dir, "metadata.json")
     with io.open(metadata_path, encoding="utf-8") as fh:
         meta = json.load(fh)
-    result, audit = analyze_masthead(doc, doc_dir, meta, issue_root=issue_root)
+    result, audit = analyze_masthead(doc_dir, meta)
     meta.update(result)
     with io.open(metadata_path, "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=1)
     return result, audit
 
 
-def analyze_masthead(doc, doc_dir, meta, *, issue_root=None):
+def analyze_masthead(doc_dir, meta):
     """Extract bibliographic fields without updating the source metadata."""
     pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
     source, page_values, last_body = _source_regions(pdata, pages)
@@ -840,20 +853,6 @@ def analyze_masthead(doc, doc_dir, meta, *, issue_root=None):
             result["year"] = {"value": year, "uid": None,
                               "confidence": {"level": "mid", "source": "layoutx_channel_editorial_note"}}
     _resolve_equal_issue_numbers(result, source)
-    sibling = None
-    inherit_year = None
-    if issue_root is not None:
-        _ledger = lambda: grammar.jreg.issue_ledger(issue_root)
-        sibling = grammar._apply_sibling_issue(result, _ledger, exclude_doc=doc)
-        # 2026-12-02 收敛轮(T04): 同刊同卷唯一年份回填(只填空, 冲突/无佐证不填)
-        # T40: 本篇自带稿件历程(투고/게재확정)时, 账本年份不得污染本期年。
-        if result["year"]["value"] is None and grammar._pubdate_fn_year(pdata)[0] is None:
-            _y = grammar.jreg.year_by_volume(result["journal"]["value"],
-                                             result["volume"]["value"], _ledger())
-            if _y is not None:
-                result["year"] = {"value": _y, "uid": None,
-                                  "confidence": {"level": "mid", "source": "sibling_year"}}
-                inherit_year = _y
     if result["journal"]["confidence"]["source"] != "doi_registry":
         _correct_printed_journal(result, pdata, pages, meta)
     journal_selection = _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, excluded)
@@ -863,10 +862,6 @@ def analyze_masthead(doc, doc_dir, meta, *, issue_root=None):
         audit["journal_registry"] = registry_journal
     if journal_selection:
         audit["journal_masthead_selection"] = journal_selection
-    if sibling:
-        audit["issue_sibling_inherit"] = dict(zip(("year", "volume", "issue"), sibling))
-    if inherit_year:
-        audit["year_sibling_inherit"] = inherit_year
     audit["layout_candidate_count"] = len(source)
     if derived:
         audit["layout_page_series"] = {"first": derived[0], "last": derived[1],

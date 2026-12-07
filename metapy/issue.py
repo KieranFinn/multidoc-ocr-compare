@@ -1232,21 +1232,6 @@ def _apply_journal_registry(res, source):
     return journal
 
 
-def _apply_sibling_issue(res, load_ledger, *, exclude_doc=None):
-    if all(res[key]["value"] is not None for key in ("volume", "issue")):
-        return None
-    journal, year, pages = (res[key]["value"] for key in ("journal", "year", "pages"))
-    if not journal or not re.fullmatch(r"\d+\s*-\s*\d+", str(pages or "")):
-        return None
-    fit = jreg.fit_issue(journal, year, pages, load_ledger(), exclude_doc=exclude_doc)
-    if fit:
-        for key, value in zip(("volume", "issue"), fit[1:]):
-            if res[key]["value"] is None:
-                res[key] = {"value": value, "uid": None,
-                            "confidence": {"level": "mid", "source": "sibling_issue"}}
-    return fit
-
-
 def _printed_year_vote(source, near=None):
     """非 DOI 的印刷题录行上出现的年份(多页重复者胜); 无印刷证据返回 None。
 
@@ -1781,9 +1766,6 @@ def issue_doc(doc, out_root):
         else _apply_running_journal(res, full_source, excluded)
     publisher_series = _apply_doi_series(res, full_source, printed_source=source)
     registry_journal = _apply_journal_registry(res, source)
-    # —— 同刊卷期账本推断(只填空): 缺卷/期且同刊存在"印刷页码完整落入其跨度、又不与
-    #    已知文章撞车"的唯一卷期 → 继承(语料自带冗余; 无 DOI 篇如 KCI_FI/중국사회과학논총)。
-    _fit = _apply_sibling_issue(res, lambda: jreg.issue_ledger(out_root))
     _latin_biblio_overrides(res, source, _lang)
     audit = res.pop("_audit")
     audit["channel_fallback"] = ch_filled
@@ -1795,9 +1777,6 @@ def issue_doc(doc, out_root):
         audit["year_pub_date_fn"] = pubdate_fn_hit
     if registry_journal:
         audit["journal_registry"] = registry_journal
-    if _fit:
-        audit["issue_sibling_inherit"] = {"year": _fit[0], "volume": _fit[1],
-                                              "issue": _fit[2]}
     res.pop("_internal")
     if derived:
         first, last, support, offset = derived
@@ -2106,8 +2085,7 @@ def _selftest():
               "cross_page": {"spans": False}, "readings": [], "confidence": {"level": "high"},
               "review": False, "members": {}}
     blk_j1b = dict(blk_j1a, uid="u1", page=2)
-    # 26) 同刊卷期账本推断: j2(4-100)/j3(110-117) 构成 (2023,5,2) 账本(跨度4-117),
-    #     j4 页码 101-109 完整落入且不撞已知区间 → 唯一解, 继承卷期
+    # 26) 同刊邻篇印有卷期时，本篇只有印刷页码仍只提取页码。
     _bjk = {"uid": "u0", "page": 1, "type": "Page-header", "box": [10, 100, 500, 200],
             "cross_page": {"spans": False}, "readings": [], "confidence": {"level": "high"},
             "review": False, "members": {}}
@@ -2237,8 +2215,9 @@ def _selftest():
                 ok25 = (got.get("journal", {}).get("value") == u"방정환연구"
                         and got.get("volume", {}).get("value") == 14)
             elif name == "j4":
-                ok26 = (got.get("volume", {}).get("value") == 5
-                        and got.get("issue", {}).get("value") == 2)
+                ok26 = (got.get("pages", {}).get("value") == "101-109"
+                        and got.get("volume", {}).get("value") is None
+                        and got.get("issue", {}).get("value") is None)
     # 27-30) 二次收敛(2026-11-19, KCI11_17 171 篇真缺口三族):
     #   27 '名 年 卷(期):' 横幅式(Analyses & Alternatives 系 ~46 篇缺刊名)
     r27 = extract([(0, "u0", "Analyses & Alternatives 2025 9(3): 027-047 DOI: 10.22931/aanda.2025.9.3.002")], 1, set())

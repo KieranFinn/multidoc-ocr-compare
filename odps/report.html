@@ -136,6 +136,9 @@ h1 span{white-space:normal}
 .grp-body td,.grp-body th{overflow-wrap:anywhere}
 .grp-body .doc-button{background:none;border:0;padding:0;font:inherit;color:inherit;text-align:left;cursor:pointer}
 .doc-button:hover{text-decoration:underline}
+.viewer-link{display:inline-block;margin-left:5px;padding:0 4px;border:1px solid var(--line);border-radius:4px;
+color:var(--blue);font:10px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;text-decoration:none;white-space:nowrap}
+.viewer-link:hover{border-color:var(--blue);background:var(--surface3)}
 .ws-tag{display:inline-block;margin-left:6px;color:var(--muted);font-size:10px;white-space:nowrap}
 .cell-value,.full{white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
 .blank,.remarks{color:var(--muted);font-size:11px}
@@ -215,7 +218,7 @@ dialog::backdrop{background:#03070bc9}
 <span class="ghost" id="scope"></span>
 </div>
 <main class="wrap">
-<div class="count-line" id="counts" role="status" aria-live="polite"></div>
+<div class="count-line" id="counts" role="status" aria-live="polite">正在载入差异数据…</div>
 <div id="groups"></div>
 <details class="source-panel" id="coverage-info"><summary>工作区覆盖与统计口径</summary>
 <div class="grp-body"><table><thead><tr><th>工作区</th><th>正式元数据</th><th>本地产物</th><th>ODPS ART</th><th>已配对</th><th>本地快照时间</th></tr></thead><tbody id="coverage-table"></tbody></table></div>
@@ -231,16 +234,14 @@ dialog::backdrop{background:#03070bc9}
 <div class="dialog-head"><div><h2 id="detail-title"></h2><p id="detail-meta"></p></div><form method="dialog"><button class="btn">关闭</button></form></div>
 <div class="dialog-body" id="detail-body"></div>
 </dialog>
-<script type="application/json" id="payload"><!-- KCI_DATA --></script>
+<script type="application/octet-stream" id="payload-gzip"><!-- KCI_DATA --></script>
 <script>
 "use strict";
-const data = JSON.parse(document.getElementById("payload").textContent);
+let data, fieldKeys, fieldOrder;
 const $ = id => document.getElementById(id);
-const fieldKeys = Object.keys(data.fields);
 const displayOrder = ["journal", "title_en", "keywords", "authors", "issue", "volume", "pages", "year", "coverage",
                       "title", "affiliations", "abstract", "abstract_en", "journal_en", "keywords_en", "references",
                       "authors_en", "page_count"];
-const fieldOrder = [...new Set([...displayOrder, ...fieldKeys])];
 const summaryStates = ["odps", "layout", "diff", "format", "alias"];
 const colors = {odps:"c-blue", layout:"c-green", diff:"c-amber", format:"c-violet",
                 alias:"c-teal", same:"c-gray", empty:"c-gray", missing_layout:"c-blue", missing_odps:"c-red",
@@ -264,6 +265,18 @@ function button(label, cls, handler) {
   n.type = "button";
   n.addEventListener("click", handler);
   return n;
+}
+async function readPayload() {
+  if (!("DecompressionStream" in window)) {
+    throw new Error("当前浏览器不支持 gzip 解压，请使用新版 Chrome 或 Edge。");
+  }
+  const encoded = $("payload-gzip").textContent.trim();
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+  const text = await new Response(stream).text();
+  return JSON.parse(text);
 }
 function fillSelect(select, entries, fallback) {
   const prior = select.value;
@@ -404,6 +417,16 @@ function resultRow(entry, n) {
     const key = button(doc, "doc-button", start);
     key.title = "并排查看原值";
     docCell.append(key);
+    const viewerUrl = data.viewers?.[ws + "/" + doc];
+    if (viewerUrl) {
+      const viewer = el("a", "对照", "viewer-link");
+      viewer.href = viewerUrl;
+      viewer.target = "_blank";
+      viewer.rel = "noopener";
+      viewer.title = "打开对照查看器";
+      viewer.setAttribute("aria-label", "打开 " + doc + " 的对照查看器");
+      docCell.append(viewer);
+    }
     if (entry.shape) notes.append(el("p", data.shapes[entry.shape]));
     for (const flag of entry.flags || []) notes.append(el("p", data.flags[flag]));
     if (entry.sizes) notes.append(el("p", "本地 " + fmt(entry.sizes[0]) + " / ODPS " + fmt(entry.sizes[1]) + " 条"));
@@ -569,12 +592,13 @@ function showDetail(i) {
     const box=el("details",undefined,"evidence ref-evidence");
     box.append(el("summary","同刊异名 · 注册证据与适用年份"));
     const body=el("div",undefined,"ev-body");
-    body.append(el("p","两侧值保留原样，仅状态单列；证据来自只读工作簿 KCI 刊号/ISSN/DOI 注册记录。","blank"));
-    for(const [label,value] of [["主名",ref.main],["括注别名",ref.tail],["KCI 刊号",ref.kci],
+    body.append(el("p","此状态保留两侧刊名。证据可来自 KCI 登记、ISSN 记录或出版方刊史。","blank"));
+    for(const [label,value] of [["主名",ref.main],["异名或曾用名",ref.tail],["KCI 刊号",ref.kci],
         ["ISSN",ref.issn],["eISSN",ref.eissn],["DOI 前缀",ref.doiPrefix],
         ["适用出版年",ref.years.join("–")],["交叉印证行",ref.cross],["证据",ref.evidence]]){
       body.append(el("p",label+"："+(value||"—")));
     }
+    if(ref.matchedVolume)body.append(el("p","已核本地卷号："+ref.matchedVolume));
     box.append(body);
     extra.push(box);
   } else if(field==="references"&&ref?.summary){
@@ -665,7 +689,6 @@ function render(){
   updateCount();
   renderInventory();
 }
-fillSelect(languageSelect,[["","全部语种提示"],["flagged","有语种提示"],...Object.entries(data.flags)],"");
 $("q").addEventListener("input",()=>{clearTimeout(searchTimer);searchTimer=setTimeout(render,100);});
 for(const option of [statusSelect,languageSelect])option.addEventListener("change",()=>{
   groupOptions.forEach(item=>{item.page=1;item.shape="";item.status="";});
@@ -676,8 +699,22 @@ $("fold-all").addEventListener("click",()=>{for(const key of fieldOrder)entryOpt
 $("open-all").addEventListener("click",()=>{for(const key of fieldOrder)entryOptions(key).closed=false;render();});
 $("inventory").addEventListener("toggle",renderInventory);
 $("inventory-side").addEventListener("change",renderInventory);
-createTabs();
-drawCoverage();
-render();
+async function start() {
+  $("filters").inert = true;
+  try {
+    data = await readPayload();
+    fieldKeys = Object.keys(data.fields);
+    fieldOrder = [...new Set([...displayOrder, ...fieldKeys])];
+    fillSelect(languageSelect,[["","全部语种提示"],["flagged","有语种提示"],...Object.entries(data.flags)],"");
+    createTabs();
+    drawCoverage();
+    render();
+    $("filters").inert = false;
+  } catch (error) {
+    console.error(error);
+    $("counts").textContent = "差异数据载入失败：" + error.message;
+  }
+}
+start();
 </script>
 </body></html>

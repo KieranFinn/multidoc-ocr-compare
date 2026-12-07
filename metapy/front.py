@@ -330,9 +330,11 @@ def _citation_title_from_source(doc_dir, front_page=1):
     return None
 
 
-def _join_en_subtitle(val, doc_dir, front_page=1):
+def _join_en_subtitle(val, doc_dir, front_page=1, title_page=None, toc_fallback=True):
     """在 title_en 单一出口做主副题续行拼接:
-    现行 val 必须是原文行折叠的子串, 且确有 ':'/'-' 续行形态才拼; 其余原样。"""
+    现行 val 必须是原文行折叠的子串, 且确有 ':'/'-' 续行形态才拼; 其余原样。
+    title_page 是 1 基页码; toc_fallback=False 时禁用跨页目录补题。"""
+    source_page = title_page or front_page
     if not val:
         return val
     m = _CITATION_SHELL.search(val)
@@ -346,7 +348,11 @@ def _join_en_subtitle(val, doc_dir, front_page=1):
     blocks = []
     for fn in names:
         mm = re.match(r"page_(\d+)\.json$", fn)
-        if not mm or int(mm.group(1)) > front_page:
+        if not mm:
+            continue
+        page_number = int(mm.group(1))
+        if (title_page is None and page_number > front_page) or \
+                (title_page is not None and page_number != source_page - 1):
             continue
         try:
             with io.open(os.path.join(udir, fn), encoding="utf-8") as fh:
@@ -371,12 +377,12 @@ def _join_en_subtitle(val, doc_dir, front_page=1):
         if _y2 - _y1 <= 90:
             pairs.append((l1[-1], l2[0]))
     # 渠道读法补充: unified 常把主/副题拆到不同块, 而某渠道单行带 ':' 前缀。
-    # 只取首页前 20 行的题名形态行, 且只在续行形态成立时配对(不取正文/署名)。
+    # 只取题名实际页前 20 行的题名形态行, 且只在续行形态成立时配对(不取正文/署名)。
     try:
         from metapy.common import channel_lines
         chl = []
         for _p, _ch, _t in channel_lines(doc_dir):
-            if _p != front_page:
+            if _p != source_page:
                 continue
             for _ln in _t.split("\n")[:20]:
                 _s = _ln.strip()
@@ -403,6 +409,8 @@ def _join_en_subtitle(val, doc_dir, front_page=1):
     vf = _fold(val)
     hit = [(p, c) for p, c in cands if vf in _fold(c) and len(_fold(c)) > len(vf)]
     if not hit:
+        if not toc_fallback:
+            return val
         # 卷末英文目录页常把主副题单行印全(front 页只印主题)。只认"独立单行块"
         # 且与当前题名同文(前缀包含)或以 ':'/'-' 续行开头, 不取正文/署名/引文页。
         ext = []
@@ -2786,7 +2794,8 @@ def front_doc(doc, out_root):
                     _title_en_val = _rl
 
     if _title_en_val:
-        _title_en_val = _join_en_subtitle(_title_en_val, doc_dir, front_page)
+        _title_en_val = _join_en_subtitle(_title_en_val, doc_dir, front_page,
+                                          t_en_c.get("page") or front_page)
 
     if _title_en_val and (
             "@" in _title_en_val or "|" in _title_en_val
