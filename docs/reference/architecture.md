@@ -49,21 +49,25 @@ out/<文档名>/
 ├── viewer_compare.html        唯一展示产物: 原图、三渠道、元数据与实体对照
 ├── metadata.json              唯一最终交付 JSON: 正式字段 + entities
 ├── metadata_audit.json        正式审计
-├── pages/                     page_N.jpg (150dpi) + .src_mtime
+├── pages/                     page_N.jpg (150dpi) + .src_mtime/.src_sha256
 ├── raw/
 │   ├── mineru_api/            引擎原生产物(缓存; 也是重跑复用的唯一依据)
 │   ├── dots_api/
 │   ├── paddle_api/
 │   ├── mineru/                归档副本(仅当源不在 raw/ 下时才建, 见下)
-│   └── <来源目录>/_calib_key  有标记时记录实际坐标标定
-├── merged/                    page_N.json（对照与重跑依赖）
-├── merged.json                文档级三渠道原文
-└── unified/                   page_N.json + _unified_summary.json
+│   ├── <来源目录>/_calib_key  有标记时记录实际坐标标定
+│   └── <渠道>_api/.source_sha256  缓存对应的 PDF 内容哈希
+├── merged/                    page_N.json + merged.json + _artifact_manifest.json
+├── merged.json                当前 merged 的文档级三渠道原文镜像
+├── unified/                   page_N.json + 摘要 + _artifact_manifest.json
+└── .staging/                  页产物暂存与中断恢复备份(成功提交后清空)
 ```
 
 ### 缓存与重跑
 
-- 命中条件: mineru 看 `*_content_list_v2.json` 是否存在; dots/paddle 看 `page_0.json`。
+- 进入渲染/取数链时每篇只计算一次 PDF SHA-256，页图与三渠道共用；纯元数据/查看器重跑不计算。
+- 命中条件: 缓存页数完整，已有 `.source_sha256` 时必须与当前 PDF 相同。无标记的历史缓存兼容使用一次并补标，避免升级后全库重取。
+- mineru 看 `*_content_list_v2.json`；dots/paddle 按本轮页数检查全部 `page_N.json`。
 - 强制重跑: 删掉对应 `raw/<渠道>_api` 目录。
 - `keep_api_zip`(默认 `false`): dots 拿到的 `api_result.zip` 是否留盘。关掉能省下整批未引用
   的页图与中间 JSON(实测单篇省 20 MB 量级), 排查上游导出问题时可临时打开。
@@ -87,8 +91,11 @@ MinerU 现在只从云端 API 产(1017x1008 空间), 但历史目录里存在桌
 - dots 的页 JSON 可能是双重编码/被截断(上游导出 bug): `_parse_page_json` 先 json, 失败再正则抢救
   完整块, 并在日志里写明"经抢救"。
 - U+FFFD 计数写入运行日志: 它是"文本完整性"的信号, 不是渲染问题。
-- `merge` / `unify` 失败不阻断查看器; 但若 `unified/` 是老产物(本次没重算), main 会用
-  `_unified_summary.json` 的 mtime 与本次启动时刻比对, 过期则保留在磁盘。初版和终版查看器在本次运行中跳过这份旧归一化层。
+- `merge` / `unify` 失败不阻断查看器; 新页先写 `.staging/`，页清单和摘要完整后才替换正式目录。
+  提交前失败保留旧正式版本；交换中断会回滚或从备份恢复。带 manifest 的 unified 必须引用当前
+  merged generation，否则 m3、元数据和 NER 拒绝读取。无 manifest 的历史产物保持兼容。
+- 若 `unified/` 是老产物(本次没重算), main 会用 `_unified_summary.json` 的 mtime 与本次启动时刻比对，
+  过期则保留在磁盘。初版和终版查看器在本次运行中跳过这份旧归一化层。
 
 ## 元数据层
 

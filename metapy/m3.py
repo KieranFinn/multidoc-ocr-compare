@@ -123,10 +123,9 @@ def _tail_info(u, stexts, doc_heads=()):
         complete = _complete(cleaned)
     return cleaned, complete, dropped
 
-def m3_doc(doc, out_root):
+def m3_doc(doc, out_root, udir=None):
     """单篇 M3: 写回 unified/page_N.json + _m3_xpage.json 日志; 返回验证指标。"""
-    doc_dir = os.path.join(out_root, doc)
-    udir = os.path.join(doc_dir, "unified")
+    udir = udir or os.path.join(out_root, doc, "unified")
     if not os.path.isdir(udir):
         print("跳过 %s: 无 unified 产物" % doc)
         return None

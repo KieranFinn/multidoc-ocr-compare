@@ -37,6 +37,26 @@ def _head(pdata, pages, pattern):
 _ABS_HEAD_KO_MARKED = re.compile(
     u"^[■◆●○▪※]+\\s*(?:국문\\s*초록|국문\\s*요약|한글\\s*요약|요\\s*약|초\\s*록)\\s*$")
 
+# 尾页英文摘要头常印成 【ABSTRACT】/[ABSTRACT] 且被版式标成 Page-header；
+# ABS_HEAD_EN 只认裸 Abstract 且 _head 排除 Page-header, 会整段丢掉英文摘要。
+_ABS_HEAD_EN_BRACKET = re.compile(
+    r"^\s*[\[【〈(]\s*(?:Abstract|ABSTRACT)\s*[\]】〉)]\s*$", re.I)
+
+
+def _head_english(pdata, pages):
+    en = _head(pdata, pages, ABS_HEAD_EN)
+    if en is not None:
+        return en
+    for p in pages:
+        for u in pdata[p]["unified"]:
+            if u.get("cross_page", {}).get("role") or u["type"] not in (
+                    "Text", "Section-header", "Page-header"):
+                continue
+            if any(_ABS_HEAD_EN_BRACKET.match(line.strip())
+                   for line in (u.get("main_text") or "").splitlines()):
+                return u
+    return None
+
 
 def _head_marked_korean(pdata):
     for u in pdata[0]["unified"]:
@@ -123,7 +143,34 @@ def _inline_korean(pdata):
     return None
 
 
-def _unmarked_korean(pdata):
+def _no_abstract_genre(pdata, all_pages=None):
+    """首页印出"结构上不设摘要"的栏目标签时返回 True。
+
+    与 qc 的豁免判据共用 layoutx/column_labels.py; all_pages 缺省时用 pdata 全篇,
+    保证 T4「全文无摘要头/关键词头」反证仍然生效。
+    pdata 是 {页号: page dict}(read_unified 的返回), 这里按页号排成列表。
+    """
+    try:
+        from layoutx import column_labels
+    except Exception:
+        return False
+    pages = all_pages if all_pages is not None else [pdata[k] for k in sorted(pdata)]
+    front = pages[:len(column_labels.FRONT_PAGES)]
+    if not front:
+        return False
+    return column_labels.column_exemption(front, pages) is not None
+
+
+def _unmarked_korean(pdata, all_pages=None):
+    # 结构上不设摘要的体例(서평/전시리뷰/칼럼/시론/기조발제/정오표/특별기고+목차)
+    # 不得凭正文首段伪造摘要(2026-12-07 第二轮收敛)。
+    # 实证: 13644113 是 [칼럼], 正文第一句就是 "이 글은 관심(關心)이란 …", 被
+    # start 正则当成摘要补了出来 —— 原文根本没有摘要段, 这是无证据补值。
+    # 判据与 qc 的豁免共用 layoutx/column_labels.py 唯一实现, 两侧不会漂移。
+    if _no_abstract_genre(pdata, all_pages):
+        return {"value": None, "page": 1, "box": None,
+                "confidence": {"level": "low", "source": "layoutx_unmarked", "uid_head": None,
+                               "skipped": "no_abstract_genre"}}
     start = re.compile(r"^(?:본\s*연구|본고는|본\s*논문|이\s*연구|이\s*논문|이\s*글은)")
     lines, box, uid = [], None, None
     for u in pdata[0]["unified"]:
@@ -183,7 +230,12 @@ def _channel_korean(doc_dir):
                         if hit_boundary:
                             break
                 value = "\n".join(x for x in parts if x).strip()
-                if len(value) >= 60:
+                # 渠道里的 Abstract 头后面可能是纯英文摘要(尾页体例)；那不是韩文摘要,
+                # 不可借这条兜底塞进 abstract, 否则英题/署名会一起混进来。
+                cjk = len(re.findall(r"[一-鿿]", value))
+                latin = len(re.findall(r"[A-Za-z]", value))
+                cjk_dominant = cjk >= 200 and latin * 4 <= cjk
+                if len(value) >= 60 and (_hangul_ratio(value) >= 0.35 or cjk_dominant):
                     return {"value": value, "page": page, "box": None,
                             "confidence": {"level": "mid", "source": "layoutx_channel_" + ch}}
     return None
@@ -369,7 +421,11 @@ def _first_page_channel_english(doc_dir):
             if next_box[2] <= box[0] or box[2] <= next_box[0]:
                 continue
             body = re.split(r"(?im)^\s*(?:[❙│┃|]\s*)?(?:key\s*words?\b|doi\s*:|©)", prose, maxsplit=1)[0].strip()
-            if len(body) >= 120 and _hangul_ratio(body) < 0.1:
+            # 中文论文也常印 'Abstract' 头；不能因为不含韩文就把中文正文当英文摘要。
+            latin_words = len(re.findall(r"[A-Za-z]{3,}", body))
+            cjk_chars = len(re.findall(r"[一-鿿]", body))
+            if (len(body) >= 120 and _hangul_ratio(body) < 0.1
+                    and latin_words >= 20 and cjk_chars <= latin_words * 0.2):
                 return {"value": body, "page": 1, "box": next_box, "from_tail": False,
                         "confidence": {"level": "mid", "source": "layoutx_channel_" + channel,
                                        "head_box": box}}
@@ -794,8 +850,11 @@ def extract_abstracts(doc, out_root):
                                              "uid_head": hko["uid"], "body_uids": uids}}
     else:
         result["abstract"] = _inline_korean(pdata) or _unmarked_korean(pdata)
+    # 正文有英文 Abstract 头时, 不能用原始渠道里的韩文/中文块覆盖英文体例摘要。
+    _en_head = _head_english(pdata, [0])
     if not result["abstract"].get("value"):
-        result["abstract"] = _channel_korean(doc_dir) or result["abstract"]
+        if _en_head is None:
+            result["abstract"] = _channel_korean(doc_dir) or result["abstract"]
     else:
         # 统一块被标 review(渠道异读)、或正文明显断在句中时, 取渠道读法里更完整的版本。
         # 前缀高度一致才认作同一摘要; 渠道尾部的署名/页脚行按句末标点截掉。
@@ -825,10 +884,10 @@ def extract_abstracts(doc, out_root):
                                                               level="mid",
                                                               source="layoutx_inline_channel"))
 
-    hen = _head(pdata, [0], ABS_HEAD_EN)
+    hen = _head_english(pdata, [0])
     tail = False
     if hen is None:
-        hen = _head(pdata, list(reversed(pages[1:])), ABS_HEAD_EN)
+        hen = _head_english(pdata, list(reversed(pages[1:])))
         tail = hen is not None
     if hen is not None:
         title_fold = _tail_skip_fold(pdata, hen, meta)

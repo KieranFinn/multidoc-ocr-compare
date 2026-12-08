@@ -23,6 +23,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import workspaces
+import artifact_store
 
 OUT = os.path.join(HERE, "out")
 UP = os.path.join(HERE, "uploads")
@@ -70,14 +71,13 @@ def _has(d, pattern=None):
 
 
 _PAGE_RE = re.compile(r"page_\d+\.jpg$")
-_MERGED_RE = re.compile(r"page_\d+\.json$")
 
 ARTIFACTS = {
     "pages":   lambda dd: _has(os.path.join(dd, "pages"), _PAGE_RE),
     "raw":     lambda dd: any(_has(os.path.join(dd, "raw", c)) or _has(os.path.join(dd, "raw", c + "_api"))
                               for c in CH),
-    "merged":  lambda dd: _has(os.path.join(dd, "merged"), _MERGED_RE),
-    "unified": lambda dd: _has(os.path.join(dd, "unified"), _MERGED_RE),
+    "merged":  lambda dd: artifact_store.ready(dd, "merged"),
+    "unified": lambda dd: artifact_store.ready(dd, "unified"),
     "metadata": lambda dd: os.path.isfile(os.path.join(dd, "metadata.json")),
     "ner":     lambda dd: os.path.isfile(os.path.join(
                    workspaces.entity_output(os.path.dirname(dd)), os.path.basename(dd), "ner_lite.json")),
@@ -111,7 +111,8 @@ def _read_json(fp):
 
 def _st_render(ctx):
     import pipeline
-    sizes = pipeline.render_pages(ctx["pdf"], os.path.join(ctx["doc_dir"], "pages"))
+    sizes = pipeline.render_pages(ctx["pdf"], os.path.join(ctx["doc_dir"], "pages"),
+                                  source_sha256=ctx.get("source_sha256"))
     return "页图 %d 张" % len(sizes)
 
 
@@ -125,7 +126,8 @@ def _st_acquire(ctx):
                                          {"mineru": None, "dots": None, "paddle": None},
                                          echo=ctx["log"],
                                          workspace_root=os.path.dirname(os.path.abspath(ctx["out_root"])),
-                                         n_pages=n_pages)
+                                         n_pages=n_pages,
+                                         source_sha256=ctx.get("source_sha256"))
     got = [c for c in CH if chans.get(c)]
     ctx["chans"] = chans
     ctx["log_details"] = {"ocr_sources": {c: src.get(c) for c in got}}
@@ -173,8 +175,22 @@ def _st_unify(ctx):
 
 def _st_m3(ctx):
     from metapy.m3 import m3_doc
+    import artifact_store
 
-    m3_doc(ctx["doc"], ctx["out_root"])
+    doc_dir = ctx["doc_dir"]
+    unified = artifact_store.require_ready(doc_dir, "unified")
+    merged_generation = artifact_store.generation(doc_dir, "merged") \
+        if artifact_store.ready(doc_dir, "merged") else None
+    staged = artifact_store.StagedArtifact(
+        doc_dir, "unified", merged_generation=merged_generation).seed(unified)
+    try:
+        m3_doc(ctx["doc"], ctx["out_root"], udir=staged.path)
+        pages = [int(re.match(r"page_(\d+)\.json$", f).group(1))
+                 for f in os.listdir(staged.path) if re.match(r"page_\d+\.json$", f)]
+        staged.commit(pages, {"m3": True})
+    except BaseException:
+        staged.abort()
+        raise
     return "m3 完成"
 
 
@@ -199,7 +215,8 @@ def _st_ner(ctx):
 
 def _st_viewer(ctx):
     from metapy.llmrep import rebuild_viewer
-    rebuild_viewer(ctx["doc"], ctx["out_root"])
+    rebuild_viewer(ctx["doc"], ctx["out_root"],
+                   use_unified=artifact_store.compatible(ctx["doc_dir"]))
     return "viewer_compare.html 已重建"
 
 
@@ -228,6 +245,9 @@ LEAN_IDS = list(META_IDS) + ["viewer"]
 
 def _stage_missing(sid, dd, have, pdf=None):
     miss = [ARTIFACT_ZH[r] for r in BY_ID[sid][4] if not have.get(r)]
+    if sid in ("m3", ACTIVE_METADATA_ID, "ner") and have.get("merged") and have.get("unified") \
+            and not artifact_store.compatible(dd):
+        miss.append("unified 与 merged 代次不一致(先重跑 unify)")
     if BY_ID[sid][5] and not pdf:
         miss.append("uploads/%s.pdf" % os.path.basename(dd))
     return miss
@@ -294,10 +314,8 @@ PRESETS = [
     ("只重建对照证据", ["viewer"]),
     ("只归一化及以下", ["merge", "unify"]),
 ]
-# 菜单默认勾选: 全选。因为「一键重跑」主区的动作 = 执行当前勾选(= 菜单里的"执行选中阶段"),
-# 默认若不勾全, 这个键就不再是"一键重跑"了。想少跑/不烧 LLM 有两条路:
-# 「快速重跑(跳NER)」独立键, 或在箭头菜单里取消勾选后回来点主区。
-DEFAULT_IDS = list(ORDER)
+# 「一键重跑」启动时默认跑除 LLM 实体外的全链; NER 仍可手动勾选或通过预设执行。
+DEFAULT_IDS = [sid for sid in ORDER if sid != "ner"]
 
 
 def _check_registry():
@@ -381,7 +399,12 @@ def run(doc, ids, pdf=None, out_root=None, log=print):
     if not todo:
         return {"doc": doc, "results": results, "ok": False, "error": "无可执行阶段: 未选择"}
     pdf = pdf or _find_pdf(doc, out_root)
+    source_sha256 = None
+    if pdf and os.path.isfile(pdf) and any(sid in ("render", "acquire") for sid in todo):
+        import pipeline
+        source_sha256 = pipeline.sha256_file(pdf)
     ctx = {"doc": doc, "doc_dir": dd, "out_root": out_root, "pdf": pdf,
+           "source_sha256": source_sha256,
            "log": log, "sizes": _sizes(dd) if ARTIFACTS["pages"](dd) else []}
     for pos, sid in enumerate(todo):
         have = {k: bool(f(dd)) for k, f in ARTIFACTS.items()}

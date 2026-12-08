@@ -178,7 +178,13 @@ def _english_lead_line(s):
             return False
         head = segs[0]
         return bool(re.match(r"^[A-Z][A-Za-z .,'\-]*$", head)) and len(head) <= 40
-    if re.match(r"^[A-Z][A-Za-z\-']{1,30}\s*\*{1,4}$", s):
+    if re.match(r"^[A-Z][A-Za-z\-']{1,30}\s*\d*\)?\s*\*{1,4}$", s):
+        return True
+    # 尾页题名下的署名行可带脚注序号('Yunseong Chun60)*')。
+    if re.match(r"^[A-Z][A-Za-z\-']{1,30}(?:\s+[A-Z][A-Za-z\-']{1,30}){0,2}\s*\d*\)?\*{1,4}$", s):
+        return True
+    # 'Surname, Given*' 形式的罗马署名同样不是摘要正文。
+    if re.match(r"^[A-Z][A-Za-z\-']{1,30},\s*[A-Z][A-Za-z.\-']{1,30}\s*\*{1,4}$", s):
         return True
     if re.match(r"^[A-Z][A-Za-z\-']+,\s*[A-Z]", s) and re.search(r"\([^)]{4,120}\)\s*[,.]?$", s):
         return True

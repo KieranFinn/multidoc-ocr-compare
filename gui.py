@@ -14,6 +14,7 @@ import os
 import queue
 import re
 import shutil
+import stat
 import threading
 import time
 import tkinter as tk
@@ -35,6 +36,8 @@ NOTES_FP = os.path.join(ROOT, "gui_notes.json")
 SINGLE_PORT = 8790   # 单实例互斥端口: bind 由内核原子完成, 无文件锁的 check-then-act 竞态窗
 CH = ("mineru", "dots", "paddle")
 CH_ZH = {"mineru": "MinerU", "dots": "dots.ocr", "paddle": "PaddleOCR"}
+ROW_BATCH = 300
+SYNC_VIEW_LIMIT = 300
 
 # 质检口径已抽到 qc.py(2026-11-13): 归档要在**搬走产物之前**把质检状态快照进索引,
 # 而归档是 CLI 也能跑的路径, 不能为此把 tkinter 拖进依赖链。
@@ -166,6 +169,14 @@ def _dir_has_files(d):
         return False
 
 
+def _mtime(fp):
+    try:
+        st = os.stat(fp)
+        return st.st_mtime if stat.S_ISREG(st.st_mode) else None
+    except OSError:
+        return None
+
+
 def _ch_done(doc, ch, out_dir=None):
     out_dir = out_dir or OUT
     return (_dir_has_files(os.path.join(out_dir, doc, "raw", ch + "_api"))
@@ -215,14 +226,12 @@ def scan_docs(up=None, out_dir=None, ner_root=None, include_archived=True, arch_
         dd = os.path.join(out_dir, doc)
         final_json = os.path.join(dd, "metadata.json")
         ch = _ch_map(doc, out_dir)
-        done_at = os.path.getmtime(final_json) if os.path.exists(final_json) else None
+        done_at = _mtime(final_json)
         miss = [c for c in CH if not ch[c]]
         if done_at is None:
             state = "未完成" if _dir_has_files(dd) else "未跑"
         elif miss:
             state = "缺渠道"
-        elif not os.path.isfile(os.path.join(dd, "metadata.json")):
-            state = "未完成"
         else:
             state = "完成"
         docs[doc] = {"pdf": os.path.join(up, f), "state": state, "ch": ch,
@@ -235,11 +244,12 @@ def scan_docs(up=None, out_dir=None, ner_root=None, include_archived=True, arch_
             if not os.path.isdir(os.path.join(out_dir, d)):
                 continue
             final_json = os.path.join(out_dir, d, "metadata.json")
-            if not os.path.exists(final_json):
+            done_at = _mtime(final_json)
+            if done_at is None:
                 continue
             docs[d] = {"pdf": None, "state": "无PDF",
                        "ch": _ch_map(d, out_dir),
-                       "done_at": os.path.getmtime(final_json), "miss": [],
+                       "done_at": done_at, "miss": [],
                        "ner": _ner_done(os.path.join(out_dir, d), ner_root)}
     return docs
 
@@ -298,23 +308,51 @@ class _LogBuffer:
         return rows, omitted
 
 
+_HISTORY_CACHE = {}
+_HISTORY_LOCK = threading.Lock()
+
+
 def load_history(fp=None):
-    """gui_runs.jsonl → {doc: [记录...]}(按时间序); 文件损坏时跳过坏行。"""
-    fp = fp or HIST_FP
-    hist = {}
-    if not os.path.exists(fp):
+    """追加式 gui_runs.jsonl → {doc: [记录...]}；未变直接复用，增长只读新增字节。"""
+    fp = os.path.abspath(fp or HIST_FP)
+    try:
+        st = os.stat(fp)
+    except OSError:
+        with _HISTORY_LOCK:
+            _HISTORY_CACHE.pop(fp, None)
+        return {}
+    with _HISTORY_LOCK:
+        cached = _HISTORY_CACHE.get(fp)
+        if cached and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
+            return cached[2]
+        appending = bool(cached and st.st_size > cached[0])
+        hist = cached[2] if appending else {}
+        offset = cached[0] if appending else 0
+        with io.open(fp, "rb") as fh:
+            fh.seek(offset)
+            while True:
+                line_start = fh.tell()
+                raw = fh.readline()
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):
+                    fh.seek(line_start)
+                    break
+                ln = raw.decode("utf-8").strip()
+                if not ln:
+                    continue
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                hist.setdefault(r.get("doc") or "", []).append(r)
+            offset = fh.tell()
+        try:
+            mtime_ns = os.stat(fp).st_mtime_ns
+        except OSError:
+            mtime_ns = st.st_mtime_ns
+        _HISTORY_CACHE[fp] = (offset, mtime_ns, hist)
         return hist
-    with io.open(fp, encoding="utf-8") as fh:
-        for ln in fh:
-            ln = ln.strip()
-            if not ln:
-                continue
-            try:
-                r = json.loads(ln)
-            except ValueError:
-                continue
-            hist.setdefault(r.get("doc") or "", []).append(r)
-    return hist
 
 
 def stubborn_retries(doc, hist, miss):
@@ -741,8 +779,15 @@ class App(tk.Tk):
         self._filling = False
         self._fill_gen = 0
         self._fill_queue = []
+        self._visible_count = 0
         self.docs = {}
         self.hist = {}
+        self._retry_docs_id = None
+        self._retry_count = 0
+        self._ent_cache = {}
+        self._ent_queue = queue.Queue()
+        self._ent_generation = 0
+        self._ent_loading = False
         self._running_view_key = None
         self._selection_anchor = None
         self._prefs = load_prefs()
@@ -763,6 +808,7 @@ class App(tk.Tk):
         self.after(100, self._drain)
         self.after(50, self._drain_qc)
         self.after(50, self._drain_scan)
+        self.after(50, self._drain_entities)
         self.after(50, self.refresh_deferred)
         self._log("就绪: 拖 PDF 到 uploads; Ctrl/Shift 多选可批量(默认 %d 篇并发, 顶栏可调)。"
                   "「一键重跑」= 执行勾选的阶段(主区) / 右端箭头选阶段; "
@@ -908,12 +954,11 @@ class App(tk.Tk):
         # 操作条(对选中文档)
         act = ttk.Frame(mid)
         self.stage_vars = {}
-        defaults = stages.ORDER
         for sid, *_ in stages.STAGES:
-            self.stage_vars[sid] = tk.BooleanVar(value=(sid in defaults))
+            self.stage_vars[sid] = tk.BooleanVar(value=(sid in stages.DEFAULT_IDS))
         # 一个键两个热区(2026-11-12 用户定):
-        #   主区(左)   = 执行「阶段菜单」里当前勾选的阶段, 与菜单里的"执行选中阶段"完全等价;
-        #   右端小箭头 = 只负责打开菜单改勾选。
+        #   主区(左)   = 执行「阶段菜单」里当前勾选的阶段;
+        #   右端小箭头 = 只负责打开菜单改勾选，不再重复提供执行入口。
         # 必须是同一个控件——拆成两个按钮会变成"两个键", 用 Menubutton 又会让点哪都弹菜单、
         # 逼用户再确认一次。所以用单个 Button + 按下坐标判断落在哪个热区。
         # 「快速重跑(收敛链)」仍是独立键: 只跑元数据+呈现, 不重取数、不跑 LLM。
@@ -978,6 +1023,9 @@ class App(tk.Tk):
         self._last_beat = 0
         self._notes = load_notes(self.workspace.notes)
         self._qc_results = {}
+        self._ent_generation += 1
+        self._ent_loading = False
+        self._ent_cache = {}
         self._prefs["workspace"] = name
         save_prefs(self._prefs)
         self.refresh_deferred()
@@ -1043,13 +1091,6 @@ class App(tk.Tk):
         probe = docs[0] if docs else None
         avail = stages.availability(probe, self.workspace.out) if probe else {}
 
-        pre = tk.Menu(m, tearoff=0)
-        metadata = list(stages.META_IDS)
-        for name, ids in stages.PRESETS:
-            pre.add_command(label=name, command=lambda i=list(ids), n=name: self._run_stages(i, n))
-        m.add_cascade(label="预设", menu=pre)
-        m.add_separator()
-
         groups = []
         stage_menu = stages.STAGES
         for sid, group, label, hint, req, npdf in stage_menu:
@@ -1068,12 +1109,8 @@ class App(tk.Tk):
                                    state="normal" if (ok or not probe) else "disabled")
             m.add_cascade(label=g, menu=gm)
         m.add_separator()
-        m.add_command(label="执行选中阶段", command=self._run_selected)
-        m.add_separator()
         m.add_command(label="全选", command=lambda: self._set_all_stages(True))
         m.add_command(label="全不选", command=lambda: self._set_all_stages(False))
-        m.add_command(label="只选后链(元数据+实体)",
-                      command=lambda: self._set_stages(metadata + ["ner"]))
 
     def _set_all_stages(self, on):
         selected = stages.ORDER if on else ()
@@ -1114,16 +1151,13 @@ class App(tk.Tk):
 
         2026-11-30: 实测 1124 工作区 5014 篇, scan_docs 1.1s + _apply_view 0.13s
         全在主线程 → 窗口虽然已画出, 但这一段完全点不动。拆成两阶段后, 500ms 内
-        框架(顶栏/按钮/筛选/表头)可交互, 行在后台扫描结束后分 200 行/批填入。
+        框架(顶栏/按钮/筛选/表头)可交互, 旧行保留到新扫描结束，再分批替换。
         """
         self._scan_gen += 1
         self._webapp_on = webapp_alive()
         self._show_webapp_conflict()
         self._scanning = True
-        self._filling = False
-        self._fill_gen += 1
-        self.tree.delete(*self.tree.get_children())
-        self.count_lbl.configure(text="文档 扫描中…")
+        self.count_lbl.configure(text="文档 %d 篇 · 扫描中…" % len(self.docs))
         self.status_lbl.configure(text="正在扫描 %s 的文档目录…" % self.workspace.name)
         ws = self.workspace
         threading.Thread(target=self._scan_worker,
@@ -1156,10 +1190,7 @@ class App(tk.Tk):
                 self.status_lbl.configure(text="")
                 self._qc_generation += 1
                 self._qc_pending = sorted(self.docs)
-                self._filling = True
-                self._fill_gen += 1
-                self._fill_queue = list(self._visible_docs())
-                self.after(0, lambda g=self._fill_gen: self._fill_rows(g))
+                self._apply_view()
                 self._start_qc_loader()
                 if verbose_run_log() or self._logged_scan_counts.get(ws.root) != len(docs):
                     self._log("[载入] 已扫描 %d 篇, 表格分批填充中" % len(docs))
@@ -1168,13 +1199,15 @@ class App(tk.Tk):
             pass
         self.after(50, self._drain_scan)
 
-    def _fill_rows(self, gen):
-        """每批 200 行插入。筛选/搜索/切视图会让 _fill_gen 变化 → 旧批次自然作废。"""
-        if gen != self._fill_gen or not self._fill_queue:
+    def _fill_rows(self, gen, schedule=True):
+        """分批插入；筛选/搜索/切视图改变 _fill_gen 后，旧批次直接作废。"""
+        if gen != self._fill_gen:
+            return
+        if not self._fill_queue:
             self._filling = False
             return
-        sels = set(self.tree.selection())
-        for doc, state, _ in self._fill_queue[:200]:
+        sels = set(self.tree.selection()) or getattr(self, "_fill_selection", set())
+        for doc, state, _ in self._fill_queue[:ROW_BATCH]:
             if self.tree.exists(doc):
                 continue
             qr = self._qc_results.get(doc)
@@ -1198,18 +1231,21 @@ class App(tk.Tk):
                         self._display_note(doc, qr))
             self.tree.insert("", "end", iid=doc, text=doc,
                              tags=(self._row_tag(doc, qr),), values=vals)
-        del self._fill_queue[:200]
+            self._visible_count += 1
+        del self._fill_queue[:ROW_BATCH]
         visible = [d for d in sels if self.tree.exists(d)]
         if visible:
             self.tree.selection_set(visible)
         self.count_lbl.configure(text="文档 %d / %d 篇%s" % (
-            len(self.tree.get_children()), len(self.docs),
+            self._fill_total - len(self._fill_queue), len(self.docs),
             "（载入中…）" if self._fill_queue else ""))
-        self._sync_buttons()
         if self._fill_queue:
-            self.after(10, lambda: self._fill_rows(gen))
+            if schedule:
+                self.after(1, lambda: self._fill_rows(gen))
         else:
             self._filling = False
+            self._fill_selection = set()
+            self._sync_buttons()
 
     def _display_state(self, doc):
         if doc in self.runner.running:
@@ -1246,46 +1282,64 @@ class App(tk.Tk):
         self._column_base = dict([("#0", 150)] + [(c, w) for c, w, _t, _a in colspec])
 
     def _switch_view(self):
-        """一键切换: 文档视图(状态/质检/…) ↔ 实体视图(机构/基金/软件/数据集)。
-        实体专属按钮(更新实体/导出Excel)随视图挂出收起, 文档视图下顶栏保持原样。"""
+        """切换立即重渲已有缓存；实体文件在后台读取，不阻塞 Tk 主线程。"""
         if self.entity_view.get():
             self._btn_ent_refresh.pack(side="left", padx=(4, 0))
             self._btn_ent_export.pack(side="left", padx=(4, 0))
             self._set_columns(self._ent_colspec)
-            # 切到实体视图时全量取一次实体矩阵; 之后 refresh 新增的篇目暂显示空格,
-            # 再切一次即刷新(NER 产物是 LLM 阶段产出, 不值得每次 refresh 全库重读)。
-            # 首次切换全库扫一次正文字数并落增量缓存(out/.view_body_chars.json), 之后秒开
-            self._ent_cache = entview.matrix(sorted(self.docs), self.workspace.out,
-                                             self.workspace.ner_root)
         else:
             self._btn_ent_refresh.pack_forget()
             self._btn_ent_export.pack_forget()
             self._set_columns(self._doc_colspec)
         self._fit_tree_columns()
         self._apply_view()
+        if self.entity_view.get():
+            self._load_entities()
+
+    def _load_entities(self):
+        if self._ent_loading:
+            return
+        self._ent_loading = True
+        self._ent_generation += 1
+        generation = self._ent_generation
+        ws = self.workspace
+        docs = sorted(self.docs)
+        self.status_lbl.configure(text="实体数据后台更新中，当前列表仍可操作…")
+        threading.Thread(target=self._entity_worker,
+                         args=(generation, ws, docs), daemon=True).start()
+
+    def _entity_worker(self, generation, ws, docs):
+        t0 = time.time()
+        try:
+            data = entview.matrix(docs, ws.out, ws.ner_root)
+            self._ent_queue.put((generation, ws.root, data, time.time() - t0, None))
+        except Exception as exc:
+            self._ent_queue.put((generation, ws.root, {}, time.time() - t0, str(exc)))
+
+    def _drain_entities(self):
+        try:
+            while True:
+                generation, root, data, elapsed, err = self._ent_queue.get_nowait()
+                if generation != self._ent_generation or root != self.workspace.root:
+                    continue
+                self._ent_loading = False
+                if err:
+                    self._log("[实体视图] 后台读取失败: %s" % err)
+                    continue
+                self._ent_cache = data
+                n_with_ent = sum(1 for cells in data.values()
+                                 if any(cells.get(k) for k, _h, _w in entview.KINDS))
+                self._log("[实体视图] 已载入 %d 篇, 含实体 %d 篇, 后台用时 %.1fs"
+                          % (len(data), n_with_ent, elapsed))
+                if self.entity_view.get():
+                    self._apply_view()
+        except queue.Empty:
+            pass
+        self.after(50, self._drain_entities)
 
     def _refresh_entities(self):
-        """更新实体视图: 重读题录+NER 产物并重渲(NER 是 LLM 阶段产物,
-        默认只在切换视图时全量取一次; 此键手动强制刷新, 比如 ner 阶段补跑完之后)。
-        全程反馈: 状态栏提示+忙光标, 完成后日志报篇数/实体数/耗时。"""
-        t0 = time.time()
-        self.status_lbl.configure(text="正在更新实体视图…")
-        self.configure(cursor="watch")
-        self.update_idletasks()
-        try:
-            self._ent_cache = entview.matrix(sorted(self.docs), self.workspace.out,
-                                             self.workspace.ner_root)
-        finally:
-            self.configure(cursor="")
-        dt = time.time() - t0
-        n_with_ent = sum(1 for c in self._ent_cache.values()
-                         if any(c.get(k) for k, _h, _w in entview.KINDS))
-        note = "" if self.entity_view.get() else "(未开实体视图, 仅刷新缓存)"
-        self._log("[实体视图] 已重读 %d 篇, 含实体 %d 篇, 用时 %.1fs%s"
-                  % (len(self._ent_cache), n_with_ent, dt, note))
-        if self.entity_view.get():
-            self._fit_tree_columns()
-            self._apply_view()
+        """手动重读题录+NER；旧表格保持可用，完成后一次性替换缓存。"""
+        self._load_entities()
 
     def _export_entity_xlsx(self):
         """实体矩阵导出 Excel: 与实体视图同一份数据(entview.export_xlsx),
@@ -1353,35 +1407,23 @@ class App(tk.Tk):
         return rows
 
     def _apply_view(self):
-        self._fill_gen += 1          # 正在分批填充时, 用户改筛选=取消旧批次
-        sels = set(self.tree.selection())
+        self._fill_gen += 1
+        gen = self._fill_gen
+        self._fill_selection = set(self.tree.selection())
         self.tree.delete(*self.tree.get_children())
-        for doc, state, qr in self._visible_docs():
-            d = self.docs[doc]
-            h = self.hist.get(doc, [])
-            runs = "%d 次%s" % (len(h), "(末次失败)" if (h and not h[-1]["ok"]) else "")
-            if d["state"] == "未跑":
-                qr = {"label": "-", "level": "", "issues": []}
-            if self.entity_view.get():
-                _cells = (self._ent_cache or {}).get(doc) or {}
-                _vals = tuple(_cells.get(k, "") for k, _zh, _w in entview.COLUMNS)
-            else:
-                _vals = (
-                    state,
-                    qc_display(qr) if qr else "质检中",
-                    "-" if d["state"] == "未跑" else (qr or {}).get("language", "检查中"),
-                    channel_display(d),
-                    "已跑" if d.get("ner") else "未跑",
-                    timing_display(h),
-                    time.strftime("%m-%d %H:%M", time.localtime(d["done_at"])) if d["done_at"] else "-",
-                    runs,
-                    self._display_note(doc, qr))
-            self.tree.insert("", "end", iid=doc, text=doc, tags=(self._row_tag(doc, qr),), values=_vals)
-        visible = [d for d in sels if self.tree.exists(d)]
-        if visible:
-            self.tree.selection_set(visible)
-        self.count_lbl.configure(text="文档 %d / %d 篇" % (len(self.tree.get_children()), len(self.docs)))
-        self._sync_buttons()
+        self._fill_queue = list(self._visible_docs())
+        self._fill_total = len(self._fill_queue)
+        self._visible_count = 0
+        self._filling = bool(self._fill_queue)
+        if not self._fill_queue:
+            self.count_lbl.configure(text="文档 0 / %d 篇" % len(self.docs))
+            self._sync_buttons()
+            return
+        if self._fill_total <= SYNC_VIEW_LIMIT:
+            while self._fill_queue and gen == self._fill_gen:
+                self._fill_rows(gen, schedule=False)
+        else:
+            self.after_idle(lambda: self._fill_rows(gen))
 
     def _start_qc_loader(self):
         if not self._qc_pending or (self._qc_thread and self._qc_thread.is_alive()):
@@ -1476,7 +1518,11 @@ class App(tk.Tk):
         docs = self._selected()
         has = bool(docs)
         runnable = any(self.docs.get(d, {}).get("pdf") for d in docs)
-        retry_count = sum(bool(d.get("pdf") and d.get("miss")) for d in self.docs.values())
+        if self._retry_docs_id != id(self.docs):
+            self._retry_docs_id = id(self.docs)
+            self._retry_count = sum(bool(d.get("pdf") and d.get("miss"))
+                                    for d in self.docs.values())
+        retry_count = self._retry_count
         self.btn_rerun.configure(state="normal" if runnable else "disabled",
                                  text="一键重跑（%d） ▾" % len(docs) if docs else "一键重跑 ▾")
         self.btn_quick.configure(state="normal" if runnable else "disabled")
@@ -1484,9 +1530,8 @@ class App(tk.Tk):
                                  text="重试全部缺失渠道（%d篇）" % retry_count)
         self.btn_view.configure(state="normal" if has else "disabled")
         self.btn_archive.configure(state="normal" if has else "disabled")
-        _visible = list(self.tree.get_children())
-        _full = bool(_visible) and set(self.tree.selection()) >= set(_visible)
-        self.btn_clear_sel.configure(state="normal" if _visible else "disabled",
+        _full = bool(self._visible_count) and len(docs) >= self._visible_count
+        self.btn_clear_sel.configure(state="normal" if self._visible_count else "disabled",
                                      text="清除选择" if _full else "全选")
         self.btn_stop.configure(state="normal" if self.runner.is_busy()
                                 and not self.runner.is_stopping() else "disabled")
@@ -1514,7 +1559,7 @@ class App(tk.Tk):
         self._sync_buttons()
 
     def _run_stages(self, ids, trigger=None):
-        """按给定阶段子集批量提交(预设/自定义走同一入口)。"""
+        """按给定阶段子集批量提交(右键预设/自定义走同一入口)。"""
         ids = [i for i in stages.ORDER if i in set(ids)]
         if not ids:
             self._log("[阶段] 未选择任何阶段")
@@ -1544,7 +1589,7 @@ class App(tk.Tk):
         """快速重跑(收敛链): 只跑会改 metadata/查看器的后段, 不重取数、不跑 NER。
 
         不改动菜单里的勾选状态: 菜单勾选是另一条路(自定义子集), 替用户改勾选
-        会让他下一次"执行选中阶段"跑出没预期的集合。
+        会让他下一次点"一键重跑"主区时跑出没预期的集合。
         """
         # 快速重跑语义 = stages.LEAN_IDS(元数据+呈现), 不再默认重取数/适配合并/NER。
         ids = list(stages.LEAN_IDS)
@@ -1881,6 +1926,7 @@ class App(tk.Tk):
 
     def destroy(self):
         self._qc_generation += 1
+        self._ent_generation += 1
         self.after("cancel", "all")
         super().destroy()
 

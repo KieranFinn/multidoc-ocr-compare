@@ -79,6 +79,12 @@ AFFIL_FRAGMENT = re.compile(
     re.I)
 
 
+# 关键词兜底守卫用的残片形态(2026-12-07): URL 查询参数片段与"访问日期"注记。
+# 两者都不是关键词, 但都字面出现在正文里, 会被 text_channel_support 误判为"有支持"。
+_KW_URL_FRAGMENT = re.compile(r"^[A-Za-z_][\w.\-]{0,30}=[^\s]{0,24}$")
+_KW_ACCESS_DATE = re.compile(r"^\(?\s*(?:19|20)\d{2}\.\s*\d{1,2}\.\s*\d{1,2}\.?\s*방문\s*\)?[.)]?$")
+
+
 def prior_supported_value(doc, field, old):
     """旧版值仅在多数项仍有渠道原文支持时才作为低置信兜底；不凭空补值。"""
     if not old:
@@ -97,6 +103,20 @@ def prior_supported_value(doc, field, old):
         return False
     if field == "title" and any(len(str(x)) < 8 or byline_like_title(x) for x in vals):
         return False
+    # 关键词兜底必须仍过当前清洗器(2026-12-07 第二轮收敛)。
+    # 实证: 13623713 的旧值是 `tr><tr><td>수정 전(Error)<` 这类表格残片,
+    # 13644118 的旧值是脚注 URL 里的 `To=3` / `(2024.04.26.방문).` —— 它们
+    # **字面出现在正文里**, 所以 text_channel_support 会判"有渠道支持", 于是
+    # 旧脏值被永久继承, 清洗器(只在新产出上跑)永远没机会删它, 形成自锁循环。
+    # 触发条件: field 是关键词类且存在任一项过不了清洗器/命中 URL 残片形态。
+    # 动作: 整个字段不兜底(返回 False), 让本轮抽取结果说话。
+    # 误报边界: 清洗器与两个残片正则都只命中表格/网址/访问日期形态, 正常关键词
+    # (含连字符、数字、括号术语)不受影响; 全库实测仅 22 篇命中。
+    if field in ("keywords", "keywords_en"):
+        if any(not clean_keyword_values([str(x)])
+               or _KW_URL_FRAGMENT.match(str(x).strip())
+               or _KW_ACCESS_DATE.match(str(x).strip()) for x in vals):
+            return False
     hits = sum(1 for x in vals if text_channel_support(doc, x, fold) >= 1)
     return hits >= max(1, (len(vals) + 1) // 2)
 
@@ -845,16 +865,48 @@ def extend_title_with_subtitle(p0, title_u, title):
                 if english_titleish(subtitle):
                     return title + " " + subtitle
         first = re.sub(r"^\s*#{1,6}\s*", "", lines[0]).strip()
-        # 韩文副题常以书名号/冒号/破折号引导；署名、机构、摘要与目录行不是题名的一部分。
+        # 韩文副题常以书名号/冒号/破折号引导, 也有紧接主标题的裸副题(可能与署名同块);
+        # 署名、机构、摘要、目录与正文段落不是题名的一部分。
+        # 成对破折号副题('- … -')是合法题名, 不能与项目符号/单侧破折号一样排掉。
+        paired_dash = bool(re.match(r"^[-–—]\s+\S", first) and re.search(r"\s[-–—]\s*$", first))
+        single_lead_dash = bool(re.match(r"^[-–—•·]\s*", first)) and not paired_dash
+        explicit = bool(re.search(r"[『』《》〈〉“\"]|:|：|\s[-–—]\s", first))
+        # 裸副题的结构证据: 紧跟标题下方、单行、长度受限、以韩文为主、无句末标点。
+        # strip_title 已把同块署名(如 '성 한 아**')剥掉, 所以判据看清洗后的值。
+        subtitle_clean = strip_title(first)
+        def _byline_or_affil(s):
+            if looks_affil(s) or byline_like_title(s):
+                return True
+            # '윤희철 육군3사관학교' / '류동관 前.국군화생방방호사령관' 一类署名+机构。
+            if re.match(r"^[가-힣]{2,4}\s+(?:前\.?\s*)?[가-힣].*"
+                        r"(?:위원회|연구원|연구소|사관학교|사령관|조정원|대학교|대학|진흥원|방송|조사처|"
+                        r"병원|학과|센터|재단|협회|학회|공단|본부|과|부)$", s):
+                return True
+            # '이경택·이지현·김선영' / 'ZHANG YINGFU · 윤아영' 一类并列署名。
+            if re.match(r"^[가-힣]{2,4}(?:\s*[·・]\s*[가-힣]{2,4}){1,}\s*$", s):
+                return True
+            if re.search(r"\b[A-Z]{2,}\b.*[가-힣]|[가-힣].*\b[A-Z]{2,}\b", s):
+                return True
+            return False
+
+        plain = bool(not explicit and not single_lead_dash and u.get("type") == "Text"
+                     and re.search(r"[가-힣]", subtitle_clean)
+                     and 10 <= len(fold(subtitle_clean)) <= 110
+                     and not re.search(r"[.!?。！？]$", subtitle_clean)
+                     and not _byline_or_affil(subtitle_clean)
+                     and not re.match(r"^(?:머리말|서론|들어가며|목차|차례|참고\s*문헌)\b", subtitle_clean))
         if (re.search(r"[가-힣]", first)
-                and re.search(r"[『』《》〈〉“\"]|:|：|\s[-–—]\s", first)
-                and not re.match(r"^[-–—•·]\s", first)
-                and not re.search(r"대학교|대학원|연구소|연구원|학과|학부|@|\*|\d+\)|\b(?:Abstract|Keywords?)\b", first, re.I)
+                and (paired_dash or explicit or plain)
+                and not single_lead_dash
+                and not re.search(r"대학교|대학원|연구소|연구원|학과|학부|@|\*|\d+\)|\b(?:Abstract|Keywords?)\b", subtitle_clean, re.I)
                 and not byline_like_title(first) and not is_abstract(first) and not is_keywords(first)):
-            subtitle = re.sub(r"\s*\$\s*\^\s*\{\d+\}\s*\$\s*$", "", strip_title(first)).strip(" *")
+            subtitle = re.sub(r"\s*\$\s*\^\s*\{\d+\}\s*\$\s*$", "", subtitle_clean).strip(" *")
             if (4 <= len(fold(subtitle)) and subtitle not in title
                     and title_fold(subtitle) not in title_fold(title)):
-                return title.rstrip(" *：:") + ": " + subtitle
+                joiner = "" if paired_dash else ": "
+                if paired_dash:
+                    return title.rstrip(" *：: -–—") + " " + subtitle
+                return title.rstrip(" *：:") + joiner + subtitle
         text = clean(u.get("main_text") or "").strip()
         if not (text.startswith("(") and text.endswith(")") and 6 <= len(text) <= 90) or text in title:
             continue
@@ -1013,9 +1065,16 @@ def citation_english_title(ps):
         if p["page"] != 1:
             continue
         for u in expanded_readings(p):
+            # 脚注里的法律引注('1) Roe v Wade … (1973). 2) Dobbs …')不是题名来源。
+            if u.get("type") == "Footnote" or is_margin_block(u):
+                continue
             text = clean(u.get("main_text")).replace("*", "")
             for m in re.finditer(r"\(\d{4}\)\.\s*(.*)", text):
                 part = re.split(r"\.\s+", m.group(1))[0].strip(" .")
+                # 序号化引注('2) Dobbs … 142 S.Ct')和判例报告卷页不是英题。
+                if re.match(r"^\d+[.)]\s", part) or re.search(
+                        r"\bS\.?\s*Ct\b|\bU\.?\s*S\.?\b|\bF\.(?:2d|3d|4th)\b|\bS\.?\s*E\.?\s*C\.?\b", part):
+                    continue
                 if (4 <= len(part.split()) <= 40 and not re.search(r"[가-힣]", part)
                         and not re.match(r"^[a-z]", part) and not re.search(r"https?://|www\.", part)):
                     cand.append((p["page"], part, u))
@@ -1032,11 +1091,25 @@ EN_AUTHOR_TAIL = (
     re.compile(r"\s+[A-Z][a-z'-]+\s+[A-Z][a-z'-]+\s*[·•・/]\s*"
                r"[A-Z][a-z'-]+\s+[A-Z][a-z'-]+\s*"
                r"\([^)]*\b(?:University|College|Institute|School|Foundation)\b[^)]*\)\s*$"),
+    # 单人署名 + 机构：'… Minjung Art Kim, Yun-ju (The Korean Federation …)'。
+    re.compile(r"\s+[A-Z][a-z'-]+,\s+[A-Z][a-z'-]+(?:[-'][A-Z][a-z'-]+)*\s*"
+               r"\([^)]*\b(?:University|College|Institute|School|Foundation|"
+               r"Federation|Academy|Association|Research)\b[^)]*\)\s*$"),
+    # 罗马名 + LaTeX 脚注标记：'… 1956–2001 Sung, Hanah $ ^{*} $'。
+    re.compile(r"\s+[A-Z][a-z'-]+,\s+[A-Z][a-z'-]+(?:[-'][A-Z][a-z'-]+)*\s*"
+               r"\$\s*\^\s*\{[^}]*\}\s*\$\s*$"),
+    # 罗马名 + 脚注星号：'Yunseong Chun60)*' / 'Yunseong Chun *'。
+    # 署名最多双词, 否则会把题名尾部的 'Constitutional Court' 一起吃掉。
+    re.compile(r"\s+[A-Z][a-z'-]+(?:\s+[A-Z][a-z'-]+){0,1}\s*\d*\)?\s*\*{1,4}\s*$"),
+    # strip_title 已剥掉星号时剩下的 'Yunseong Chun60)' 同样不是题名。
+    re.compile(r"\s+[A-Z][a-z'-]+(?:\s+[A-Z][a-z'-]+){0,1}\s*\d+\)?\s*$"),
 )
 
 
 def strip_english_byline(text, doc=None):
-    """英文题名后紧跟的'姓名·姓名 (机构)'署名行不是题名。"""
+    """英文题名后紧跟的署名/机构/脚注标记不是题名。"""
+    if len(text) < 40:
+        return text
     for pattern in EN_AUTHOR_TAIL:
         text = pattern.sub("", text)
     return text
@@ -1076,11 +1149,22 @@ def english_reading_vote(doc, u, text):
 def merge_english_subtitles(candidates, ps):
     """同页紧邻的 '- Focusing on ...' 是题名的副题，须与主标题合并。"""
     out = []
+    abs_heads = english_abstract_head_positions(ps)
     for i, (score, text, u, page) in enumerate(candidates):
+        # 摘要头正下方的题名自身不是'断行副题'，否则会把摘要正文并进题名。
+        under_abs_head = any(
+            hp == page and 0 <= u["box"][1] - hy <= .30 * (ps[page - 1]["h"] if 0 < page <= len(ps) else 1000)
+            for hp, hy, _uid in abs_heads)
         # '- Focusing on …' 是显式副题；无破折号但紧贴上题、以大写开头且未以句号
         # 收尾的拉丁行同样是断行副题（页宽所限印成两块）。
-        continuation = bool(re.match(r"^[-–]\s+\S", text)) or bool(
-            re.match(r"^[A-Z][A-Za-z“\(]", text) and not re.search(r"[.!?]$", text))
+        explicit_cont = bool(re.match(r"^[-–]\s+\S", text))
+        continuation = explicit_cont or bool(
+            re.match(r"^[A-Z][A-Za-z“\(]", text) and not re.search(r"[.!?]$", text)
+            and not re.match(r"^(?:Keywords?|Key\s*words?)\b", text, re.I))
+        # 摘要头正下方的散文不是题名副题；'Focusing on …' 一类题名续行仍须合并。
+        if under_abs_head and not continuation:
+            out.append((score, text, u, page))
+            continue
         if continuation:
             best = None
             height = ps[page - 1]["h"] if 0 < page <= len(ps) else 1000
@@ -1257,8 +1341,31 @@ hybrid.register("title_en.multiline_prefix", "title_en", _prefix_matcher,
                     context["ps"], context["current"], context["doc"]))
 
 
+_EN_ABS_HEAD_ANY = re.compile(
+    r"^\s*[\[【〈(]?\s*(?:Abstract|ABSTRACT)\s*[\]】〉)]?\s*$", re.I)
+
+
+def english_abstract_head_positions(ps):
+    """页内英文摘要头(含【ABSTRACT】/Page-header 体例)的 (页, 块底 y)。"""
+    out = []
+    for p in ps:
+        for u in p.get("unified") or []:
+            if u.get("cross_page", {}).get("role") or u.get("type") in (
+                    "Footnote", "Page-footer", "Page-number"):
+                continue
+            if u.get("type") == "Page-header" and not _EN_ABS_HEAD_ANY.match(
+                    (u.get("main_text") or "").strip()):
+                continue
+            for line in (u.get("main_text") or "").splitlines():
+                if _EN_ABS_HEAD_ANY.match(line.strip()):
+                    out.append((p["page"], u["box"][3], u["uid"]))
+                    break
+    return out
+
+
 def global_english_title(ps, front_title, front_u, doc):
     citation = citation_english_title(ps)
+    abs_heads = english_abstract_head_positions(ps)
     if front_title:
         text = front_title.lstrip("# ")
         if re.search(r"[가-힣]", text):
@@ -1358,7 +1465,13 @@ def global_english_title(ps, front_title, front_u, doc):
             # 后部页候选只要有近框渠道支持、位于上部题名区且无图注上下文即可接受。
             if p["page"] >= 8:
                 support = english_channel_support(doc, text, p["page"], u.get("box"))
-                if not (support >= 2 and not caption_context(u, p)
+                # 尾页英文摘要头下方的题名在 OCR 里常跨渠道被拆行，单渠道近框证据即可：
+                # 头 + 紧邻题名块 + 署名行的结构比'两渠道整行命中'更可靠。
+                near_abs_head = any(
+                    hp == p["page"] and 0 <= u["box"][1] - hy <= .30 * p["h"]
+                    for hp, hy, _uid in abs_heads)
+                need = 1 if near_abs_head else 2
+                if not (support >= need and not caption_context(u, p)
                         and u.get("type") in ("Section-header", "Text") and y < .45):
                     continue
             score = (4 if u.get("type") == "Section-header" else 0) + min(len(text), 150) / 150
@@ -1818,6 +1931,9 @@ def clean_keyword_values(vals):
         x = re.sub(r"\s*[,;：:]?\s*(?:JEL|J\.E\.L\.)\s*(?:Classification|Codes?)?\s*[:：]?\s*" + jel + r"\s*$", "", x, flags=re.I)
         if re.search(r"<table>|<tr>|<td|</?td>|</?tr>|\"image_source\"", x) or x.startswith(("td>", "tr>")) or x.endswith("<"):
             continue
+        # 资料来源/网址行不是关键词(常见于关键词行与参考文献行被 OCR 粘连)。
+        if re.search(r"https?://|www\.", x):
+            continue
         x = re.sub(r"\s+[A-Z][a-z-]+(?:\s+[A-Z][a-z-]+)+\s+\([^)]*(?:University|College|Institute)[^)]*\)+$", "", x).strip(" .|")
         if not x or len(x) > 140 or re.search(r"본고는|본\s*연구는|분석\s*결과|하였다|판단된다|전망된다|보고되었다|에\s*따르면|에\s*의하면|명시했다|이처럼", x):
             continue
@@ -2081,6 +2197,13 @@ def vote_keyword_variants(doc, current, english=False, extra_lists=()):
 
 
 def bracket_keywords(ps):
+    """方括号包裹的中英对照关键词行 `[한국어/English, 한국어/English]`。
+
+    结果必须过 clean_keyword_values(2026-12-07 第二轮收敛): 原文表格块的 HTML
+    标记里含 `/`(如 `</td></tr>`), 且同时有韩文与拉丁字符, 会被本函数当成对照
+    关键词行切出一堆 `tr><tr><td>…<` 残片(13623713 / 13621000 / 13648217 实证)。
+    清洗器本就拒收表格标记与网址行, 只是此前没有作用到这条路径上。
+    """
     for p in ps[:1]:
         for u in p["unified"]:
             text = clean(u.get("main_text")).strip("[]")
@@ -2099,6 +2222,7 @@ def bracket_keywords(ps):
                     if len(pair) == 2 and re.search(r"[A-Za-z]", pair[0]) and re.search(r"[가-힣]", pair[1]):
                         en.append(clean(pair[0]))
                         ko.append(clean(pair[1]))
+            en, ko = clean_keyword_values(en), clean_keyword_values(ko)
             if len(en) >= 2 and len(ko) >= 2:
                 return ko, en
     return [], []
@@ -2229,7 +2353,7 @@ def extract_affiliations(p0, title, authors, doc):
                    if a.get("affiliation") and looks_affil(a["affiliation"])}
     if not title:
         return out
-    role = re.compile(r"\s*(?:초빙교수|겸임교수|객원교수|명예교수|특임교수|전임교수|부교수|조교수|교수|강사|총장|부총장|학장|선임연구원|책임연구원|전문연구원|전임강사|박사과정|석사과정|대학원생|제\s*\d+\s*저자|교신저자)\s*$")
+    role = re.compile(r"\s*(?:초빙교수|겸임교수|객원교수|명예교수|특임교수|전임교수|부교수|조교수|교수|강사|총장|부총장|학장|연구교수|연구실장|선임연구원|책임연구원|전문연구원|전임강사|박사과정|석사과정|대학원생|연구|제\s*\d+\s*저자|교신저자)\s*$")
 
     def add_line(line):
         if re.search(r"\*\*\s*(?:교신저자|제\s*\d+\s*저자)", line):
@@ -2270,7 +2394,7 @@ def extract_affiliations(p0, title, authors, doc):
                 or re.search(r"본고는|학위논문은|학위논문의|dissertation|thesis|제출됨", line, re.I)):
             return
         line = re.sub(r"\([^)]*@[^)]*\)", "", line)
-        line = re.sub(r"(?:E?-?mail\s*:\s*)?[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}", "", line, flags=re.I).strip(" ,()")
+        line = re.sub(r"(?:E?-?mail\s*:\s*)?[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}", "", line, flags=re.I).strip(" ,().")
         aff = role.sub("", line).strip(" ,·•")
         if not looks_affil(aff) and re.search(r"(?:교수|강사|연구원|연구소장|박사과정|석사과정|박사\s*수료)", aff):
             aff = re.split(r"(?:초빙교수|겸임교수|객원교수|명예교수|특임교수|전임교수|부교수|조교수|교수|전임강사|전임대우강의교수|강사|책임연구원|선임연구원|전문연구원|연구소장|박사과정|석사과정|박사\s*수료)", aff)[0].strip(" ,·•")
@@ -2434,6 +2558,72 @@ def extract_affiliations(p0, title, authors, doc):
     return conservative_affiliations(doc, result or affiliation_from_contact_notes(channels, authors))
 
 
+_TAIL_AUTHOR_ROLE = re.compile(
+    r"(?P<role>전임연구원|전문연구원|수석연구원|선임연구원|책임연구원|연구교수|연구\s*위원|"
+    r"주임교수|전공교수|겸임교수|조교수|부교수|교수|강사|박사과정|센터장|청장|\d+\s*급)"
+    r"(?:으로|로|이다|이며|중)")
+
+
+def _tail_bio_affiliations(text):
+    def valid(value):
+        government = re.fullmatch(
+            r"[가-힣·&\s]{2,40}(?:구청|출입국·외국인청)(?:\s+[가-힣]{1,12}과)?", value)
+        return (len(value) <= 90 and not re.search(r"(?:19|20)\d{2}\s*년", value)
+                and (looks_affil(value) or government))
+
+    for sentence in re.split(r"(?<=[.!?])\s+", text or ""):
+        for match in _TAIL_AUTHOR_ROLE.finditer(sentence):
+            prefix = sentence[:match.start()]
+            if "현재" in prefix:
+                prefix = prefix.rsplit("현재", 1)[1]
+            else:
+                prefix = re.split(r"취득하고|취득하였고|역임하였다|역임하고", prefix)[-1]
+            aff = re.sub(r"(?:에서|에|의)$", "", prefix.strip(" ,·"))
+            role = match.group("role")
+            if role == "청장":
+                aff += "청"
+            elif role == "센터장":
+                aff += "센터"
+            aff = aff.strip(" ,·")
+            parts = re.split(r"\s+및\s+", aff)
+            if len(parts) == 2:
+                parts[0] = re.sub(
+                    r"\s*(?:수석연구원|선임연구원|책임연구원|전문연구원|연구교수|연구\s*위원|교수|강사)$",
+                    "", parts[0])
+                if all(valid(part.strip(" ,·")) for part in parts):
+                    return [part.strip(" ,·") for part in parts]
+            if valid(aff):
+                return [aff]
+    return []
+
+
+def tail_author_affiliations(ps, authors):
+    """从文末具名作者简介读取现任机构；学历经历和未匹配作者不进入结果。"""
+    out = []
+    tail_pages = ([ps[p] for p in sorted(ps)[-4:]] if isinstance(ps, dict) else ps[-4:])
+    next_bio = re.compile(r"(?m)^\s*[가-힣]{2,4}\([^)\n]{1,40}\)\s*[:：]")
+    for author in authors:
+        name = (author.get("name") or "").strip()
+        if not name:
+            continue
+        anchor = re.compile(
+            r"(?m)(?<![가-힣])" + re.escape(name) + r"\([^)\n]{1,40}\)\s*[:：]")
+        for page in tail_pages:
+            for unit in page.get("unified") or []:
+                if unit.get("type") not in ("Footnote", "Page-footer", "Text"):
+                    continue
+                text = unit.get("main_text") or ""
+                match = anchor.search(text)
+                if not match:
+                    continue
+                following = next_bio.search(text, match.end())
+                bio = text[match.end():following.start() if following else len(text)]
+                for aff in _tail_bio_affiliations(bio):
+                    if aff not in out:
+                        out.append(aff)
+    return out
+
+
 _KEYWORD_BYLINE = re.compile(
     r"\b[A-Z][A-Za-z'-]+(?:\s+[A-Za-z][A-Za-z'-]+){1,3}\s*\([^)]{0,70}\b"
     r"(?:University|Univ\.?|Institute|College|School|Department|Center|Academy|Seminary|Hospital|Research)\b"
@@ -2576,10 +2766,16 @@ def tail_byline_evidence(ps, title_en):
                 for end in range(start, len(raw_lines)):
                     folded = title_fold(" ".join(raw_lines[start:end + 1]))
                     if any(folded == k or (folded.startswith(k) and len(folded) - len(k) <= 20)
+                           or (len(folded) >= len(k) >= 30 and difflib.SequenceMatcher(
+                               None, folded[:len(k)], k).ratio() >= 0.92)
                            for k in keys):
                         matched_lines.update(range(start, end + 1))
             if not matched_lines:
                 continue
+            # 题名与署名同块时, 'Sung, Hanah*' 只比题名多十几个字符, 会被上面的
+            # startswith 容差一起并进 matched_lines。署名行必须留作 byline 证据。
+            matched_lines -= {i for i in matched_lines if i > min(matched_lines)
+                              and tail_roman_names(raw_lines[i])}
             box = title_u.get("box") or [0, 0, 0, 0]
             lines = [(x, title_u) for i, x in enumerate(raw_lines) if i not in matched_lines]
             for u in units:
@@ -2604,6 +2800,29 @@ def tail_byline_evidence(ps, title_en):
                     return {"line": s, "uid": u.get("uid"), "box": u.get("box"),
                             "page": int(p.get("page") or 0), "names": names,
                             "title_uid": title_u.get("uid")}
+    # 尾页把主标题和副题拆成两块时, 署名块首行只有 ': Focusing on …' 之类副题,
+    # 上面的整题锚点匹配不到。用"副题尾部重合 + 次行罗马署名"作结构证据。
+    for p in sorted(ps or [], key=lambda z: z.get("page") or 0):
+        if int(p.get("page") or 0) <= 1:
+            continue
+        for u in p.get("unified") or []:
+            if u.get("type") in ("Page-header", "Page-footer", "Page-number"):
+                continue
+            lines = [x.strip() for x in norm_spaces(u.get("main_text") or "").splitlines() if x.strip()]
+            if len(lines) < 2:
+                continue
+            names = tail_roman_names(lines[1])
+            if not names:
+                continue
+            sub = title_fold(lines[0]).lstrip(":：-– ")
+            if not sub or len(sub) < 12:
+                continue
+            if any(len(k) >= 30 and (sub in k or k.endswith(sub)
+                                    or difflib.SequenceMatcher(None, sub, k[-len(sub):]).ratio() >= 0.9)
+                   for k in keys):
+                return {"line": lines[1], "uid": u.get("uid"), "box": u.get("box"),
+                        "page": int(p.get("page") or 0), "names": names,
+                        "title_uid": u.get("uid")}
     return None
 
 
@@ -2797,7 +3016,9 @@ def extract(fp, clusters):
         a.setdefault("confidence", .7)
     abstain = not authors
     abstain_reason = "no_author_evidence" if abstain else None
-    affs = extract_affiliations(p0, fp["title"], authors, fp["doc"]) or front._xpage_affils(os.path.dirname(folder))
+    affs = (extract_affiliations(p0, fp["title"], authors, fp["doc"])
+            or front._xpage_affils(os.path.dirname(folder))
+            or tail_author_affiliations(ps, authors))
     affs = [x for x in (strip_affiliation_contact(a) for a in affs) if x]
     base.update({"layout": {"cluster_id": observed_cluster_id, "observed_cluster_id": observed_cluster_id,
                  "template_id": template["cluster_id"] if matched else None, "template": template,

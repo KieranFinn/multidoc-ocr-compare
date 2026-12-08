@@ -693,6 +693,57 @@ class GoldenDiffTest(unittest.TestCase):
         self.assertEqual({x[0] for x in d}, {"title", "keywords"})
 
 
+class WorkbenchDataCacheTest(unittest.TestCase):
+    def test_history_reads_only_appended_records(self):
+        import gui
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = pathlib.Path(tmp, "runs.jsonl")
+            fp.write_text('{"doc":"one","ok":true}\n', encoding="utf-8")
+            with mock.patch.object(gui.json, "loads", wraps=json.loads) as loads:
+                first = gui.load_history(str(fp))
+                with fp.open("a", encoding="utf-8") as fh:
+                    fh.write('{"doc":"two"')
+                self.assertEqual(list(gui.load_history(str(fp))), ["one"])
+                with fp.open("a", encoding="utf-8") as fh:
+                    fh.write(',"ok":false}\n')
+                second = gui.load_history(str(fp))
+                self.assertEqual(loads.call_count, 2)
+            self.assertEqual(list(first), ["one", "two"])
+            self.assertFalse(second["two"][0]["ok"])
+
+            fp.write_text('{"doc":"new","ok":true}\n', encoding="utf-8")
+            self.assertEqual(list(gui.load_history(str(fp))), ["new"])
+
+    def test_entity_matrix_reuses_cells_and_body_independently(self):
+        import entview
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp, "out")
+            doc = out / "paper"
+            unified = doc / "unified"
+            unified.mkdir(parents=True)
+            (doc / "metadata.json").write_text('{"title":{"value":"Old"}}', encoding="utf-8")
+            (unified / "_unified_summary.json").write_text("{}", encoding="utf-8")
+            (unified / "page_0.json").write_text(
+                '{"unified":[{"type":"Text","main_text":"abcdef"}]}', encoding="utf-8")
+            ner = pathlib.Path(tmp, "ner")
+            with mock.patch.object(entview, "cells_for", wraps=entview.cells_for) as cells, \
+                    mock.patch.object(entview, "_body_chars", wraps=entview._body_chars) as body:
+                first = entview.matrix(["paper"], str(out), str(ner))
+                second = entview.matrix(["paper"], str(out), str(ner))
+                self.assertEqual(cells.call_count, 1)
+                self.assertEqual(body.call_count, 1)
+                self.assertEqual(first, second)
+                self.assertEqual(first["paper"]["body"], "6 字")
+
+                (doc / "metadata.json").write_text('{"title":{"value":"Changed"}}', encoding="utf-8")
+                changed = entview.matrix(["paper"], str(out), str(ner))
+                self.assertEqual(cells.call_count, 2)
+                self.assertEqual(body.call_count, 1)
+                self.assertEqual(changed["paper"]["title"], "Changed")
+
+
 class StageRunTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -832,7 +883,105 @@ class StageRunTest(unittest.TestCase):
             self.assertEqual(app.tree.get_children(), ("paper",))
             self.assertTrue(app.logtxt.winfo_exists())
             self.assertTrue(app.btn_rerun.winfo_exists())
+            self.assertEqual(app._checked_stages(), stages.DEFAULT_IDS)
+            self.assertNotIn("ner", app._checked_stages())
         finally:
+            app.destroy()
+
+    def test_stage_menu_removes_duplicate_run_commands(self):
+        try:
+            import gui
+        except ImportError as exc:
+            self.skipTest("tkinter unavailable: %s" % exc)
+        import tkinter
+        try:
+            app = gui.App()
+        except tkinter.TclError as exc:
+            self.skipTest("no display for Tk: %s" % exc)
+        try:
+            app.withdraw()
+            app._build_stage_menu()
+            labels = [app.stage_menu.entrycget(i, "label")
+                      for i in range(app.stage_menu.index("end") + 1)
+                      if app.stage_menu.type(i) not in ("separator", "tearoff")]
+            self.assertNotIn("预设", labels)
+            self.assertNotIn("执行选中阶段", labels)
+            self.assertNotIn("只选后链(元数据+实体)", labels)
+            self.assertIn("全选", labels)
+            self.assertIn("全不选", labels)
+        finally:
+            app.destroy()
+
+    def test_large_view_is_filled_in_bounded_batches(self):
+        try:
+            import gui
+        except ImportError as exc:
+            self.skipTest("tkinter unavailable: %s" % exc)
+        import tkinter
+        try:
+            app = gui.App()
+        except tkinter.TclError as exc:
+            self.skipTest("no display for Tk: %s" % exc)
+        try:
+            app.withdraw()
+            app.docs = {"doc%04d" % i: {
+                "pdf": "doc.pdf", "state": "完成", "done_at": None,
+                "miss": [], "ch": {ch: True for ch in gui.CH}, "ner": False,
+            } for i in range(901)}
+            app.hist = {}
+            app._apply_view()
+            generation = app._fill_gen
+            app._fill_rows(generation)
+            self.assertEqual(len(app.tree.get_children()), gui.ROW_BATCH)
+            self.assertTrue(app._filling)
+            while app._fill_queue:
+                app._fill_rows(generation)
+            self.assertEqual(len(app.tree.get_children()), 901)
+            self.assertEqual(app._visible_count, 901)
+            self.assertFalse(app._filling)
+        finally:
+            app.destroy()
+
+    def test_entity_view_switches_before_background_read_finishes(self):
+        try:
+            import gui
+        except ImportError as exc:
+            self.skipTest("tkinter unavailable: %s" % exc)
+        import tkinter
+        try:
+            app = gui.App()
+        except tkinter.TclError as exc:
+            self.skipTest("no display for Tk: %s" % exc)
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_matrix(_docs, _out, _ner):
+            started.set()
+            release.wait(2)
+            return {"paper": {"title": "Loaded"}}
+
+        try:
+            app.withdraw()
+            app.docs = {"paper": {
+                "pdf": "paper.pdf", "state": "完成", "done_at": None,
+                "miss": [], "ch": {ch: True for ch in gui.CH}, "ner": True,
+            }}
+            app.hist = {}
+            app.entity_view.set(True)
+            with mock.patch.object(gui.entview, "matrix", side_effect=slow_matrix):
+                app._switch_view()
+                self.assertTrue(started.wait(1))
+                self.assertTrue(app.tree.exists("paper"))
+                self.assertEqual(app.tree.set("paper", "title"), "")
+                release.set()
+                deadline = time.time() + 2
+                while app._ent_loading and time.time() < deadline:
+                    app.update()
+                    time.sleep(0.01)
+                self.assertFalse(app._ent_loading)
+                self.assertEqual(app.tree.set("paper", "title"), "Loaded")
+        finally:
+            release.set()
             app.destroy()
 
     def test_refresh_defers_quality_checks_and_prioritizes_first_page(self):

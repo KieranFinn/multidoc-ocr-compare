@@ -9,6 +9,7 @@ import re
 import shutil
 import tempfile
 import uuid
+import artifact_store
 
 from metapy import abstract_doc, front, issue_doc, langid
 from metapy.common import load_audit, save_audit
@@ -285,7 +286,7 @@ def _link_inputs(source, target):
                 continue
             link_file(s, d)
 
-    aggregate = os.path.join(source, "merged.json")
+    aggregate = artifact_store.merged_json(source)
     if os.path.isfile(aggregate):
         link_file(aggregate, os.path.join(target, "merged.json"))
 

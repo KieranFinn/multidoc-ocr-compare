@@ -27,7 +27,8 @@ PDF
 - 命令行入口：`python stages.py`；工作区用 `--ws` 指定。
 - 主库产物：`out/<doc>/`；layoutx 镜像：`out/_layoutx/`；实体产物：`out/_ner/`。
 - 外部工作区由 `--ws` 解析，不复用主库路径。
-- `metadata.json` 保存正式字段和全部 NER `entities`，是唯一最终交付 JSON；`metadata_audit.json` 保存审计，首次发布前保留 `_legacy_metadata/`。
+- `metadata.json` 保存正式字段和全部 NER `entities`，是唯一最终交付 JSON；`metadata_audit.json` 保存审计，首次发布前保留 `_legacy_metadata/`。实体沿用“最近有效结果”策略：未跑 NER 或网络失败时可保留既有实体，不强制与本轮页产物同代次。
+- 渲染/取数时每篇只计算一次 PDF SHA-256，页图和 OCR 缓存共用；merged、unified 及 m3 写回通过同盘暂存与 manifest 提交，半成品不得进入下游。
 - `viewer_compare.html` 是唯一展示产物，提供原文、三渠道和实体对照；其余文件均为其证据或重跑依赖。
 - ODPS 报告由 `odps/build_report.py` 和 `odps/report.html` 生成；内嵌数据压缩，文档编号可链接到对应查看器。
 

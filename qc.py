@@ -33,10 +33,13 @@ def clear_cache(doc=None):
     if doc is None:
         _BODY_CACHE.clear()
         _QC_RESULT_CACHE.clear()
+        _COLUMN_EXEMPT_CACHE.clear()
     else:
         _BODY_CACHE.pop(doc, None)
         for ck in [k for k in _QC_RESULT_CACHE if k[2] == doc]:
             del _QC_RESULT_CACHE[ck]
+        for ck in [k for k in _COLUMN_EXEMPT_CACHE if os.path.basename(k[0]) == doc]:
+            del _COLUMN_EXEMPT_CACHE[ck]
 
 
 def body_text_chars(blocks):
@@ -138,6 +141,59 @@ def _first_page_blocks(dd):
     except (OSError, ValueError):
         return []
     return (page.get("unified") or []) if isinstance(page, dict) else []
+
+
+def _all_pages(dd):
+    """全篇 unified page dict 列表(按页序), 供特殊体例判据的 T4 全文反证使用。"""
+    udir = os.path.join(dd, "unified")
+    if not os.path.isdir(udir):
+        return []
+    out = []
+    for f in os.listdir(udir):
+        m = re.match(r"page_(\d+)\.json$", f)
+        if not m:
+            continue
+        try:
+            with io.open(os.path.join(udir, f), encoding="utf-8") as fh:
+                j = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(j, dict):
+            out.append((int(m.group(1)), j))
+    return [j for _, j in sorted(out, key=lambda x: x[0])]
+
+
+_COLUMN_EXEMPT_CACHE = {}    # (doc_dir, unified 指纹) -> 判据结果(判据只读 unified, 不随 metadata 变)
+
+
+def _column_exemption(dd):
+    """印出栏目标签 → 结构上不设摘要/关键词的体例(唯一判据在 layoutx/column_labels.py)。
+
+    2026-12-07 第二轮收敛新增。触发条件/动作/误报边界/回滚见该模块 docstring。
+    只豁免「摘要」「关键词」两项; 其余缺项继续报红。
+    """
+    sp = os.path.join(dd, "unified", "_unified_summary.json")
+    try:
+        mt = os.stat(sp).st_mtime_ns
+    except OSError:
+        mt = 0
+    ck = (dd, mt)
+    if ck in _COLUMN_EXEMPT_CACHE:
+        return _COLUMN_EXEMPT_CACHE[ck]
+    try:
+        from layoutx import column_labels
+    except Exception:
+        _COLUMN_EXEMPT_CACHE[ck] = None
+        return None
+    pages = _all_pages(dd)
+    front = pages[:len(column_labels.FRONT_PAGES)]
+    hit = column_labels.column_exemption(front, pages) if front else None
+    _COLUMN_EXEMPT_CACHE[ck] = hit
+    return hit
+
+
+def clear_column_cache():
+    _COLUMN_EXEMPT_CACHE.clear()
 
 
 _BOOK_REVIEW_HEAD = re.compile(
@@ -294,14 +350,25 @@ def qc_of(doc, out_dir=None, ner_root=None, *, meta=None):
         miss.append("引文句/脚注")
 
     special_type = _special_type(first_page, m, book_review)
+    # 印出栏目标签的结构性豁免(2026-12-07 第二轮收敛): 서평/전시리뷰/칼럼/시론/기조발제/정오표
+    # 与"특별기고+목차"专辑体例 —— 原文首页把栏目名印出来, 结构上就不设摘要与关键词。
+    # 判据、触发条件、误报边界与回滚方式见 layoutx/column_labels.py; 只豁免这两项, 其余缺项照常报红。
+    column = _column_exemption(dd) if ("摘要" in miss or "关键词" in miss) else None
+    if column:
+        for zh in column["exempt_fields"]:
+            if zh in miss:
+                miss.remove(zh)
+        special_type = special_type or column["special_type"]
     if not miss:
         return {"issues": [], "level": "", "label": "\u2714", "language": lang,
-                "special_type": special_type}
+                "special_type": special_type,
+                "exempt": (column or {}).get("source"), "exempt_label": (column or {}).get("label")}
     # 免卷第三档已移除(2026-11-25): 缺卷/期照常报 bad, 无结构豁免。
     head = "/".join(miss[:4]) + ("…" if len(miss) > 4 else "")
     return {"issues": miss, "level": "bad",
             "label": "\u2718 %d 项 %s" % (len(miss), head), "language": lang,
-            "special_type": special_type}
+            "special_type": special_type,
+            "exempt": (column or {}).get("source"), "exempt_label": (column or {}).get("label")}
 
 
 _QC_FP_FILES = ("metadata.json", os.path.join("unified", "page_0.json"),

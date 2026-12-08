@@ -9,6 +9,7 @@ r"""五大基础问题回归检测(验收标准 v1.0 §5.1 的语言无关判据
       控制台摘要。用法: python regress.py [--out out]
 """
 import os, re, io, json, argparse, html
+import artifact_store
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 REF_HEAD = re.compile(r"참고\s*문헌|인용\s*문헌|参考文献|References|REFERENCES|Bibliography|Bibliographie|"
@@ -68,7 +69,7 @@ def glue_runs(s, minlen=7):
 
 def doc_entries(doc_dir):
     """从 merged.json 的 page_data[].channels 重建 [(页码, 宽, 高, 渠道块表)]。"""
-    mj = json.load(io.open(os.path.join(doc_dir, "merged.json"), encoding="utf-8"))
+    mj = json.load(io.open(artifact_store.merged_json(doc_dir), encoding="utf-8"))
     pages = []  # [(page_no, w, h, {ch: [blk]}), ...]
     for pg in mj["page_data"]:
         pages.append((pg["page"], pg["w"], pg["h"], pg["channels"]))

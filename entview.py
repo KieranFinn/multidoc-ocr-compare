@@ -4,8 +4,8 @@
 纯函数、零 tkinter 依赖, GUI 与 CLI 两用(2026-11-17 实体视图需求扩展):
 - 字段列: metadata.json 直读; 长字段截断; 计数列(正文/参考文献/引文句/脚注)
   无值即空串, 符合"没有就空着"。
-- 正文字数: unified 页 Text/Footnote 主读法总字符(QC 同口径), 按 summary mtime
-  做增量持久缓存(out/.view_body_chars.json)——首次切换全库扫一次, 之后近秒开。
+- 整行单元格: 按 metadata、NER、unified summary 的文件指纹做增量持久缓存
+  (out/.view_cells.json)——首次全库读取，后续只重读发生变化的篇目。
 - 实体列: ner_lite 产物, 去重最多 4 个 ";"连接。
 - export_xlsx: 与视图同一份数据落 Excel(需 openpyxl, 惰性导入; 无则抛说明)。"""
 
@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import threading
 
 # (key, 表头, 基准宽) —— 字段列在前, 实体列在后; "机构"字段与 org 实体并存,
 # 实体列表头加 "·实体" 后缀区分。
@@ -25,7 +26,8 @@ KINDS = (("org", u"机构·实体", 200), ("funding", u"基金", 180),
          ("software", u"软件", 200), ("dataset", u"数据集", 180))
 COLUMNS = FIELDS + KINDS
 MAX_PER_CELL = 4
-_BODY_CACHE = ".view_body_chars.json"
+_VIEW_CACHE = ".view_cells.json"
+_CACHE_VERSION = 1
 
 
 def _trunc(s, n):
@@ -43,7 +45,8 @@ def _body_chars(doc, out_root):
         if not re.match(r"page_\d+\.json$", name):
             continue
         try:
-            j = json.load(io.open(os.path.join(udir, name), encoding="utf-8"))
+            with io.open(os.path.join(udir, name), encoding="utf-8") as fh:
+                j = json.load(fh)
         except Exception:
             continue
         for u in j.get("unified") or []:
@@ -59,7 +62,8 @@ def cells_for(doc, out_root, ner_root):
     mfp = os.path.join(out_root, doc, "metadata.json")
     if os.path.isfile(mfp):
         try:
-            m = json.load(io.open(mfp, encoding="utf-8")) or {}
+            with io.open(mfp, encoding="utf-8") as fh:
+                m = json.load(fh) or {}
         except Exception:
             m = {}
     out["title"] = _trunc((m.get("title") or {}).get("value"), 60)
@@ -85,7 +89,8 @@ def cells_for(doc, out_root, ner_root):
     fp = os.path.join(ner_root, "fds_extract", "ner_lite", doc, "ner_lite.json")
     if os.path.isfile(fp):
         try:
-            recs = (json.load(io.open(fp, encoding="utf-8")).get("records")) or []
+            with io.open(fp, encoding="utf-8") as fh:
+                recs = (json.load(fh).get("records")) or []
         except Exception:
             recs = []
         seen = {k: [] for k, _h, _w in KINDS}
@@ -100,35 +105,58 @@ def cells_for(doc, out_root, ner_root):
     return out
 
 
+def _file_key(fp):
+    try:
+        st = os.stat(fp)
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+
 def matrix(docs, out_root, ner_root):
-    """全量矩阵 + 正文字数增量缓存(以 unified summary 的 mtime 为新鲜度键)。"""
-    cache_fp = os.path.join(out_root, _BODY_CACHE)
-    cache = {}
-    if os.path.isfile(cache_fp):
-        try:
-            cache = json.load(io.open(cache_fp, encoding="utf-8")) or {}
-        except Exception:
-            cache = {}
-    dirty = False
-    out = {}
+    """全量矩阵；题录/NER 与正文分别按输入指纹复用持久化单元格。"""
+    docs = list(docs)
+    cache_fp = os.path.join(out_root, _VIEW_CACHE)
+    cached = {}
+    try:
+        with io.open(cache_fp, encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if payload.get("version") == _CACHE_VERSION and isinstance(payload.get("rows"), dict):
+            cached = payload["rows"]
+    except Exception:
+        pass
+
+    out, rows = {}, {}
+    dirty = set(cached) != set(docs)
     for d in docs:
-        cells = cells_for(d, out_root, ner_root)
-        sp = os.path.join(out_root, d, "unified", "_unified_summary.json")
-        mt = os.path.getmtime(sp) if os.path.isfile(sp) else 0
-        ent = cache.get(d)
-        if not isinstance(ent, list) or len(ent) != 2 or ent[0] != mt:
-            ent = [mt, _body_chars(d, out_root)]
-            cache[d] = ent
+        key = [
+            _file_key(os.path.join(out_root, d, "metadata.json")),
+            _file_key(os.path.join(ner_root, "fds_extract", "ner_lite", d, "ner_lite.json")),
+        ]
+        body_key = _file_key(os.path.join(out_root, d, "unified", "_unified_summary.json"))
+        ent = cached.get(d) or {}
+        cells = ent.get("cells")
+        if ent.get("key") != key or not isinstance(cells, dict):
+            cells = cells_for(d, out_root, ner_root)
             dirty = True
-        n = ent[1]
+        n = ent.get("body")
+        if ent.get("body_key") != body_key or not isinstance(n, int):
+            n = _body_chars(d, out_root)
+            dirty = True
         cells["body"] = u"%d 字" % n if n else ""
         out[d] = cells
+        rows[d] = {"key": key, "body_key": body_key, "body": n, "cells": cells}
     if dirty:
         try:
-            io.open(cache_fp, "w", encoding="utf-8").write(
-                json.dumps(cache, ensure_ascii=False))
+            tmp = "%s.%d.tmp" % (cache_fp, threading.get_ident())
+            with io.open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"version": _CACHE_VERSION, "rows": rows}, fh, ensure_ascii=False)
+            os.replace(tmp, cache_fp)
         except Exception:
-            pass
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     return out
 
 

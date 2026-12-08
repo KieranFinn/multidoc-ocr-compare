@@ -733,14 +733,37 @@ def extract_references(doc, out_root):
     return refs, validation
 
 
+_DIGIT_RUN = re.compile(r"(\d)\1{11,}")
+
+
 def _mixed_footnote_text(u):
     members = u.get("members") or {}
     cats = {m.get("cat") for units in members.values() for m in units}
+    main = (u.get("main_text") or "").strip()
+    # OCR 崩坏: 某渠道把一段脚注读成上千个重复数字(13617400 p16 paddle 的 3643 个 0),
+    # 主读法取最长就把垃圾写进 footnote_refs, 查看器里变成一片 '00000'。
+    # 同块其它读法干净时改取干净读法; 否则只剥掉数字串。
+    if _DIGIT_RUN.search(main):
+        clean = []
+        for units in members.values():
+            for m in units:
+                t = (m.get("text") or "").strip()
+                if t and not _DIGIT_RUN.search(t):
+                    clean.append(t)
+        for r in u.get("readings") or []:
+            t = (r.get("text") or "").strip()
+            if t and not _DIGIT_RUN.search(t):
+                clean.append(t)
+        if clean:
+            return max(clean, key=lambda s: (sum(bool(grammar.FN_CITE_X.match(x.strip()))
+                                                for x in s.split("\n")), len(grammar._fold(s))))
+        return _DIGIT_RUN.sub("", main).strip()
     if "Text" not in cats or "Footnote" not in cats:
-        return (u.get("main_text") or "").strip()
+        return main
     candidates = []
     for units in members.values():
-        parts = [(m.get("text") or "").strip() for m in units if m.get("cat") == "Footnote"]
+        parts = [(m.get("text") or "").strip() for m in units
+                 if m.get("cat") == "Footnote" and not _DIGIT_RUN.search(m.get("text") or "")]
         text = "\n".join(x for x in parts if x)
         marks = sum(bool(grammar.FN_CITE_X.match(line.strip())) for line in text.splitlines() if line.strip())
         candidates.append((marks, len(parts), len(text), text))

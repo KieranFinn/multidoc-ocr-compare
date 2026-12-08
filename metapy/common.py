@@ -12,6 +12,7 @@ import os, re, io, json, collections, datetime
 from pipeline import _fold_sym, _gdice
 
 import unify
+import artifact_store
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # metapy/ 之上即 pipeline/
 
@@ -425,7 +426,7 @@ def channel_blocks(doc_dir):
     编号(refs._borrow_num)需要"另两家都读出了号"这种计数与同块定位。
     只读, 按 (路径, mtime, size) 缓存。
     """
-    fp = os.path.join(doc_dir, "merged.json")
+    fp = artifact_store.merged_json(doc_dir)
     if not os.path.isfile(fp):
         return {}
     try:
@@ -467,7 +468,7 @@ def channel_lines(doc_dir):
     去重保留首次出现的渠道作为证据来源。返回值按 (路径, mtime, size) 缓存且**只读**——
     front 的机构兜底会连调 3 次, 无缓存时同一份 merged.json 要解析 3 遍。
     """
-    fp = os.path.join(doc_dir, "merged.json")
+    fp = artifact_store.merged_json(doc_dir)
     if not os.path.isfile(fp):
         return []
     try:

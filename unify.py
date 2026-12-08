@@ -20,6 +20,7 @@ r"""unify 归一化层(M1 骨架): 只消费 adapt 产物(out\<doc>\merged\page_
 """
 import os, re, io, json, argparse, datetime, collections
 import pipeline
+import artifact_store
 from pipeline import _iou, _gdice, _cin, _fold_sym
 import regress
 
@@ -494,21 +495,16 @@ def ref_region(doc_dir, n):
 
 def unify_doc(doc, out_root):
     doc_dir = os.path.join(out_root, doc)
-    udir = os.path.join(doc_dir, "unified")
-    if not os.path.isdir(os.path.join(doc_dir, "merged")):
-        print("跳过 %s: 无 merged 产物" % doc)
+    if not artifact_store.ready(doc_dir, "merged"):
+        print("跳过 %s: 无完整 merged 产物" % doc)
         return None
+    merged_dir = os.path.join(doc_dir, "merged")
     pages = sorted(int(re.match(r"page_(\d+)\.json$", f).group(1))
-                   for f in os.listdir(os.path.join(doc_dir, "merged")) if re.match(r"page_\d+\.json$", f))
+                   for f in os.listdir(merged_dir) if re.match(r"page_\d+\.json$", f))
     ref_from, ref_to = ref_region(doc_dir, len(pages))
-    os.makedirs(udir, exist_ok=True)
-    # 只写本轮页还不够: read_unified() 按目录列页, 上一轮残留的 page_N.json
-    # 会继续被下游读取(两页重跑成一页时 _unified_summary 写 1 页, 读取器却看到 2 页)。
-    keep = set(pages)
-    for f in os.listdir(udir):
-        m = re.match(r"page_(\d+)\.json$", f)
-        if m and int(m.group(1)) not in keep and os.path.isfile(os.path.join(udir, f)):
-            os.remove(os.path.join(udir, f))
+    staged = artifact_store.StagedArtifact(
+        doc_dir, "unified", merged_generation=artifact_store.generation(doc_dir, "merged"))
+    udir = staged.path
     stats = {"groups": 0, "oto": 0, "orphan": 0, "mapped_blocks": 0, "raw_blocks": 0,
              "levels": {"high": 0, "mid": 0, "low": 0},
              "kinds": {}, "orphans": [],
@@ -572,6 +568,7 @@ def unify_doc(doc, out_root):
                "orphans": stats["orphans"]}
     with io.open(os.path.join(udir, "_unified_summary.json"), "w", encoding="utf-8") as fh:
         fh.write(json.dumps(summary, ensure_ascii=False, indent=1))
+    staged.commit(pages)
     print("== %s ==" % doc)
     print("  映射覆盖率 %5.1f%% (目标>=%g%%)  1:1 映射率 %5.1f%%  orphan 率 %5.1f%% (目标<=%g%%)" % (
         cov * 100, COVERAGE_TARGET * 100, oto * 100, orph * 100, ORPHAN_RATE_TARGET * 100))
