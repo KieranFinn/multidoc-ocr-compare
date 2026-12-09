@@ -3,7 +3,7 @@
 
 pipeline.py 保留同名 re-export；log 在运行时转发到 pipeline.log，兼容工作台日志接管。
 """
-import os, re, io, json, shutil, subprocess, datetime, time, sys, tempfile, hashlib
+import os, re, io, json, shutil, subprocess, datetime, time, sys, tempfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 INBOX = os.path.join(ROOT, "inbox")
@@ -19,17 +19,6 @@ def log(*a):
     if main is not None and hasattr(main, "log"):
         return main.log(*a)
     print("[pipeline %s]" % datetime.datetime.now().strftime("%H:%M:%S"), *a)
-
-
-def sha256_file(path, chunk=4 * 1024 * 1024):
-    digest = hashlib.sha256()
-    with io.open(path, "rb") as fh:
-        while True:
-            block = fh.read(chunk)
-            if not block:
-                break
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _multipart_file(pdf_path, fields, file_field="file", boundary=None):
@@ -58,24 +47,20 @@ def _multipart_file(pdf_path, fields, file_field="file", boundary=None):
 
 
 # ========== ① 页面渲染 ==========
-def render_pages(pdf_path, pages_dir, source_sha256=None):
+def render_pages(pdf_path, pages_dir):
     import pypdfium2 as pdfium
     from PIL import Image
     os.makedirs(pages_dir, exist_ok=True)
-    marker = os.path.join(pages_dir, ".src_sha256" if source_sha256 else ".src_mtime")
-    src_id = source_sha256 or str(os.path.getmtime(pdf_path))
-    try:
-        with io.open(marker, encoding="ascii") as fh:
-            reused = fh.read().strip() == src_id
-    except OSError:
-        reused = False
+    # 源文件 freshness 守卫: PDF 比已渲染页新(重导出/替换)则全量重渲
+    marker = os.path.join(pages_dir, ".src_mtime")
+    src_mt = str(os.path.getmtime(pdf_path))
+    reused = os.path.exists(marker) and io.open(marker, encoding="ascii").read() == src_mt
     if not reused:
         for f in os.listdir(pages_dir):
             if f.startswith("page_"):
                 os.remove(os.path.join(pages_dir, f))
-        with io.open(marker, "w", encoding="ascii") as fh:
-            fh.write(src_id)
-    log("① " + ("页图复用(PDF 内容未变化): " if reused else "渲染原页 -> ") + pages_dir)
+        io.open(marker, "w", encoding="ascii").write(src_mt)
+    log("① " + ("页图复用(PDF 未变化): " if reused else "渲染原页 -> ") + pages_dir)
     pdf = pdfium.PdfDocument(pdf_path)
     sizes = []
     for p in range(len(pdf)):

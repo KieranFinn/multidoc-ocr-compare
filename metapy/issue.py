@@ -24,7 +24,6 @@ r"""本篇期刊/出版年/卷/期/页/关键词 (--stage issue): 页眉页脚+�
 """
 import os, re, io, json, datetime, collections
 
-import artifact_store
 from .common import *
 from . import journals as jreg
 from . import langid as _langid
@@ -139,37 +138,6 @@ _JOURNAL_NOISE = re.compile(
 _ENKEY = re.compile(r"Journal|Review|Quarterly|Bulletin|Annals|Proceedings|Studies|Research|Letters")
 _FUNC = {"of", "and", "the", "for", "in", "on", "de", "des", "la", "le", "y", "di", "del", "&", "et"}
 _KW_SPLIT = re.compile(u"[,，;；、]")
-
-# 1124-R3: 章节头/参考文献区标题不是刊名。字符类显式转义方括号, 避免旧的
-# '[<>...\u005b\u005d]' 在 Python 正则层被解析成嵌套字符类而漏掉 '<' '>'。
-_JOURNAL_SECTION_HEAD = re.compile(
-    r"^[■◆●▪<〈\[(（\s]*(?:참고\s*문헌|참고문헌|references?|参考文献|文獻|"
-    r"bibliography)\s*[■◆●▪>〉\]）)\s]*$", re.I)
-# 被引条目的「作者(年)」前缀: 韩文 2~4 字姓名串 / 拉丁 'Surname, I.(YYYY)'、
-# 'A & B(YYYY)'、单姓后面跟韩文叙述词。期刊名后跟 '(YYYY)' 的正规题录不在此列。
-_AUTHOR_YEAR_HEAD = re.compile(r"^\s*(.{1,100}?)\s*[（(]\s*((?:19|20)\d{2})[a-z]?\s*[）)]")
-_KO_AUTHOR_CHAIN = re.compile(u"^[가-힣]{2,4}(?:\\s*[·,，]\\s*[가-힣]{2,4}){0,8}$")
-_JOURNAL_LABEL_WORD = re.compile(
-    r"journal|review|research|studies|bulletin|annals|series|quarterly|letters", re.I)
-
-
-def _citation_author_head(s):
-    """行首是否为被引条目的作者(年)串(而非本期刊头)。"""
-    m = _AUTHOR_YEAR_HEAD.match(s or "")
-    if not m:
-        return False
-    prefix = m.group(1).strip()
-    tail = s[m.end():]
-    if re.search(u"[가-힣]", prefix):
-        return bool(_KO_AUTHOR_CHAIN.match(prefix))
-    if not re.match(r"^[A-Z][A-Za-z'’\-]+", prefix):
-        return False
-    if re.search(r",\s*[A-Z]\.|[,&]\s*[A-Z]|\band\b|,\s*[A-Z][A-Za-z]", prefix):
-        return True
-    if re.match(r"\s*(?:는|가|이|을|를|의|에서|에서는)", tail):
-        return True
-    return bool(re.search(r"\.$", prefix) and len(prefix.split()) <= 4
-                and not _JOURNAL_LABEL_WORD.search(prefix))
 
 
 def _pageno_of(text):
@@ -306,9 +274,6 @@ def _jname_from_line(s):
     """单行刊名候选(已验证守卫外的基本形态); 返回 (ko, en) 或 None。"""
     s = (s or "").strip()
     if not s:
-        return None
-    # 1124-R3: 参考文献标题与「作者(年), 题名, 『被引刊名』」整条不产本刊候选。
-    if _JOURNAL_SECTION_HEAD.fullmatch(s) or _citation_author_head(s):
         return None
     m = _JBOOK.search(s)
     if m:
@@ -635,16 +600,14 @@ def _apply_cross_page_masthead(res, source, excluded):
     return winner
 
 
-def extract(source, n_pages, excluded_folds, lang=None, header_uids=None, in_ref_pages=None):
+def extract(source, n_pages, excluded_folds, lang=None, header_uids=None):
     """核心抽取(纯函数, selftest 直接喂构造行)。
     source: [(page, uid, line)]; excluded_folds: 本篇标题/作者的折叠集合(守卫);
     n_pages: 物理页数。返回结果 dict(含 audit 段)。
     lang(2026-11-20 俄葡法适配): 'ru'/'pt'/'fr' 时行首剥 ** 残留, 且 _jname_from_line
     落空后走 _latin_jname 刊名形态(NLM 缩写/全大写西里尔刊头/双语斜杠/Revue de…)。
     header_uids(1124-F4): 结构页眉/页脚块 uid 集合; 只有这些行才启用省'제'的裸 N권
-    与刊名前缀兜底, 防止正文编号/题录行被当刊期证据。
-    in_ref_pages(1124-R3): unified 标记 in_ref 的 0 基页号; 这些页只有结构页眉/页脚
-    行能投刊源票, 正文/题录/脚注行一律不进候选(被引刊源不得填空本篇字段)。"""
+    与刊名前缀兜底, 防止正文编号/题录行被当刊期证据。"""
     journal, journal_en = {}, {}
     year, year_strong, year_masthead = {}, {}, {}
     issue_bare_vi = {}
@@ -654,16 +617,9 @@ def extract(source, n_pages, excluded_folds, lang=None, header_uids=None, in_ref
     issue_jip = {}   # 제N집 老式连续页码期刊: 无 권/호 时"第N集"就是期号(最低优先级候选组)
     issue_season = {}  # 季刊页眉 'KOREA JOURNAL / AUTUMN 2002': 季节词本身即期次标识
     tongkwan, bmc_art = [], []
-    def _ref_noise(page, uid):
-        return bool(in_ref_pages and page in in_ref_pages
-                    and (header_uids is None or uid not in header_uids))
-
-    guard_uid = {uid for p, uid, s0 in source
-                 if uid is not None and not _ref_noise(p, uid)
-                 and _Y_GUARD.search(s0)}   # 独立出版月行放行(见 _DATE_ONLY)
+    guard_uid = {uid for _, uid, s0 in source
+                 if uid is not None and _Y_GUARD.search(s0)}   # 独立出版月行放行(见 _DATE_ONLY)
     for page, uid, s in source:
-        if _ref_noise(page, uid):
-            continue
         if len(_fold(s)) > 130 and not (lang in ("ru", "pt", "fr", "en") and "©" not in s
                                         and (re.search(u"//\\s*[^/]+[.]\\s*[—–-]?\\s*(?:19|20)\\d{2}", s)
                                              or re.search(r"(?i)Revue\s+[^,\n]+,\s*(?:19|20)\d{2}\s*,\s*\d+", s))):
@@ -1158,31 +1114,7 @@ def _editorial_note_year(lines):
                 years.add(int(match[1]))
     return next(iter(years)) if len(years) == 1 else None
 
-def _looks_like_article_running_title(s, excluded):
-    """跨页 running head 与本篇题名/主副题高度重合时, 不算刊名证据。"""
-    folded = _fold(s)
-    if len(folded) < 12:
-        return False
-    words = set(re.findall(r"[가-힣A-Za-z]{2,}", folded.lower()))
-    for ex in excluded:
-        if len(ex) < 12:
-            continue
-        if _gdice(folded, ex) >= 0.55:
-            return True
-        other = set(re.findall(r"[가-힣a-z]{2,}", ex.lower()))
-        shared = words & other
-        if len(shared) >= 2 and 2 * len(shared) / float(len(words | other)) >= 0.40:
-            return True
-    return False
-
-
-def _apply_running_journal(res, source, excluded, *, trusted_uids=None,
-                           trusted_lines=None, in_ref_pages=None):
-    """跨页重复行补刊名; 1124-R3 起只认结构刊头/页边行或带本期著录锚的行。
-
-    trusted_uids / trusted_lines 省略时保持旧的无参投票口径(老 selftest 兼容);
-    生产调用方必须传入, 否则正文/参考文献 running title 会重新糖衣成刊名。
-    """
+def _apply_running_journal(res, source, excluded):
     current = res["journal"]["value"]
     if current and _JOURNAL_NOISE.fullmatch(str(current).strip()):
         res["journal"] = {"value": None, "uid": None,
@@ -1193,8 +1125,7 @@ def _apply_running_journal(res, source, excluded, *, trusted_uids=None,
     votes = collections.defaultdict(set)
     display = {}
     anchored = set()
-    has_trust = trusted_uids is not None or trusted_lines is not None
-    for page, uid, line in source:
+    for page, _uid, line in source:
         s = line.strip()
         # 文章类型/栏目行不是刊名(正文/页脚跨页重复时会用票数压过印刷刊头)。
         if _strip_jrubric_prefix(s) != s:
@@ -1207,15 +1138,13 @@ def _apply_running_journal(res, source, excluded, *, trusted_uids=None,
         folded = _fold(s)
         if not (4 <= len(folded) <= 50) or re.search(r"\d|`|www\.", s):
             continue
-        if _JOURNAL_SECTION_HEAD.fullmatch(s) or _citation_author_head(s):
-            continue
         if _JOURNAL_NOISE.match(s.strip()):
             continue   # OPEN ACCESS/©/Fig./Table 等版式标贴跨页重复也不是刊名
         if re.search(r"\\[A-Za-z]+\{", s):   # LaTeX 残片不当刊名 (2000년대 스캔본 수식 OCR \end{bmatrix} 当选 실증, KCI_FI001536751_2000)
             continue
-        if re.search(r"[<>〈〉【】①-⑳\[\]]", s):
-            # 公式残片/章节标题的角括号形态; 旧的 \u005b/\u005d 拼进字符类后正则
-            # 不再匹配 '<' '>', 1114-R3 用转义方括号重写。
+        if re.search(u"[<>\u3008\u3009\u3010\u3011\u2460-\u2473\u005b\u005d]", s):
+            # 公式残片第二形态: OCR 矩阵/特征结构碎片带角括号/圈码/方括号(TFA [TOP <1,2>] 实证);
+            # 误报边界: 正常刊名不含 〈〉【】①-⑳ 与 [] (韩刊刊名用 ()/『』, 已保留)。
             continue
         if not re.search(u"[가-힣]", s) and len(re.findall(r"[A-Za-z]+", s)) < 2:
             # 无韩文且连两个英文单词都凑不齐 → 不当刊名(PHON/TOP 类公式特征词实证,
@@ -1225,8 +1154,6 @@ def _apply_running_journal(res, source, excluded, *, trusted_uids=None,
         if any(len(ex) >= 8 and (folded in ex or ex in folded or _gdice(folded, ex) >= 0.80)
                for ex in excluded):
             continue
-        if _looks_like_article_running_title(s, excluded):
-            continue
         if re.search(r"[.!?:：;；|]|https?://|www\.", s):
             continue
         # 2026-11-25: 机构署名行不得当选 running 刊名(13570501 等 11 篇实证):
@@ -1235,19 +1162,11 @@ def _apply_running_journal(res, source, excluded, *, trusted_uids=None,
         # 全是错误值, 零误伤; 拦掉后真刊名(本来就在候选池)自然胜出。
         if re.search(u"(?:대학교|연구소|연구원|연구재단|학과|교수|대학)$", s.strip()):
             continue
-        # 有出版社自证的题录行(DOI/ISSN/卷期/页码)是一等证据。
-        strong = bool(_DOI.search(s) or _ISSN.search(s) or _VOLEN.search(s) or _NOEN.search(s)
-                      or _KWAN.search(s) or _HO.search(s) or _PP.search(s))
-        if in_ref_pages and page in in_ref_pages and not strong:
-            continue
-        if has_trust and not strong:
-            trusted = (uid is not None and uid in (trusted_uids or set())) or (
-                uid is None and (page, folded) in (trusted_lines or set()))
-            if not trusted:
-                continue
         votes[folded].add(page)
         display[folded] = s
-        if strong:
+        # 有出版社自证的题录行(DOI/ISSN/卷期/页码)优先于正文/机构/作者行。
+        if (_DOI.search(s) or _ISSN.search(s) or _VOLEN.search(s) or _NOEN.search(s)
+                or _KWAN.search(s) or _HO.search(s) or _PP.search(s)):
             anchored.add(folded)
     pool = votes.keys() & anchored if anchored else votes.keys()
     candidates = [(len(votes[key]), key) for key in pool if len(votes[key]) >= 2]
@@ -1500,103 +1419,6 @@ def _apply_year_ladder(res, source, pdata):
     return None
 
 
-def _reliable_header_uids(pdata, pages):
-    """结构页眉/页脚或页顶/页底几何块 uid —— running journal 的版面证据。"""
-    out = set()
-    for p in pages:
-        page = pdata[p]
-        for unit in page.get("unified") or []:
-            if unit.get("type") in ("Page-header", "Page-footer"):
-                out.add(unit["uid"])
-                continue
-            box = unit.get("box") or [0, 0, 0, 0]
-            h = page.get("h") or 0
-            if p > 0 and h and (box[3] < .10 * h or box[1] > .90 * h):
-                out.add(unit["uid"])
-    return out
-
-
-def _trusted_channel_lines(doc_dir, pdata=None):
-    """raw 渠道页眉/页脚行(0 基页号 + 折叠文本), 供 running journal 只认版面证据。"""
-    out = set()
-    fp = artifact_store.merged_json(doc_dir)
-    heights = {}
-    if os.path.isfile(fp):
-        try:
-            with io.open(fp, encoding="utf-8") as fh:
-                for row in (json.load(fh).get("page_data") or []):
-                    heights[int(row.get("page") or 0)] = float(row.get("h") or 0)
-        except (OSError, ValueError, TypeError):
-            pass
-    for page, blocks in channel_blocks(doc_dir).items():
-        if pdata and pdata.get(page - 1, {}).get("in_ref"):
-            continue
-        height = heights.get(page) or 0.0
-        for _ch, cat, box, text in blocks:
-            if cat == "Footnote":
-                continue
-            y1 = y3 = None
-            if len(box) >= 4:
-                try:
-                    y1, y3 = float(box[1]), float(box[3])
-                except (TypeError, ValueError):
-                    pass
-            if y1 is not None and height:
-                keep = y3 <= .10 * height or y1 >= .90 * height
-            else:
-                keep = cat in STRUCT_TYPES
-            if not keep:
-                continue
-            for line in text.splitlines():
-                line = line.strip()
-                if line and len(_fold(line)) <= 2 * _CH_LINE_MAX:
-                    out.add((page - 1, _fold(line)))
-    return out
-
-
-def _year_evidence_is_weak(field, source, pdata):
-    """弱年证据: 参考文献/被引条目/渠道兜底, 可被明确 게재확정일 覆盖。"""
-    field = field or {}
-    src = (field.get("confidence") or {}).get("source")
-    if src not in ("regex", "channel_fallback", "latin_biblio"):
-        return False
-    uid = field.get("uid")
-    if uid is not None:
-        for p, page in (pdata or {}).items():
-            for unit in page.get("unified") or []:
-                if unit.get("uid") != uid:
-                    continue
-                text = unit.get("main_text") or ""
-                if page.get("in_ref"):
-                    return True
-                return any(_citation_author_head(ln.strip())
-                           or _JOURNAL_SECTION_HEAD.fullmatch(ln.strip())
-                           for ln in text.splitlines())
-        return False
-    value = field.get("value")
-    if value is not None:
-        lines = [ln.strip() for _p, _u, ln in (source or []) if str(value) in ln]
-        if lines and all(_citation_author_head(ln) or _JOURNAL_SECTION_HEAD.fullmatch(ln)
-                         for ln in lines):
-            return True
-    return src in ("channel_fallback", "latin_biblio")
-
-
-def _editorial_year_priority(res, pdata, source):
-    """本篇明确게재확정일 > 参考文献派生年; 只覆盖弱证据, 强题录年不动。"""
-    year, uid = _pubdate_fn_year(pdata or {})
-    if year is None:
-        return False
-    cur = res["year"]
-    if cur.get("value") == year:
-        return False
-    if cur.get("value") is not None and not _year_evidence_is_weak(cur, source, pdata):
-        return False
-    res["year"] = {"value": year, "uid": uid,
-                   "confidence": {"level": "high", "source": "pub_date_fn"}}
-    return True
-
-
 def _latin_biblio_overrides(res, source, lang):
     if lang not in ("ru", "pt", "fr"):
         return
@@ -1783,7 +1605,6 @@ def issue_doc(doc, out_root):
         return None
     meta = json.load(io.open(meta_fp, encoding="utf-8"))
     pages, pdata = read_unified(udir)
-    in_ref_pages = {p for p in pages if pdata[p].get("in_ref")}
     source = []
     header_uids = set()   # 1124-F4: 结构页眉/页脚块, 裸 N권 与刊名前缀兜底只在这里生效
     page_values = {}
@@ -1819,17 +1640,12 @@ def issue_doc(doc, out_root):
             t = u["main_text"] or ""
             if u["type"] in ("Page-header", "Page-footer"):
                 header_uids.add(u["uid"])
-            # 1124-R3: in_ref 页的正文/题录/脚注只记录被引来源, 不投本刊刊源票;
-            # 结构页眉/页脚(出版社 running head)仍保留。
-            ref_noise = p in in_ref_pages and u["type"] not in ("Page-header", "Page-footer")
-            note_noise = u["type"] == "Footnote" and not _front_biblio_text(t)
-            if not ref_noise and not note_noise and (
-                    (p <= 1 and (u["type"] in STRUCT_TYPES or (p == 0 and u["box"][1] < 0.12 * j["h"]))) \
+            if (p <= 1 and (u["type"] in STRUCT_TYPES or (p == 0 and u["box"][1] < 0.12 * j["h"]))) \
                     or (p == 0 and _front_biblio_text(t)) \
                     or (p > 1 and len(_fold(t)) <= 100 and _LATE_MAST.search(t)) \
                     or (u["type"] in ("Page-header", "Page-footer")
                         and (_FOOT_MAST.search(t) or _LATE_MAST.search(t)
-                             or re.search(u"(?i)обозрение|журнал|ciência|saúde", t)))):
+                             or re.search(u"(?i)обозрение|журнал|ciência|saúde", t))):
                 for ln in t.split("\n"):
                     if ln.strip():
                         source.append((p, u["uid"], ln.strip()))
@@ -1844,22 +1660,14 @@ def issue_doc(doc, out_root):
         v = (meta.get(k) or {}).get("value")
         if v:
             excluded.add(_fold(v))
-            # 主副题合并后, 页眉 running head 仍常只印主标题(可能再前缀作者名)。
-            # 只拿整条题名守卫会把这类页眉误选成刊名, 因此主标题前缀也进排除集。
-            main = re.split(r"\s*[-–—]\s|\s*[:：]\s", v, maxsplit=1)[0].strip()
-            if len(main) >= 8:
-                excluded.add(_fold(main))
     for a in meta.get("authors") or []:
         if a.get("name"):
             excluded.add(_fold(a["name"]))
     excluded |= {_fold_accent(x) for x in list(excluded)}   # 2026-11-20 口音折叠双形态守卫
     _j0 = pdata[0] if 0 in pdata else None
     _lang = _langid.classify_page(_j0) if _j0 else None
-    res = extract(source, len(pages), excluded, lang=_lang, header_uids=header_uids,
-                  in_ref_pages=in_ref_pages)
+    res = extract(source, len(pages), excluded, lang=_lang, header_uids=header_uids)
     _ladder_hit = _apply_year_ladder(res, source, pdata)
-    if _editorial_year_priority(res, pdata, source):
-        _ladder_hit = "pub_date_fn_override:%d" % res["year"]["value"]
     pubdate_fn_hit = None
     if _ladder_hit and _ladder_hit.startswith("pub_date_fn"):
         pubdate_fn_hit = {"value": res["year"]["value"], "uid": res["year"]["uid"]}
@@ -1895,7 +1703,7 @@ def issue_doc(doc, out_root):
             by_page.setdefault(p, []).append(t)
         src2 = []
         for p, texts in by_page.items():
-            if p > 4 or p - 1 in in_ref_pages:
+            if p > 4:
                 continue
             for t in texts[:4]:
                 for ln in t.split("\n"):
@@ -1927,12 +1735,6 @@ def issue_doc(doc, out_root):
                     return False
                 if re.fullmatch(r"[A-Za-z]{1,4}", s):      # 正文缩写('SSP')/人名('Iida')不是刊名
                     return False
-                # 1124-R3: 渠道兜底只认刊名形态, 不认署名/机构介绍行
-                # ('* 주저자: … 교수' / '고려대학교 … 연구교수')。
-                if re.search("주저자|교신저자|저자\\s*[:：]", s):
-                    return False
-                if re.search(u"(?:교수|연구교수|연구원|연구소|대학교|대학|박사|학생)$", s.strip()):
-                    return False
                 if _lang in ("ru", "pt", "fr", "en"):
                     return True
                 return bool(re.search(r"(Journal|Review|Quarterly|Bulletin|Annals|Proceedings|"
@@ -1957,17 +1759,11 @@ def issue_doc(doc, out_root):
     if _lang in ("ru", "pt", "fr", "en"):
         _apply_latin_running_journal(res, pdata, pages, excluded)
     full_source = source + [(p, None, line) for p, _ch, t in ch_lines for line in t.split("\n")]
-    # 1124-R3: running head 只认结构页眉/页脚或 raw 渠道页边行; 正文/参考文献里的
-    # 重复句、被引篇名即使跨页出现多次也不得当本刊刊名。
-    running_uids = _reliable_header_uids(pdata, pages) | header_uids
-    running_lines = _trusted_channel_lines(doc_dir, pdata)
     # 2026-11-20 俄葡法适配: 拉丁文献跳过 _apply_running_journal——它的"跨年≥2 次重复行即刊名"
     # 判据对拉丁 running head(作者名/副题)是敞开的(fr_02/fr_18/fr_24 实证); 拉丁刊名已由
     # _latin_jname + 下方单词型页脚规则覆盖。韩文文献行为不变。
     running_journal = None if _lang in ("ru", "pt", "fr", "en") \
-        else _apply_running_journal(res, full_source, excluded,
-                                    trusted_uids=running_uids, trusted_lines=running_lines,
-                                    in_ref_pages=in_ref_pages)
+        else _apply_running_journal(res, full_source, excluded)
     publisher_series = _apply_doi_series(res, full_source, printed_source=source)
     registry_journal = _apply_journal_registry(res, source)
     _latin_biblio_overrides(res, source, _lang)
@@ -2010,8 +1806,7 @@ def issue_doc(doc, out_root):
                     continue
                 en, items, raw = got
                 if not items or max(len(x) for x in items) >= 60 \
-                        or any("。" in x for x in items) \
-                        or any(re.search(r"https?://|www\.", x) for x in items):
+                        or any("。" in x for x in items):
                     continue
                 if en:
                     if kws_en:
@@ -2055,8 +1850,6 @@ def issue_doc(doc, out_root):
                             break
                 rest = ln[mm.end():].lstrip(u" 】〉>）)]：:·.-*")
                 items = [x.strip().strip("。") for x in re.split(u"[,，;；·、]", rest) if x.strip()]
-                if re.search(r"https?://|www\.", ln):
-                    continue  # 资料来源行/URL 不是关键词表
                 if 2 <= len(items) <= 15 and max(len(x) for x in items) < 60:
                     kws, kw_raw, kw_loc = items, [ln.strip()], {"page": p, "uid": None}
                     kw_from_channel = True

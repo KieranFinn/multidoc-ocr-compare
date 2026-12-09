@@ -6,7 +6,6 @@ pipeline_io.py 负责获取/归档/标定/适配，viewer.py 负责查看器与�
 """
 import os, re, io, json, argparse, datetime, time
 import pipeline_io as _io
-import artifact_store
 from docid import doc_of
 import viewer as _viewer
 
@@ -43,7 +42,6 @@ def log(*a):
 
 
 render_pages = _io.render_pages
-sha256_file = _io.sha256_file
 flatten_content = _io.flatten_content
 cal = _io.cal
 mineru_calib_key = _io.mineru_calib_key
@@ -105,10 +103,6 @@ def _load_fresh_unified(udir, t0):
     """只加载本轮 fresh unified；旧产物保留在磁盘，但不用于本次查看器。"""
     if not os.path.isdir(udir):
         return None, False
-    doc_dir = os.path.dirname(udir)
-    if not artifact_store.ready(doc_dir, "unified") or not artifact_store.compatible(doc_dir):
-        log("④ 归一化层未完整提交或与 merged 代次不符，不用于本次查看器")
-        return None, False
     summary = os.path.join(udir, "_unified_summary.json")
     if not os.path.exists(summary) or os.path.getmtime(summary) < t0:
         log("④ 归一化层无本次产物，保留既有 unified/ 但不用于本次查看器")
@@ -122,33 +116,11 @@ def _load_fresh_unified(udir, t0):
     return upages, True
 
 
-_SOURCE_MARKER = ".source_sha256"
-
-
-def _cache_source(cached):
-    try:
-        with io.open(os.path.join(cached, _SOURCE_MARKER), encoding="ascii") as fh:
-            return fh.read().strip()
-    except OSError:
-        return ""
-
-
-def _mark_cache_source(cached, source_sha256):
-    if not source_sha256 or _cache_source(cached) == source_sha256:
-        return
-    try:
-        with io.open(os.path.join(cached, _SOURCE_MARKER), "w", encoding="ascii") as fh:
-            fh.write(source_sha256)
-    except OSError:
-        pass
-
-
-def _channel_cache_ready(cached, ch, n_pages=None, source_sha256=None):
-    """缓存页数完整且来源匹配；无来源标记的历史缓存兼容使用并补标。"""
-    if source_sha256:
-        marked = _cache_source(cached)
-        if marked and marked != source_sha256:
-            return False
+def _channel_cache_ready(cached, ch, n_pages=None):
+    """缓存是否可用。dots/paddle 不能只看 page_0.json: 半截缓存会被当命中,
+    下游页数守卫再把它整路判失败, 明明可以重取却留一个空渠道。
+    n_pages 由本轮页图给出; 调用方拿不到页数时(None)保持旧判据。
+    """
     if ch == "mineru":
         return any(x.endswith("_content_list_v2.json") for _, _, fs in os.walk(cached) for x in fs)
     if not os.path.isfile(os.path.join(cached, "page_0.json")):
@@ -158,17 +130,17 @@ def _channel_cache_ready(cached, ch, n_pages=None, source_sha256=None):
     return True
 
 
-def _cached_channel_dir(out, ch, n_pages=None, source_sha256=None):
-    """只查缓存(不调 API)，缓存命中不占用 OCR 名额。"""
+def _cached_channel_dir(out, ch, n_pages=None):
+    """只查缓存(不调 API), 命中返回缓存目录, 否则 None。
+
+    抽出来是为了在抢 ocr_api 名额**之前**先做一遍预检——缓存命中不该排队。
+    判据与 fetch_channels 内 _resolve_* 共用 _channel_cache_ready, 不再各写一份。
+    """
     cached = os.path.join(out, "raw", ch + "_api")
-    if not _channel_cache_ready(cached, ch, n_pages, source_sha256):
-        return None
-    _mark_cache_source(cached, source_sha256)
-    return cached
+    return cached if _channel_cache_ready(cached, ch, n_pages) else None
 
 
-def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n_pages=None,
-                   source_sha256=None):
+def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n_pages=None):
     """② 渠道获取(独立可跑, stages.py 与 main 共用一份实现)。
 
     返回 (chans, SRC_KIND)。chans_in 里已给的渠道(命令行/inbox 指定)原样保留不再获取;
@@ -198,7 +170,7 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
     for ch in ("mineru", "dots", "paddle"):
         if chans.get(ch):
             continue
-        hit = _cached_channel_dir(out, ch, n_pages, source_sha256)
+        hit = _cached_channel_dir(out, ch, n_pages)
         if hit:
             chans[ch] = hit
             SRC_KIND[ch] = "API缓存"
@@ -218,13 +190,13 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
         if not (CFG.get("mineru_api") or {}).get("enabled", True):
             SRC_KIND["mineru"] = "API禁用"
             return None
-        cached = _cached_channel_dir(out, "mineru", n_pages, source_sha256)
-        if cached:
+        cached = os.path.join(out, "raw", "mineru_api")
+        if any(x.endswith("_content_list_v2.json") for _, _, fs in os.walk(cached) for x in fs):
             log_("② 渠道[mineru] 复用缓存: %s" % cached)   # 强制重跑请删除 raw\mineru_api
             SRC_KIND["mineru"] = "API缓存"
             return cached
         try:
-            api_dir = fetch_mineru_api(pdf, os.path.join(out, "raw", "mineru_api"))
+            api_dir = fetch_mineru_api(pdf, cached)
             if api_dir:
                 log_("② 渠道[mineru] 经云端 API 获取 -> %s" % api_dir)
                 SRC_KIND["mineru"] = "API新获取"
@@ -235,13 +207,13 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
     def _resolve_dots():
         if not (CFG.get("dots_api") or {}).get("enabled", True):
             return None
-        cached = _cached_channel_dir(out, "dots", n_pages, source_sha256)
-        if cached:
+        cached = os.path.join(out, "raw", "dots_api")
+        if _channel_cache_ready(cached, "dots", n_pages):
             log_("② 渠道[dots] 复用缓存: %s" % cached)   # 复用已有 API 结果; 强制重跑请删除 raw\dots_api
             SRC_KIND["dots"] = "API缓存"
             return cached
         try:
-            api_dir = fetch_dots_api(pdf, os.path.join(out, "raw", "dots_api"))
+            api_dir = fetch_dots_api(pdf, cached)
             if api_dir:
                 log_("② 渠道[dots] 经云端 API 获取 -> %s" % api_dir)
                 SRC_KIND["dots"] = "API新获取"
@@ -252,13 +224,13 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
     def _resolve_paddle():
         if not (CFG.get("paddle_api") or {}).get("enabled", True):
             return None
-        cached = _cached_channel_dir(out, "paddle", n_pages, source_sha256)
-        if cached:
+        cached = os.path.join(out, "raw", "paddle_api")
+        if _channel_cache_ready(cached, "paddle", n_pages):
             log_("② 渠道[paddle] 复用缓存: %s" % cached)  # 复用已有 API 结果, 省配额; 强制重跑请删除 raw\paddle_api
             SRC_KIND["paddle"] = "API缓存"
             return cached
         try:
-            api_dir = fetch_paddle_api(pdf, os.path.join(out, "raw", "paddle_api"))
+            api_dir = fetch_paddle_api(pdf, cached)
             if api_dir:
                 log_("② 渠道[paddle] 经云端 API 获取 -> %s" % api_dir)
                 SRC_KIND["paddle"] = "API新获取"
@@ -284,7 +256,6 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
                 v = f.result()
                 if v:
                     chans[k] = v
-                    _mark_cache_source(v, source_sha256)
     log_("② 三路并行获取结束, 共 %.1fs (墙钟)" % (time.time() - _t_fetch))
     log_("② 渠道来源汇总: " + " ｜ ".join("%s=%s" % (k, SRC_KIND.get(k, "无")) for k in ("mineru", "dots", "paddle")))
     return chans, SRC_KIND
@@ -320,14 +291,12 @@ def _run(a):
     pages_dir = os.path.join(out, "pages")
     os.makedirs(out, exist_ok=True)
 
-    source_sha256 = sha256_file(a.pdf) if os.path.isfile(a.pdf) else None
-    sizes = render_pages(a.pdf, pages_dir, source_sha256=source_sha256)
+    sizes = render_pages(a.pdf, pages_dir)
 
     workspace_root = os.path.dirname(os.path.dirname(os.path.abspath(out)))
     chans, SRC_KIND = fetch_channels(doc, a.pdf, out,
                                      {"mineru": a.mineru, "dots": a.dots, "paddle": a.paddle},
-                                     workspace_root=workspace_root, n_pages=len(sizes),
-                                     source_sha256=source_sha256)
+                                     workspace_root=workspace_root, n_pages=len(sizes))
 
     jobs = [
         ("mineru", "MinerU（云端 API·非OCR）", lambda s: adapt_mineru(s, sizes, mineru_calib_key(s),

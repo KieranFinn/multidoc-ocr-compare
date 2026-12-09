@@ -359,44 +359,57 @@ class UnitTests(unittest.TestCase):
         self.assertTrue(any(e["channel_supported"] and e["value"] == new_affs[0]
                             for e in aff["evidence"]))
 
-    def test_tail_author_bios_use_current_affiliations_not_degrees(self):
-        pages = [{"unified": [{"type": "Footnote", "main_text":
-            "설진배(薛鎮培): 연세대학교에서 행정학 박사학위를 취득하고 현재 "
-            "연세대학교 공공문제연구소 전문연구원으로 재직 중이다.\n"
-            "김혜원(金慧元): 연세대학교에서 박사학위를 취득하고, 현재 "
-            "연세대학교 사회과학연구소 전문연구원으로 재직 중이다."}]}]
-        authors = [{"name": "설진배"}, {"name": "김혜원"}]
-        self.assertEqual(
-            ["연세대학교 공공문제연구소", "연세대학교 사회과학연구소"],
-            extract.tail_author_affiliations(pages, authors))
+    def test_roman_byline_detection_accepts_names_not_titles(self):
+        self.assertTrue(extract.roman_byline_text(
+            "Seondong Heo $ ^{*} $, Hwaseong Lee $ ^{**} $, Moosung Park $ ^{***} $"))
+        self.assertTrue(extract.roman_byline_text("Shin Seung Bok"))
+        self.assertTrue(extract.roman_byline_text(
+            "Pang, Min Kyu (National Museum of World Writing Systems)"))
+        self.assertFalse(extract.roman_byline_text(
+            "CAN Intrusion Detection Model Using Transformer"))
+        self.assertFalse(extract.roman_byline_text("Online Platforms"))
+        self.assertFalse(extract.roman_byline_text(
+            "Architecture for Rapid Establishing Defense Cloud Deployment"))
+        self.assertTrue(extract.english_affiliation_text(
+            "Department of Psychology, Seoul National University, Ph. D. Candidate"))
+        self.assertFalse(extract.english_affiliation_text(
+            "CAN Intrusion Detection Model Using Transformer"))
 
-    def test_tail_author_bio_supports_government_and_attached_roles(self):
+    def test_tail_abstract_title_requires_independent_title_byline_and_abstract(self):
+        candidate = {"uid": "u16_1", "type": "Section-header"}
         pages = [{"unified": [
-            {"type": "Footnote", "main_text":
-             "김현채(金鉉彩): 고려대학교에서 석사학위를 취득하고 현재 부산출입국·외국인청장으로 재직 중이다."},
-            {"type": "Page-footer", "main_text":
-             "김소라(金素羅): 한국방송통신대학교에서 석사학위를 취득하고, 현재 강남구청 환경과 6급으로 재직하고 있다."},
+            candidate,
+            {"uid": "u16_2", "type": "Text",
+             "main_text": "Jaewan Seo $ ^{*} $, Changseon Lee $ ^{**} $"},
+            {"uid": "u16_3", "type": "Section-header", "main_text": "Abstract"},
         ]}]
-        authors = [{"name": "김현채"}, {"name": "김소라"}]
-        self.assertEqual(
-            ["부산출입국·외국인청", "강남구청 환경과"],
-            extract.tail_author_affiliations(pages, authors))
+        self.assertTrue(extract.tail_abstract_title_context(pages, candidate))
 
-    def test_tail_author_bio_requires_named_author_and_current_role(self):
-        pages = [{"unified": [{"type": "Footnote", "main_text":
-            "김혜원(金慧元): 연세대학교에서 박사학위를 취득하였다.\n"
-            "문병기(文丙基): 현재 한국방송통신대학교 행정학과 교수로 재직하고 있다."}]}]
-        self.assertEqual([], extract.tail_author_affiliations(pages, [{"name": "김혜원"}]))
-        self.assertEqual([], extract.tail_author_affiliations(pages, [{"name": "없는저자"}]))
+    def test_tail_abstract_title_rejects_missing_byline_or_other_section(self):
+        candidate = {"uid": "u16_1", "type": "Section-header"}
+        without_byline = [{"unified": [
+            candidate,
+            {"uid": "u16_3", "type": "Section-header", "main_text": "Abstract"},
+        ]}]
+        other_section = [{"unified": [
+            candidate,
+            {"uid": "u16_2", "type": "Section-header", "main_text": "2. Methods"},
+            {"uid": "u16_3", "type": "Section-header", "main_text": "Abstract"},
+        ]}]
+        self.assertFalse(extract.tail_abstract_title_context(without_byline, candidate))
+        self.assertFalse(extract.tail_abstract_title_context(other_section, candidate))
 
-    def test_tail_author_bio_splits_current_roles_and_rejects_grant_years(self):
-        pages = [{"unified": [{"type": "Footnote", "main_text":
-            "김혜원(金慧元): 현재 한국행정연구원 수석연구원 및 연세대학교 사회과학연구소 전문연구원으로 재직 중이다.\n"
-            "유득규(俞得奎): 2023년, 2024년 한국연구재단 B형 인문사회학술 연구교수로 선정되었다."}]}]
-        authors = [{"name": "김혜원"}, {"name": "유득규"}]
-        self.assertEqual(
-            ["한국행정연구원", "연세대학교 사회과학연구소"],
-            extract.tail_author_affiliations(pages, authors))
+    def test_tail_abstract_title_rejects_prose_and_non_header(self):
+        candidate = {"uid": "u16_1", "type": "Section-header"}
+        prose = [{"unified": [
+            candidate,
+            {"uid": "u16_2", "type": "Text",
+             "main_text": "This paper analyzes binary diff tools."},
+            {"uid": "u16_3", "type": "Section-header", "main_text": "Abstract"},
+        ]}]
+        self.assertFalse(extract.tail_abstract_title_context(prose, candidate))
+        self.assertFalse(extract.tail_abstract_title_context(prose, {
+            "uid": "u16_1", "type": "Text"}))
 
 
 class VersionedFixtureTests(unittest.TestCase):

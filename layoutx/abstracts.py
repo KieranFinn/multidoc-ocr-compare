@@ -11,9 +11,9 @@ from metapy import langid
 from metapy.abs import (ABS_HEAD_EN, ABS_HEAD_KO, ABS_INLINE_KO, ABSTRACT_START,
                          KW_LINE, _ABS_ANY, _ABS_BOLD_KO, _ABS_BRACKET_KO,
                          _ABS_PLAIN_KO, _ABS_STOP, _collect_abstract, _english_lead_line,
-                         _fold, _latin_abs_res)
+                         _fold, _latin_abs_res, _roman_byline_lead)
 from metapy.common import (KW_LINE as COMMON_KW_LINE, _col_of_b, _gdice, _hangul_ratio, channel_blocks, channel_lines,
-                           _page_col_boundary, is_abs_boundary, read_unified)
+                           _page_col_boundary, _strip_supsub, is_abs_boundary, read_unified)
 
 
 def _write_meta(doc_dir, meta):
@@ -35,27 +35,7 @@ def _head(pdata, pages, pattern):
 # 首页装饰标记的独立韩文摘要头(■ 국문초록): ABS_HEAD_KO 既不认装饰前缀也不认 국문초록,
 # 只在首页块首整行命中, 正文里引用"국문초록"字样不当头; 命中后仍走原 _collect_abstract。
 _ABS_HEAD_KO_MARKED = re.compile(
-    u"^[■◆●○▪※]+\\s*(?:국문\\s*초록|국문\\s*요약|한글\\s*요약|요\\s*약|초\\s*록)\\s*$")
-
-# 尾页英文摘要头常印成 【ABSTRACT】/[ABSTRACT] 且被版式标成 Page-header；
-# ABS_HEAD_EN 只认裸 Abstract 且 _head 排除 Page-header, 会整段丢掉英文摘要。
-_ABS_HEAD_EN_BRACKET = re.compile(
-    r"^\s*[\[【〈(]\s*(?:Abstract|ABSTRACT)\s*[\]】〉)]\s*$", re.I)
-
-
-def _head_english(pdata, pages):
-    en = _head(pdata, pages, ABS_HEAD_EN)
-    if en is not None:
-        return en
-    for p in pages:
-        for u in pdata[p]["unified"]:
-            if u.get("cross_page", {}).get("role") or u["type"] not in (
-                    "Text", "Section-header", "Page-header"):
-                continue
-            if any(_ABS_HEAD_EN_BRACKET.match(line.strip())
-                   for line in (u.get("main_text") or "").splitlines()):
-                return u
-    return None
+    u"^[■◆●○▪※]*\\s*(?:논문\\s*요약|국문\\s*초록|국문\\s*요약|한글\\s*요약|요\\s*약|초\\s*록)\\s*$")
 
 
 def _head_marked_korean(pdata):
@@ -143,34 +123,7 @@ def _inline_korean(pdata):
     return None
 
 
-def _no_abstract_genre(pdata, all_pages=None):
-    """首页印出"结构上不设摘要"的栏目标签时返回 True。
-
-    与 qc 的豁免判据共用 layoutx/column_labels.py; all_pages 缺省时用 pdata 全篇,
-    保证 T4「全文无摘要头/关键词头」反证仍然生效。
-    pdata 是 {页号: page dict}(read_unified 的返回), 这里按页号排成列表。
-    """
-    try:
-        from layoutx import column_labels
-    except Exception:
-        return False
-    pages = all_pages if all_pages is not None else [pdata[k] for k in sorted(pdata)]
-    front = pages[:len(column_labels.FRONT_PAGES)]
-    if not front:
-        return False
-    return column_labels.column_exemption(front, pages) is not None
-
-
-def _unmarked_korean(pdata, all_pages=None):
-    # 结构上不设摘要的体例(서평/전시리뷰/칼럼/시론/기조발제/정오표/특별기고+목차)
-    # 不得凭正文首段伪造摘要(2026-12-07 第二轮收敛)。
-    # 实证: 13644113 是 [칼럼], 正文第一句就是 "이 글은 관심(關心)이란 …", 被
-    # start 正则当成摘要补了出来 —— 原文根本没有摘要段, 这是无证据补值。
-    # 判据与 qc 的豁免共用 layoutx/column_labels.py 唯一实现, 两侧不会漂移。
-    if _no_abstract_genre(pdata, all_pages):
-        return {"value": None, "page": 1, "box": None,
-                "confidence": {"level": "low", "source": "layoutx_unmarked", "uid_head": None,
-                               "skipped": "no_abstract_genre"}}
+def _unmarked_korean(pdata):
     start = re.compile(r"^(?:본\s*연구|본고는|본\s*논문|이\s*연구|이\s*논문|이\s*글은)")
     lines, box, uid = [], None, None
     for u in pdata[0]["unified"]:
@@ -230,12 +183,7 @@ def _channel_korean(doc_dir):
                         if hit_boundary:
                             break
                 value = "\n".join(x for x in parts if x).strip()
-                # 渠道里的 Abstract 头后面可能是纯英文摘要(尾页体例)；那不是韩文摘要,
-                # 不可借这条兜底塞进 abstract, 否则英题/署名会一起混进来。
-                cjk = len(re.findall(r"[一-鿿]", value))
-                latin = len(re.findall(r"[A-Za-z]", value))
-                cjk_dominant = cjk >= 200 and latin * 4 <= cjk
-                if len(value) >= 60 and (_hangul_ratio(value) >= 0.35 or cjk_dominant):
+                if len(value) >= 60:
                     return {"value": value, "page": page, "box": None,
                             "confidence": {"level": "mid", "source": "layoutx_channel_" + ch}}
     return None
@@ -421,11 +369,7 @@ def _first_page_channel_english(doc_dir):
             if next_box[2] <= box[0] or box[2] <= next_box[0]:
                 continue
             body = re.split(r"(?im)^\s*(?:[❙│┃|]\s*)?(?:key\s*words?\b|doi\s*:|©)", prose, maxsplit=1)[0].strip()
-            # 中文论文也常印 'Abstract' 头；不能因为不含韩文就把中文正文当英文摘要。
-            latin_words = len(re.findall(r"[A-Za-z]{3,}", body))
-            cjk_chars = len(re.findall(r"[一-鿿]", body))
-            if (len(body) >= 120 and _hangul_ratio(body) < 0.1
-                    and latin_words >= 20 and cjk_chars <= latin_words * 0.2):
+            if len(body) >= 120 and _hangul_ratio(body) < 0.1:
                 return {"value": body, "page": 1, "box": next_box, "from_tail": False,
                         "confidence": {"level": "mid", "source": "layoutx_channel_" + channel,
                                        "head_box": box}}
@@ -541,7 +485,7 @@ def _bilingual_front_abstract(doc_dir, meta):
     return None
 
 
-def _english_without_header(pdata, pages):
+def _english_without_header(pdata, pages, title_value=None):
     """尾部英文题名块 -> 同栏英文正文 -> Keywords；首页双语括号块前置英文摘要。"""
     # OD-04: 声明/披露类小节是独立章节，既不能当题名起点，也不能续接进摘要。
     # 只按短标题整行形态识别（块首行），正文句中出现同名词不会被误伤。
@@ -577,6 +521,12 @@ def _english_without_header(pdata, pages):
         r"(?:\s*(?:·|ㆍ|,|;|/|&|and|AND|And)\s*" + _word + r",\s*" + _word +
         r"(?:\s+" + _word + r"){0,2})+"
         r"\s*\([^)]{4,120}\)\s*[,.]?\s*$")
+    # 尾页英文摘要头下的署名行可能是一行 'Name | (Affiliation)'，
+    # 也可能被 OCR 拆成姓名行 + 括号机构行。
+    _tail_author_line = re.compile(
+        r"^\s*" + _name + r"\s*(?:\||,|:)?\s*\([^)]{4,120}\)\s*[,.]?\s*$")
+    _tail_author_name = re.compile(r"^\s*" + _name + r"\s*[,.]?\s*$")
+    _tail_affiliation_line = re.compile(r"^\s*\([^)]{4,120}\)\s*[,.]?\s*$")
     for p in range(len(pages) - 1, max(-1, len(pages) - 5), -1):
         candidates = [u for u in pdata[p]["unified"] if u["type"] == "Section-header"
                       and not u.get("cross_page", {}).get("role")
@@ -587,6 +537,7 @@ def _english_without_header(pdata, pages):
         for head in candidates:
             lines, started, byline_tail = [], False, False
             title = re.sub(r"\s+", "", head.get("main_text") or "")
+            title_fold = _title_fold(title_value)
             for q in (p, p + 1):
                 if q >= len(pages):
                     break
@@ -616,17 +567,31 @@ def _english_without_header(pdata, pages):
                         if started and re.search(r"[가-힣]", s):
                             break  # 英文摘要正文不跨语种并入韩文段落
                         if not started:
+                            if re.search(r"\b(?:no potential conflicts? of interest|no funding source relevant|all the work was done by the author)\b", s, re.I):
+                                continue
+                            inline_start = re.search(r"\b(?:This|The)\s+(?:study|paper|article|research)\b", s, re.I)
+                            if inline_start and _roman_byline_lead(s[:inline_start.start()]):
+                                s = s[inline_start.start():]
+                            if _roman_byline_lead(s):
+                                byline_tail = True
+                                continue
                             if _byline.match(s):
                                 byline_tail = True
                                 continue
                             if byline_tail and _byline_cont.match(s):
                                 continue
-                            if _plain_byline.match(s):
+                            if (_plain_byline.match(s) or _tail_author_line.match(s)
+                                    or _tail_author_name.match(s)):
                                 byline_tail = True
                                 continue
+                            if byline_tail and _tail_affiliation_line.match(s):
+                                continue
                             byline_tail = False
-                            if re.search(r"[가-힣]", s) or len(re.sub(r"\s+", "", s)) < 25 \
-                                    or re.sub(r"\s+", "", s) == title:
+                            if re.search(r"[가-힣]", s) or len(re.sub(r"\s+", "", s)) < 25:
+                                continue
+                            line_fold = _title_fold(s)
+                            if line_fold and (re.sub(r"\s+", "", s) == title
+                                              or title_fold and title_fold.endswith(line_fold)):
                                 continue
                             started = True
                         lines.append(s)
@@ -833,6 +798,369 @@ def _korean_abstract_cross_page(pdata, pages, head, text, uids):
     return "\n".join(new_lines).strip(), new_uids, True
 
 
+_BRACKETED_ENGLISH_ABSTRACT_HEAD = re.compile(r"(?:\[\s*abstract\s*\]|【\s*abstract\s*】)", re.I)
+_QUOTED_KOREAN_ABSTRACT_HEAD = re.compile(
+    r'^[■◆●○▪※]\s*(?:국문\s*)?초\s*록\s*[:：]?\s*(?:"(.+)"|“(.+)”)\s*$')
+
+
+def _english_heading_on_page(page):
+    return any(u["box"][1] <= .35 * page["h"] and (
+        _BRACKETED_ENGLISH_ABSTRACT_HEAD.fullmatch((u.get("main_text") or "").strip())
+        or ABS_HEAD_EN.fullmatch((u.get("main_text") or "").strip()))
+        for u in page["unified"])
+
+
+def _korean_tail_reading_pages(pdata, p):
+    """Use an existing two-page paragraph link when an English section bounds it."""
+    page = pdata[p]
+    following = pdata.get(p + 1)
+    links = [u for u in page["unified"] if u.get("cross_page", {}).get("role") == "tail"
+             and u["cross_page"].get("pages") == [p + 1, p + 2]]
+    if not links:
+        if following and not _english_heading_on_page(following) and any(
+                u["type"] == "Text" and u["box"][1] <= .34 * following["h"]
+                and len((u.get("main_text") or "")) >= 80 and _hangul_ratio(u.get("main_text")) >= .6
+                for u in following["unified"]):
+            return ()
+        return (page,)
+    next_section = pdata.get(p + 2)
+    if len(links) != 1 or not following or not next_section or not _english_heading_on_page(next_section):
+        return ()
+    tail = links[0]
+    linked = tail["cross_page"].get("joined") or []
+    if len(linked) != 2 or linked[0] != tail["uid"]:
+        return ()
+    head = next((u for u in following["unified"] if u["uid"] == linked[1]
+                 and u.get("cross_page", {}).get("role") == "head"), None)
+    if head is None:
+        return ()
+    # The stitched box mixes page coordinates. Recover the original tail position.
+    boxes = [next((b["box"] for b in blocks if b.get("text") and
+                   .5 * page["h"] <= b["box"][1] and
+                   b["box"][2] - b["box"][0] >= .38 * page["w"]), None)
+             for blocks in (tail.get("members") or {}).values()]
+    boxes = [b for b in boxes if b is not None]
+    if len(boxes) < 2 or max(b[1] for b in boxes) - min(b[1] for b in boxes) > .025 * page["h"]:
+        return ()
+    tail_here = dict(tail, box=boxes[0], cross_page={})
+    start = dict(page, unified=[tail_here if u is tail else u for u in page["unified"]])
+    continuation = dict(following, unified=[
+        u for u in following["unified"] if u["box"][1] >= head["box"][3] - 2 and u is not head])
+    return start, continuation
+
+
+def _quoted_korean_tail_abstract(pdata, pages, title):
+    """Read a marked Korean summary page headed by the article's quoted title."""
+    title_key = re.sub(r"[^가-힣0-9]", "", title or "")
+    if len(title_key) < 8:
+        return None
+    candidates = []
+    for p in pages[max(1, len(pages) // 2):]:
+        page = pdata[p]
+        width, height = page["w"], page["h"]
+        if not any(_QUOTED_KOREAN_ABSTRACT_HEAD.fullmatch(" ".join((u.get("main_text") or "").split()))
+                   for u in page["unified"]):
+            continue
+        reading = _korean_tail_reading_pages(pdata, p)
+        if not reading:
+            continue
+        blocks = sorted(reading[0]["unified"], key=lambda u: (u["box"][1], u["box"][0]))
+        if len(reading) == 2:
+            blocks += [dict(u, box=[u["box"][0], u["box"][1] + height,
+                                    u["box"][2], u["box"][3] + height])
+                       for u in sorted(reading[1]["unified"], key=lambda u: (u["box"][1], u["box"][0]))]
+        for i, head in enumerate(blocks):
+            if (head["type"] not in ("Text", "Section-header")
+                    or head.get("cross_page", {}).get("role") or head["box"][1] > .35 * height):
+                continue
+            heading = " ".join((head.get("main_text") or "").split())
+            match = _QUOTED_KOREAN_ABSTRACT_HEAD.fullmatch(heading)
+            if not match:
+                continue
+            quoted_key = re.sub(r"[^가-힣0-9]", "", match.group(1) or match.group(2))
+            if len(quoted_key) < 8 or not (quoted_key.startswith(title_key) or title_key.startswith(quoted_key)):
+                continue
+            parts, uids = [], []
+            bottom = head["box"][3]
+            for u in blocks[i + 1:]:
+                x0, y0, x1, y1 = u["box"]
+                if abs(x0 - head["box"][0]) > .06 * width or y0 < bottom - 2:
+                    continue
+                if u["type"] in ("Page-header", "Page-footer", "Page-number", "Footnote"):
+                    continue
+                gap = y0 - bottom
+                if y0 >= height > bottom and len(reading) == 2:
+                    gap = 0  # The stitched paragraph already accounts for the page break.
+                if u["type"] != "Text" or gap > .11 * height or u.get("cross_page", {}).get("role"):
+                    break
+                lines = []
+                stopped = False
+                for line in (u.get("main_text") or "").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if (is_abs_boundary(line) or _ABS_STOP.match(line) or ABS_HEAD_EN.match(line)
+                            or _is_korean_region_head(dict(u, main_text=line))):
+                        stopped = True
+                        break
+                    lines.append(line)
+                body = "\n".join(lines)
+                if x1 - x0 < .38 * width or len(re.findall(r"[가-힣]", body)) < 30 or _hangul_ratio(body) < .6:
+                    break
+                parts.append(body)
+                uids.append(u["uid"])
+                bottom = y1
+                if stopped:
+                    break
+            text = "\n".join(parts)
+            if len(text) >= 100 and re.search(r'[.!?。！？]["”’\)\]]*$', text):
+                candidates.append({"value": text, "page": head["page"], "box": head["box"],
+                                   "end_page": head["page"] + len(reading) - 1,
+                                   "confidence": {"level": "mid", "source": "layoutx_quoted_korean_tail",
+                                                  "uid_head": head["uid"], "body_uids": uids}})
+    return candidates[0] if len(candidates) == 1 else None
+
+
+_MARKED_ROMAN_BYLINE = re.compile(
+    r"[A-Z][A-Za-z.'’ -]{1,30}(?:,?\s+[A-Z][A-Za-z.'’ -]{1,30})"
+    r"\s*(?:\d{1,3}\))?\s*[*†‡⁕]{1,4}")
+
+
+def _paired_english_title_text(text):
+    lines = [line.strip() for line in _strip_supsub(text).splitlines() if line.strip()]
+    if lines and _MARKED_ROMAN_BYLINE.fullmatch(lines[-1]):
+        lines.pop()
+    return " ".join(" ".join(lines).split())
+
+
+def _paired_english_title_reading(title):
+    main = _paired_english_title_text(title.get("main_text"))
+    votes = {}
+    for ch, blocks in (title.get("members") or {}).items():
+        text = _paired_english_title_text("\n".join(b.get("text") or "" for b in blocks))
+        key = re.sub(r"[^a-z0-9]", "", text.lower())
+        if key:
+            votes.setdefault(key, {})[ch] = text
+    agreed = next(((key, readings) for key, readings in votes.items() if len(readings) >= 2), None)
+    if agreed and agreed[0] != re.sub(r"[^a-z0-9]", "", main.lower()):
+        return next(iter(agreed[1].values())).replace("*", "")
+    return main
+
+
+def _without_english_tail_note(u):
+    if u["type"] != "Text":
+        return u
+    lines = (u.get("main_text") or "").splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"^\*\s+[^*]{0,80}\b(?:University|Professor|College|Institute|Lawyer)\b", line, re.I):
+            return dict(u, main_text="\n".join(lines[:i]))
+    return u
+
+
+def paired_tail_english_region(pdata, pages, korean):
+    """Find the printed title and text on the English page following a verified Korean summary."""
+    if not korean or korean["end_page"] not in pages:
+        return None
+    p = korean["end_page"]  # The one-based Korean page number is the next zero-based index.
+    page = pdata[p]
+    blocks = sorted(page["unified"], key=lambda u: (u["box"][1], u["box"][0]))
+    height = page["h"]
+    following = pdata.get(p + 1)
+    may_continue = following is not None and not _english_heading_on_page(following) and any(
+        u["type"] == "Text" and u["box"][1] <= .34 * following["h"]
+        and len(re.findall(r"[A-Za-z]{2,}", u.get("main_text") or "")) >= 16
+        and _hangul_ratio(u.get("main_text")) <= .1 for u in following["unified"])
+    visible = [u for u in blocks if u["type"] not in ("Page-footer", "Page-number", "Footnote")]
+    for i, head in enumerate(visible[:-2]):
+        if not (.06 * height <= head["box"][1] <= .27 * height
+                and _BRACKETED_ENGLISH_ABSTRACT_HEAD.fullmatch((head.get("main_text") or "").strip())):
+            continue
+        title, first = visible[i + 1:i + 3]
+        if (title["type"] not in ("Text", "Section-header") or first["type"] != "Text"
+                or title["box"][1] < head["box"][3] - 2 or title["box"][1] > .33 * height
+                or first["box"][1] < title["box"][3] - 2 or first["box"][1] > .49 * height
+                or first["box"][2] - first["box"][0] < .45 * page["w"]):
+            continue
+        name, _, body = _strip_supsub(first.get("main_text")).partition("\n")
+        text = _paired_english_title_reading(title)
+        if (not _MARKED_ROMAN_BYLINE.fullmatch(name.strip()) or not 20 <= len(text) <= 480
+                or len(re.findall(r"[A-Za-z]{2,}", text)) < 5
+                or len(re.findall(r"[A-Za-z]{2,}", body)) < 20
+                or _hangul_ratio(text) > .05 or ABSTRACT_START.match(text)):
+            continue
+        local_title = dict(title, main_text=text)
+        selected = [local_title if u is title else dict(first, main_text=body) if u is first
+                    else _without_english_tail_note(u)
+                    for u in blocks if not _is_kci_footer_line((u.get("main_text") or "").strip())]
+        reading = {p: dict(page, unified=selected)}
+        if may_continue and p + 1 == pages[-1]:
+            reading[p + 1] = dict(following, unified=[
+                _without_english_tail_note(u) for u in following["unified"]
+                if not _is_kci_footer_line((u.get("main_text") or "").strip())])
+        text = re.sub(r"(?<=[A-Za-z])\s*([’'])\s*(?=[a-z])", r"\1", text)
+        if may_continue and len(reading) == 1:
+            return text, title, None
+        content, uids = _collect_abstract(reading, pages, local_title, max_pages=len(reading))
+        if len(content) >= 140 and re.search(r'[.!?]["”’\)\]]*$', content):
+            return text, title, {
+                "value": content, "page": head["page"], "box": head["box"], "from_tail": True,
+                "end_page": max(reading) + 1,
+                "confidence": {"level": "mid", "source": "layoutx_paired_tail_english",
+                               "uid_head": head["uid"], "body_uids": uids}}
+        return text, title, None
+    return None
+
+
+def _extend_keyword_bounded_front_abstract(pdata, head, text, uids):
+    """Keep additional Korean prose between the printed Korean header and keywords."""
+    lines = (head.get("main_text") or "").splitlines()
+    if not text or not lines or not _ABS_HEAD_KO_MARKED.fullmatch(lines[0].strip()):
+        return text, uids
+    page = pdata[0]
+    boundary = _page_col_boundary(page)
+    col = _col_of_b(head, boundary, page["w"])
+    span = (head["box"][0], head["box"][2])
+    bottom = head["box"][3]
+    has_keywords = any(
+        u["type"] in ("Text", "Section-header") and not u.get("cross_page", {}).get("role")
+        and (u is head or bottom - 2 <= u["box"][1] <= bottom + .62 * page["h"])
+        and _same_abstract_column(u, span, boundary, page["w"], col)
+        and any(COMMON_KW_LINE.match(line.strip()) for line in (u.get("main_text") or "").splitlines())
+        for u in page["unified"])
+    if not has_keywords:
+        return text, uids
+    longer, extra_uids = _collect_abstract(pdata, [0], head, max_pages=1, korean=True)
+    if longer.startswith(text + "\n") and len(longer) >= len(text) + 20:
+        return longer, extra_uids
+    return text, uids
+
+
+_EN_TAIL_ABSTRACT_LABEL = re.compile(
+    r"^(?:[<〈＜\[(【]\s*(?:abstract|초\s*록)\s*[>〉＞\])】]|abstract\s*[:：])", re.I)
+_EN_TAIL_KEYWORDS_LABEL = re.compile(
+    r"^[\s*#■◆\[【|]*key[\s-]*words?\b", re.I)
+_EN_TAIL_NOTE_MARK = re.compile(r"\$\s*\^\s*\{\s*[\d*†‡), ]+\}\s*\$")
+_EN_TAIL_BODY_LABEL = re.compile(
+    r"^(?:[(【\[]\s*(?:purpose|objective|background|aims?)\s*[)】\]]|"
+    r"(?:purpose|objective|background|aims?)\s*[:：])\s*", re.I)
+_EN_TAIL_ORG = re.compile(
+    r"\b(?:univ(?:ersity)?|college|school|faculty|department|institute|academy|hospital|"
+    r"laborator(?:y|ies)|seminary|cent(?:er|re)|foundation|national assembly|"
+    r"professor|lecturer|researcher|postdoc(?:toral)?|doctoral|"
+    r"ph\.?\s*d\.?\s+candidate)\b", re.I)
+_EN_TAIL_AUTHOR_WORD = r"[A-Z][A-Za-z.'’\-]+"
+_EN_TAIL_NAME = re.compile(
+    rf"{_EN_TAIL_AUTHOR_WORD}(?:,?\s+{_EN_TAIL_AUTHOR_WORD}){{1,3}}"
+    r"(?:\s*[*†‡¹²³⁴⁵⁶⁷⁸⁹]+)?")
+_EN_TAIL_CLAUSE = re.compile(
+    r"\b(?:a|an|this|these|those|we|they|the authors|is|are|was|were|has|have|"
+    r"contributes?|compares?|examines?|investigates?|provides?|suggests?|shows?|"
+    r"reveals?|found|using)\b", re.I)
+
+
+def _english_tail_key(value):
+    return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKC", _strip_supsub(value or "")).lower())
+
+
+def _english_tail_credit(line):
+    """Recognize a printed name or affiliation before prose on an abstract page."""
+    line = _EN_TAIL_NOTE_MARK.sub("", _strip_supsub(line)).strip(" \t*")
+    if not line or len(line) > 260 or ABSTRACT_START.match(line) or _EN_TAIL_BODY_LABEL.match(line):
+        return False
+    if _EN_TAIL_ORG.search(line):
+        return _hangul_ratio(line) < .1 and not _EN_TAIL_CLAUSE.search(line)
+    parts = re.split(r"\s*(?:[·ㆍ•&;]|\band\b)\s*", line)
+    if all(_EN_TAIL_NAME.fullmatch(part.strip()) for part in parts):
+        return True
+    # A title-cased or uppercase affiliation in parentheses can have OCR misspellings.
+    name, paren, affiliation = line.partition("(")
+    return bool(paren and _EN_TAIL_NAME.fullmatch(name.strip()) and re.fullmatch(
+        r"[A-Z][A-Za-z.\-]+(?: +[A-Z][A-Za-z.\-]+){1,6}\)", affiliation))
+
+
+def _english_tail_prose(line):
+    return (len(_english_tail_key(line)) >= 65
+            and _hangul_ratio(line) <= .12
+            and not is_abs_boundary(line)
+            and not _english_tail_credit(line)
+            and not line.lstrip().startswith(("<table", "http", "www.")))
+
+
+def _trim_printed_english_tail_lead(pdata, abstract, title):
+    """Drop a printed title/byline that the OCR reader included before the first paragraph."""
+    page_index = (abstract.get("page") or 0) - 1
+    if (not abstract.get("from_tail") or page_index < 1 or page_index not in pdata
+            or not abstract.get("value")):
+        return abstract
+    lines = abstract["value"].splitlines()
+    if len(lines) < 2:
+        return abstract
+    page = pdata[page_index]
+    blocks = sorted(page["unified"], key=lambda u: (u["box"][1], u["box"][0]))
+    title_key = _english_tail_key(title)
+    label = next((u for u in blocks if u["box"][1] <= .45 * page["h"] and any(
+        ABS_HEAD_EN.fullmatch(line.strip()) or _EN_TAIL_ABSTRACT_LABEL.match(line.strip())
+        or (line[:9].lower() == "abstract " and _english_tail_credit(line[9:]))
+        for line in (u.get("main_text") or "").splitlines()[:2])), None)
+    title_block = next((u for u in blocks if len(title_key) >= 25
+                        and u["type"] in ("Text", "Section-header")
+                        and u["box"][1] <= .45 * page["h"]
+                        and any(_english_tail_key(line) == title_key
+                                for line in (u.get("main_text") or "").splitlines()[:3])), None)
+    if label is None and (title_block is None or not any(
+            _EN_TAIL_KEYWORDS_LABEL.match(line) for u in blocks
+            if u["box"][1] >= title_block["box"][3] - 2
+            for line in (u.get("main_text") or "").splitlines())):
+        return abstract
+
+    start_y = min(u["box"][1] for u in (label, title_block) if u is not None)
+    possible_starts = {_english_tail_key(line) for line in lines[1:8] if _english_tail_prose(line)}
+    before_body = set()
+    printed_titles = set()
+    body_starts = {}
+    for block in blocks:
+        if (block["box"][1] < start_y - 2 or block["box"][1] > .84 * page["h"]
+                or block["type"] not in ("Text", "Section-header")):
+            continue
+        wide = block["box"][2] - block["box"][0] >= .50 * page["w"]
+        source_lines = [line.strip() for line in (block.get("main_text") or "").splitlines() if line.strip()]
+        for i, raw in enumerate(source_lines):
+            key = _english_tail_key(raw)
+            if not key:
+                continue
+            known_title = bool(title_key and len(key) >= 19 and
+                               (title_key.startswith(key) or title_key.endswith(key) or key == title_key))
+            if known_title or (block is label and i == 1 and len(source_lines) <= 3
+                               and not raw.endswith((".", "!", "?")) and not ABSTRACT_START.match(raw)
+                               and not _EN_TAIL_BODY_LABEL.match(raw)):
+                printed_titles.add(key)
+            if block["type"] == "Text" and wide and key in possible_starts:
+                body_starts.setdefault(key, (block["uid"], frozenset(before_body), frozenset(printed_titles)))
+            before_body.add(key)
+
+    for index, line in enumerate(lines[:8]):
+        if index == 0 or not _english_tail_prose(line):
+            continue
+        evidence = body_starts.get(_english_tail_key(line))
+        if evidence is None:
+            continue
+        uid, preceding, title_lines = evidence
+        credits = [(part, _english_tail_key(part)) for part in lines[:index] if part.strip()]
+        if not credits or not all(
+                (key in preceding and (_english_tail_credit(part) or key in title_lines))
+                or (_english_tail_credit(part) and len(key) >= 8 and any(
+                    seen.startswith(key) or seen.endswith(key) for seen in preceding))
+                for part, key in credits):
+            return abstract
+        text = "\n".join(lines[index:]).strip()
+        text = re.sub(r"^abstract\s*[:：]\s*", "", text, flags=re.I)
+        if len(_english_tail_key(text)) < 110:
+            return abstract
+        return dict(abstract, value=text, confidence=dict(
+            abstract.get("confidence") or {}, lead_rule="printed_tail_2", uid_body_start=uid))
+    return abstract
+
+
 def extract_abstracts(doc, out_root):
     doc_dir = os.path.join(out_root, doc)
     pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
@@ -841,20 +1169,19 @@ def extract_abstracts(doc, out_root):
         meta = json.load(fh)
     result = {}
 
+    korean_tail = _quoted_korean_tail_abstract(pdata, pages, (meta.get("title") or {}).get("value"))
     hko = _head(pdata, [0], ABS_HEAD_KO) or _head_marked_korean(pdata)
     if hko is not None:
         text, uids = _collect_abstract(pdata, [0], hko, max_pages=1)
+        text, uids = _extend_keyword_bounded_front_abstract(pdata, hko, text, uids)
         text, uids, _ = _korean_abstract_cross_page(pdata, pages, hko, text, uids)
         result["abstract"] = {"value": text or None, "page": 1, "box": hko["box"],
                               "confidence": {"level": "high", "source": "layoutx_header",
                                              "uid_head": hko["uid"], "body_uids": uids}}
     else:
-        result["abstract"] = _inline_korean(pdata) or _unmarked_korean(pdata)
-    # 正文有英文 Abstract 头时, 不能用原始渠道里的韩文/中文块覆盖英文体例摘要。
-    _en_head = _head_english(pdata, [0])
+        result["abstract"] = _inline_korean(pdata) or korean_tail or _unmarked_korean(pdata)
     if not result["abstract"].get("value"):
-        if _en_head is None:
-            result["abstract"] = _channel_korean(doc_dir) or result["abstract"]
+        result["abstract"] = korean_tail or _channel_korean(doc_dir) or result["abstract"]
     else:
         # 统一块被标 review(渠道异读)、或正文明显断在句中时, 取渠道读法里更完整的版本。
         # 前缀高度一致才认作同一摘要; 渠道尾部的署名/页脚行按句末标点截掉。
@@ -884,13 +1211,17 @@ def extract_abstracts(doc, out_root):
                                                               level="mid",
                                                               source="layoutx_inline_channel"))
 
-    hen = _head_english(pdata, [0])
+    hen = _head(pdata, [0], ABS_HEAD_EN)
     tail = False
     if hen is None:
-        hen = _head_english(pdata, list(reversed(pages[1:])))
+        hen = _head(pdata, list(reversed(pages[1:])), ABS_HEAD_EN)
         tail = hen is not None
-    if hen is not None:
-        title_fold = _tail_skip_fold(pdata, hen, meta)
+    paired_english = paired_tail_english_region(pdata, pages, korean_tail) if hen is None else None
+    if paired_english and paired_english[2]:
+        result["abstract_en"] = paired_english[2]
+    elif hen is not None:
+        title_fold = (_title_fold((meta.get("title_en") or {}).get("value"))
+                      or _tail_skip_fold(pdata, hen, meta))
         en_pdata, en_pages, _ = _limit_english_region(pdata, pages, hen)
         en_pdata, hen = _shift_head_to_marked_line(en_pdata, hen)
         en_pdata, en_pages = _isolate_opposite_column(en_pdata, en_pages, hen)
@@ -900,7 +1231,8 @@ def extract_abstracts(doc, out_root):
                                    "confidence": {"level": "high", "source": "layoutx_header",
                                                   "uid_head": hen["uid"], "body_uids": uids}}
     else:
-        result["abstract_en"] = _english_without_header(pdata, pages) or {
+        result["abstract_en"] = _english_without_header(
+            pdata, pages, (meta.get("title_en") or {}).get("value")) or {
             "value": None, "from_tail": False,
             "confidence": {"level": "low", "source": "layoutx_no_region"}}
     if not result["abstract_en"].get("value"):
@@ -908,6 +1240,8 @@ def extract_abstracts(doc, out_root):
                                  or _unlabeled_channel_english(doc_dir, meta)
                                  or _bilingual_front_abstract(doc_dir, meta)
                                  or result["abstract_en"])
+    result["abstract_en"] = _trim_printed_english_tail_lead(
+        pdata, result["abstract_en"], (meta.get("title_en") or {}).get("value"))
     latin_lines = []
     if langid.classify_page(pdata[0]) in ("ru", "pt", "fr"):
         latin = _latin_abs_res(pdata, pages)

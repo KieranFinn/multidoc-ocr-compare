@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 import os, re, io, json, datetime, collections, unicodedata
 import regress
-import artifact_store
 from .common import *
 from . import langid as _langid
 
@@ -1415,7 +1414,7 @@ def _grade_entry(f, agree, block_review=False, block_level="high", u0=None, issu
 
 
 def _reanchor_reference_entries(entries, doc_dir, pdata):
-    merged_fp = artifact_store.merged_json(doc_dir)
+    merged_fp = os.path.join(doc_dir, "merged.json")
     if not os.path.exists(merged_fp):
         return 0
     merged = json.load(io.open(merged_fp, encoding="utf-8"))
@@ -2451,37 +2450,14 @@ def frefs_doc(doc, out_root):
             return None
         return lines[0]
 
-    _OCR_DIGIT_RUN = re.compile(r"(\d)\1{11,}")
-
-
     def _mixed_footnote_text(u):
         members = u.get("members") or {}
         cats = {m.get("cat") for units in members.values() for m in units}
-        main = (u.get("main_text") or "").strip()
-        # OCR 崩坏形态: 一个渠道把书名/页码读成上千个重复数字(13617400 p16 paddle
-        # '환경부, 1999, 1999, 1' + 3643 个 0)。主读法取了最长值就把整串垃圾写进 footnote_refs,
-        # 查看器里表现为一片 '00000'。改用同块无数字串的干净读法, 没有则只剥掉数字串。
-        if _OCR_DIGIT_RUN.search(main):
-            clean = []
-            for units in members.values():
-                for m in units:
-                    t = (m.get("text") or "").strip()
-                    if t and not _OCR_DIGIT_RUN.search(t):
-                        clean.append(t)
-            for r in u.get("readings") or []:
-                t = (r.get("text") or "").strip()
-                if t and not _OCR_DIGIT_RUN.search(t):
-                    clean.append(t)
-            if clean:
-                return max(clean, key=lambda s: (sum(bool(FN_CITE_X.match(x.strip()))
-                                                    for x in s.split("\n")), len(_fold(s))))
-            return _OCR_DIGIT_RUN.sub("", main).strip()
         if "Text" not in cats or "Footnote" not in cats:
-            return main
+            return (u.get("main_text") or "").strip()
         candidates = []
         for units in members.values():
-            parts = [(m.get("text") or "").strip() for m in units
-                     if m.get("cat") == "Footnote" and not _OCR_DIGIT_RUN.search(m.get("text") or "")]
+            parts = [(m.get("text") or "").strip() for m in units if m.get("cat") == "Footnote"]
             parts = [t for t in parts if t]
             if not parts:
                 continue

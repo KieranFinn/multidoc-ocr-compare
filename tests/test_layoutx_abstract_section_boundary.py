@@ -123,5 +123,27 @@ class DeclarationBoundaryTest(unittest.TestCase):
         self.assertTrue(result["value"].startswith("There has been continuous interest"))
 
 
+class AbstractLeadAndTailBoundaryTest(unittest.TestCase):
+    def test_multi_author_lead_is_not_abstract_text(self):
+        byline = ("Seondong Heo $ ^{*} $, Hwaseong Lee $ ^{**} $, "
+                  "Moosung Park $ ^{***} $, Hyunwoo Lee $ ^{****} $")
+        self.assertTrue(mabs._english_lead_line(byline))
+        self.assertFalse(mabs._english_lead_line(
+            "CAN Intrusion Detection Model Using Transformer"))
+
+    def test_collect_stops_at_control_keyword_and_korean_section(self):
+        head = _unit("u0_1", "Section-header", "Abstract", 100)
+        head["page"] = 1
+        author = _unit("u0_2", "Text", "Seondong Heo $ ^{*} $, Hwaseong Lee $ ^{**} $", 160)
+        body = _unit("u0_3", "Text", BODY, 210)
+        keywords = _unit("u0_4", "Text", "\x07Keywords : Transformer, CAN", 650)
+        korean = _unit("u0_5", "Text", "1. 서론\n이 논문은 후속 본문이다.", 700)
+        pdata = {0: {"w": 1000, "h": 1000, "page": 1, "unified": [head, author, body, keywords, korean]}}
+        text, _uids = mabs._collect_abstract(pdata, [0], head, skip_fold="unusedtitle")
+        self.assertEqual(BODY, text)
+        self.assertNotIn("Seondong", text)
+        self.assertNotIn("후속", text)
+
+
 if __name__ == "__main__":
     unittest.main()

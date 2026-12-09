@@ -6,7 +6,6 @@ import os
 import re
 
 import pipeline
-import artifact_store
 from .common import load_audit
 
 
@@ -31,7 +30,7 @@ def rebuild_viewer(doc, out_root, *, use_unified=True):
     """按磁盘现有 merged+unified 重建 1:3 对照查看器(不重跑 unify/adapt, M3 标记保留)。
     src_dirs 口径同 pipeline.main: out 内 API 源=raw 下渠道 _api 目录名, out 外归档源=raw 下渠道目录。"""
     doc_dir = os.path.join(out_root, doc)
-    with io.open(artifact_store.merged_json(doc_dir), encoding="utf-8") as fh:
+    with io.open(os.path.join(doc_dir, "merged.json"), encoding="utf-8") as fh:
         mj = json.load(fh)
     sizes = [(pg["w"], pg["h"]) for pg in mj["page_data"]]
     per_ch = {}
@@ -53,7 +52,7 @@ def rebuild_viewer(doc, out_root, *, use_unified=True):
             per_ch.setdefault(ch, {})[pg["page"] - 1] = out_blks   # merged.json 页号 1 基, 查看器 0 基
     udir = os.path.join(doc_dir, "unified")
     upages = {}
-    if use_unified and artifact_store.compatible(doc_dir):
+    if use_unified and os.path.isdir(udir):
         for f in os.listdir(udir):
             m = re.match(r"page_(\d+)\.json$", f)
             if m:

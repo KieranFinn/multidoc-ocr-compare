@@ -5,7 +5,6 @@ from unittest import mock
 
 import pipeline
 import pipeline_io
-import stages
 import webapp
 
 
@@ -30,39 +29,6 @@ class MultipartStreamingTests(unittest.TestCase):
 
 
 class ChannelCacheCompletenessTests(unittest.TestCase):
-    def test_render_and_acquire_share_one_pdf_hash(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            pdf = Path(tmp, "paper.pdf")
-            pdf.write_bytes(b"pdf")
-            seen = []
-
-            def runner(ctx):
-                seen.append(ctx["source_sha256"])
-                return "ok"
-
-            with mock.patch.object(pipeline, "sha256_file", wraps=pipeline.sha256_file) as digest, \
-                    mock.patch.dict(stages.RUNNERS, {"render": runner, "acquire": runner}, clear=True), \
-                    mock.patch.object(stages, "_check_registry"), \
-                    mock.patch.object(stages, "_sizes", return_value=[]):
-                result = stages.run("paper", ["render", "acquire"], pdf=str(pdf),
-                                    out_root=str(Path(tmp, "out")), log=lambda _line: None)
-            self.assertTrue(result["ok"])
-            digest.assert_called_once_with(str(pdf))
-            self.assertEqual(len(seen), 2)
-            self.assertEqual(seen[0], seen[1])
-            self.assertTrue(seen[0])
-
-    def test_source_hash_mismatch_invalidates_cache_without_legacy_refetch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cached = Path(tmp, "raw", "dots_api")
-            cached.mkdir(parents=True)
-            (cached / "page_0.json").write_text("[]", encoding="utf-8")
-            self.assertEqual(pipeline._cached_channel_dir(tmp, "dots", 1, "hash-a"), str(cached))
-            self.assertEqual((cached / ".source_sha256").read_text(encoding="ascii"), "hash-a")
-            self.assertTrue(pipeline._channel_cache_ready(str(cached), "dots", 1, "hash-a"))
-            self.assertFalse(pipeline._channel_cache_ready(str(cached), "dots", 1, "hash-b"))
-            self.assertIsNone(pipeline._cached_channel_dir(tmp, "dots", 1, "hash-b"))
-
     def test_page_zero_alone_is_not_a_complete_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             cached = Path(tmp, "raw", "dots_api")

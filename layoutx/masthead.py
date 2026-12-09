@@ -6,7 +6,6 @@ import json
 import os
 import re
 
-import artifact_store
 from metapy import issue as grammar
 from metapy.common import STRUCT_TYPES, channel_blocks, channel_lines, read_unified
 from metapy import langid as _langid
@@ -48,10 +47,7 @@ def _source_regions(pdata, pages):
                 and (y3 < .10 * page["h"] or y1 > .90 * page["h"])))
             biblio_zone = p == 0 and grammar._front_biblio_text(text)
             late_biblio = p > 1 and len(_fold(text)) <= 100 and grammar._LATE_MAST.search(text)
-            # 1124-R3: in_ref 页的正文/题录/脚注只记被引刊源; 普通脚注也不是本刊刊头。
-            ref_noise = page.get("in_ref") and u["type"] not in ("Page-header", "Page-footer")
-            note_noise = u["type"] == "Footnote" and not biblio_zone
-            if ref_noise or note_noise or not (first_zone or running_zone or biblio_zone or late_biblio):
+            if not (first_zone or running_zone or biblio_zone or late_biblio):
                 continue
             for line in text.splitlines():
                 if line.strip():
@@ -94,10 +90,6 @@ def _excluded(meta):
         value = (meta.get(field) or {}).get("value")
         if value:
             out.add(_fold(value))
-            # 主副题合并后 running head 仍常只印主标题; 只排除整条题名会把它当刊名。
-            main = re.split(r"\s*[-–—]\s|\s*[:：]\s", value, maxsplit=1)[0].strip()
-            if len(main) >= 8:
-                out.add(_fold(main))
     for author in meta.get("authors") or []:
         if author.get("name"):
             out.add(_fold(author["name"]))
@@ -107,7 +99,7 @@ def _excluded(meta):
 
 def _channel_page_heights(doc_dir):
     """merged.json 页号(1基)→页高, 与 channel_blocks 同口径; 供刊源兜底判相对页边。只读。"""
-    fp = artifact_store.merged_json(doc_dir)
+    fp = os.path.join(doc_dir, "merged.json")
     if not os.path.isfile(fp):
         return {}
     try:
@@ -739,45 +731,25 @@ def extract_masthead(doc, out_root):
 def analyze_masthead(doc_dir, meta):
     """Extract bibliographic fields without updating the source metadata."""
     pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
-    in_ref_pages = {p for p in pages if pdata[p].get("in_ref")}
     source, page_values, last_body = _source_regions(pdata, pages)
     lang = _langid.classify_page(pdata[0])
     excluded = _excluded(meta)
-    result = grammar.extract(source, len(pages), excluded, lang=lang,
-                             in_ref_pages=in_ref_pages)
+    result = grammar.extract(source, len(pages), excluded, lang=lang)
     if result["volume"]["value"] is None:
         header_ids = {u["uid"] for p in pages for u in pdata[p]["unified"]
                       if u["type"] in ("Page-header", "Page-footer")}
         if header_ids:
-            headers = grammar.extract(source, len(pages), excluded, lang=lang,
-                                      header_uids=header_ids, in_ref_pages=in_ref_pages)
+            headers = grammar.extract(source, len(pages), excluded, lang=lang, header_uids=header_ids)
             if headers["volume"]["value"] is not None:
                 result["volume"] = headers["volume"]
     if result["journal"]["value"] is None:
         candidates = {}
-        header_ids = _header_uids(pdata, pages)
         for page, uid, line in source:
-            # 1124-R3: 这个兜底只补结构页眉/页脚里的韩文刊名; 正文句、题录行
-            # 即使被 _jname_from_line 从括号/卷期截出残片, 也不得填空 journal。
-            if uid not in header_ids or page in in_ref_pages:
-                continue
-            if grammar._JOURNAL_SECTION_HEAD.fullmatch(line.strip()) \
-                    or grammar._citation_author_head(line.strip()):
-                continue
-            if len(_fold(line)) > grammar._CH_LINE_MAX:
-                continue   # 正文长句即便被括号截出残片也不做刊名
             if not re.search(r"[가-힣]", line):
                 continue
             got = grammar._jname_from_line(line)
-            if not (got and got[0] and _fold(got[0]) not in excluded):
-                continue
-            # 只有带明确期刊信号/卷期锚的短刊名能从页眉兜底; 正文句被括号截断的
-            # '본 연구에서 ... Bass' 之类残片不得顶替空刊名。
-            if not (grammar._KO_MAST.search(got[0])
-                    or _JOURNAL_NAME_SUFFIX.search(got[0])
-                    or grammar._ENKEY.search(line)):
-                continue
-            candidates.setdefault(got[0], set()).add(page)
+            if got and got[0] and _fold(got[0]) not in excluded:
+                candidates.setdefault(got[0], set()).add(page)
         if candidates:
             winner = max(candidates, key=lambda x: (len(candidates[x]), -min(candidates[x])))
             result["journal"] = {"value": winner, "uid": None,
@@ -855,8 +827,7 @@ def analyze_masthead(doc_dir, meta):
 
     # 统一层缺块时，只补空缺字段；年份不从这个低置信候选集回填。
     if any(result[k]["value"] is None for k in ("journal", "journal_en", "volume", "issue", "pages")):
-        fallback = grammar.extract(_channel_regions(doc_dir), len(pages), excluded, lang=lang,
-                                   in_ref_pages=in_ref_pages)
+        fallback = grammar.extract(_channel_regions(doc_dir), len(pages), excluded, lang=lang)
         for field in ("journal", "journal_en", "volume", "issue", "pages"):
             if result[field]["value"] is None and fallback[field]["value"] is not None:
                 result[field] = {"value": fallback[field]["value"], "uid": None,
@@ -867,11 +838,7 @@ def analyze_masthead(doc_dir, meta):
     if lang in ("ru", "pt", "fr", "en"):
         grammar._apply_latin_running_journal(result, pdata, pages, excluded)
     else:
-        grammar._apply_running_journal(
-            result, full_source, excluded,
-            trusted_uids=grammar._reliable_header_uids(pdata, pages) | _header_uids(pdata, pages),
-            trusted_lines=grammar._trusted_channel_lines(doc_dir, pdata),
-            in_ref_pages=in_ref_pages)
+        grammar._apply_running_journal(result, full_source, excluded)
     grammar._apply_doi_series(result, full_source, printed_source=source)
     grammar._apply_nlm_vi(result, source)   # 2026-12-02 T05: 页眉 NLM 'YYYY;V(I):P-P' 补卷期
     registry_journal = grammar._apply_journal_registry(result, source)
@@ -885,8 +852,6 @@ def analyze_masthead(doc_dir, meta):
         if year:
             result["year"] = {"value": year, "uid": None,
                               "confidence": {"level": "mid", "source": "layoutx_channel_editorial_note"}}
-    # 本篇明确게재확정일 优先于参考文献派生年; 只覆盖弱证据, 24 篇有效编辑记录年不动。
-    grammar._editorial_year_priority(result, pdata, source)
     _resolve_equal_issue_numbers(result, source)
     if result["journal"]["confidence"]["source"] != "doi_registry":
         _correct_printed_journal(result, pdata, pages, meta)

@@ -163,14 +163,61 @@ def _latin_abs_res(pdata, pages):
     return res
 
 
+ROMAN_SURNAMES = frozenset({
+    "kim", "lee", "park", "choi", "jung", "cho", "shin", "yoon", "jang", "lim",
+    "song", "han", "kang", "yoo", "seo", "baek", "nam", "oh", "hwang", "yang",
+    "kwon", "ryu", "bae", "moon", "chung", "sim", "bak", "pang", "smith", "brown",
+    "jones", "williams", "taylor", "davies", "wilson", "evans", "thomas", "roberts",
+    "johnson", "walker", "wright", "robinson", "thompson", "white", "hall", "green",
+    "wood", "harris", "martin", "jackson", "clarke", "clark", "lewis",
+})
+
+
+def _roman_byline_lead(s):
+    value = re.sub(r"\$\s*\^\s*\{[^}]*\}\s*\$", "", s or "")
+    if not value or len(value) > 260 or re.search(u"[가-힣]", value):
+        return False
+    if re.search(r"(?i)\b(?:study|analysis|review|research|model|system|framework|method|"
+                 r"approach|comparison|application|evaluation|strategy|policy|effects?|"
+                 r"development|implementation|optimization|introduction|architecture)\b", value):
+        return False
+    value = re.sub(r"\s*\([^)]*\)", "", value)
+    if "|" in value:
+        value = value.split("|", 1)[0].strip()
+    value = re.sub(r"[*†‡¹²³⁴⁵⁶⁷⁸⁹]+", "", value)
+    value = re.sub(r"\d+\)?\s*$", "", value).strip(" ,·;|)")
+    name = r"[A-Z][A-Za-z.'’\-]*(?:\s+[A-Z][A-Za-z.'’\-]*){0,3}"
+    parts = re.split(r"\s*(?:·|ㆍ|,|;|/|&|\band\b)\s*", value, flags=re.I)
+    if len(parts) == 1:
+        words = value.split()
+        return bool(words) and (words[0].strip(".").casefold() in ROMAN_SURNAMES
+                                or words[-1].strip(".").casefold() in ROMAN_SURNAMES)
+    return all(re.fullmatch(name, part.strip()) for part in parts if part.strip())
+
+
+def _english_affiliation_lead(s):
+    value = (s or "").strip()
+    if not value or len(value) > 260 or re.search(u"[가-힣]|[.!?]$", value):
+        return False
+    if re.match(r"^(?:Department|College|School|Institute|Center|Centre|Research|Faculty|Graduate\s+School)\b", value, re.I):
+        return True
+    return bool("," in value and re.search(
+        r"\b(?:University|College|Institute|School|Academy|Museum|Research|Center|Hospital|Laboratory)\b",
+        value, re.I))
+
+
 def _english_lead_line(s):
     """英文摘要起点前的署名/机构/title-tail 行(无星标署名同样排除)。
 
     只按结构判断: 'Name | Institution' / 'Surname, Given****' / 罗马名尾随星标。
     摘要正文首句不会是这种短署名行; 行内 • 与含 Keywords 的题名不受影响。
     """
-    if not s or len(s) > 120 or re.search(u"[가-힣]", s) or not re.search(r"[A-Za-z]", s):
+    if not s or len(s) > 260 or re.search(u"[가-힣]", s) or not re.search(r"[A-Za-z]", s):
         return False
+    if _english_affiliation_lead(s):
+        return True
+    if _roman_byline_lead(s):
+        return True
     if "|" in s:
         segs = [x.strip() for x in s.split("|") if x.strip()]
         # 'Name | Institution | This study …' 是署名前缀+正文, 交回原剥前缀逻辑。
@@ -178,13 +225,7 @@ def _english_lead_line(s):
             return False
         head = segs[0]
         return bool(re.match(r"^[A-Z][A-Za-z .,'\-]*$", head)) and len(head) <= 40
-    if re.match(r"^[A-Z][A-Za-z\-']{1,30}\s*\d*\)?\s*\*{1,4}$", s):
-        return True
-    # 尾页题名下的署名行可带脚注序号('Yunseong Chun60)*')。
-    if re.match(r"^[A-Z][A-Za-z\-']{1,30}(?:\s+[A-Z][A-Za-z\-']{1,30}){0,2}\s*\d*\)?\*{1,4}$", s):
-        return True
-    # 'Surname, Given*' 形式的罗马署名同样不是摘要正文。
-    if re.match(r"^[A-Z][A-Za-z\-']{1,30},\s*[A-Z][A-Za-z.\-']{1,30}\s*\*{1,4}$", s):
+    if re.match(r"^[A-Z][A-Za-z\-']{1,30}\s*\*{1,4}$", s):
         return True
     if re.match(r"^[A-Z][A-Za-z\-']+,\s*[A-Z]", s) and re.search(r"\([^)]{4,120}\)\s*[,.]?$", s):
         return True
@@ -198,7 +239,7 @@ def _english_lead_line(s):
     return False
 
 
-def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
+def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None, *, korean=False):
     """从头块之下收集摘要正文(跨页续接, 遇 Keywords 行/新节头/文献区 即止)。
     跨栏块按行取: 若块首在头上方, 只取 ABSTRACT_START 之后的行(13625974 作者行同块形态)。
     skip_fold: 折叠全等的节头视为英文题名的尾页复写(1892171/1632041 形态), 整块跳过不截停。
@@ -228,6 +269,7 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
     boundary0 = _page_col_boundary(pdata[start_p])
     head_col = _col_of_b(head_u, boundary0, pdata[start_p]["w"])
     stripped0 = False
+    skip_key = re.sub(r"[^a-z0-9가-힣]+", "", (skip_fold or "").lower())
     for p in range(start_p, min(len(pages), start_p + max_pages)):
         j = pdata[p]
         boundary = boundary0 if p == start_p else _page_col_boundary(j)
@@ -250,7 +292,8 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
                 # 跨页续块整块是已收正文的重复尾段（OCR 把上页末句又印/读一次）时跳过。
                 # 比较时忽略连字符/标点，避免 post-conventional 与 postconventional 漏判。
                 def _dup_key(s):
-                    return re.sub(r"[^0-9a-z]+", "", (s or "").lower())
+                    pattern = r"[^0-9a-z가-힣]+" if korean else r"[^0-9a-z]+"
+                    return re.sub(pattern, "", (s or "").lower())
                 block_text = _dup_key(u.get("main_text") or "")
                 if block_text and block_text in _dup_key(" ".join(out_lines)):
                     continue
@@ -283,9 +326,22 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
                 take = list(lines)
             stop = False
             for ln in take:
-                s = ln.strip()
+                s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", ln).strip()
+                if re.match(r"^(?:\d+(?:\.\d+)*[.)]?|[IVXⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+[.)])\s+[^\n]*[가-힣]", s, re.I) \
+                        or re.match(r"^[*•·\s]*(?:논문접수|접수일|심사완료|게재확정)", s):
+                    stop = True
+                    break
                 if not s:
                     continue
+                if out_lines and len(s) >= 60:
+                    ratio = _hangul_ratio(s)
+                    if (not korean and ratio >= .6) or (korean and ratio <= .1):
+                        stop = True
+                        break
+                if not out_lines:
+                    inline_start = re.search(r"\b(?:This|The)\s+(?:study|paper|article|research)\b", s, re.I)
+                    if inline_start and _roman_byline_lead(s[:inline_start.start()]):
+                        s = s[inline_start.start():]
                 if not out_lines and _english_lead_line(s):
                     continue   # 题名尾段/署名/机构行不属于摘要正文
                 if not stripped0 and "|" in s:
@@ -316,7 +372,9 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None):
                 if skip_fold and (fold_s == skip_fold
                                  or (len(fold_s) >= 15 and (skip_fold.startswith(fold_s)
                                                             or skip_fold.endswith(fold_s)))
-                                 or (len(fold_s) >= 15 and _gdice(fold_s, skip_fold) >= 0.9)):
+                                 or (len(fold_s) >= 15 and _gdice(fold_s, skip_fold) >= 0.9)
+                                 or (len(fold_s) >= 15 and skip_key.endswith(
+                                     re.sub(r"[^a-z0-9가-힣]+", "", fold_s.lower())))):
                     continue   # 块内题名复写/断行残段(含渠道读法大小写差)
                 if re.match(r"^-\s*[A-Z][A-Za-z .\-']{3,40}\s*-$", s):
                     continue   # 尾页罗马拼音作者行(如 '- Yoo Jae Choon -')
@@ -701,15 +759,27 @@ def abstract_doc(doc, out_root):
                                 stop = True
                             break
                         for ln in (u["main_text"] or "").split("\n"):
-                            s = ln.strip()
+                            s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", ln).strip()
                             if not s:
                                 continue
                             if is_abs_boundary(s):
                                 stop = True
                                 break
+                            if started and len(s) >= 60 and _hangul_ratio(s) >= 0.6:
+                                stop = True
+                                break
                             if not started:
+                                if re.search(r"\b(?:no potential conflicts? of interest|no funding source relevant|all the work was done by the author)\b", s, re.I):
+                                    continue
+                                inline_start = re.search(r"\b(?:This|The)\s+(?:study|paper|article|research)\b", s, re.I)
+                                if inline_start and _roman_byline_lead(s[:inline_start.start()]):
+                                    s = s[inline_start.start():]
+                                if _roman_byline_lead(s):
+                                    continue
                                 if _hangul_ratio(s) > 0.2 or len(_fold(s)) < 25:
                                     continue     # 跳过英文作者行/短行
+                                if ten_fold and _fold(s) and ten_fold.endswith(_fold(s)):
+                                    continue
                                 if _fold(s) == _fold((hb["main_text"] or "").strip()):
                                     continue
                                 started = True

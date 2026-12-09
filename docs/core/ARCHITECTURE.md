@@ -39,7 +39,7 @@ python -m unittest discover -s tests
 python -m unittest -v tests.artifact_checks
 ```
 
-`artifact_checks` 使用本机历史产物，应与纯单元测试分开报告。实验候选使用独立输出目录，不直接覆盖正式数据。
+`artifact_checks` 使用本机历史产物，应与纯单元测试分开报告。异常收敛实验同时使用独立代码副本和独立候选输出目录，不直接修改正式代码工作树，也不覆盖正式数据；代码同步与指定文档发布必须显式发生。
 
 ## 详细参考
 

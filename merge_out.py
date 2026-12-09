@@ -6,7 +6,6 @@ r"""out\ 全渠道分页合并器(按文档产出): 复用 pipeline 适配器(15
 """
 import os, re, io, json, argparse, shutil, datetime
 import pipeline
-import artifact_store
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CH = ("mineru", "dots", "paddle")
@@ -64,8 +63,10 @@ def merge_doc(doc, doc_dir, sizes=None, in_memory=None):
                 ch_src[ch] = src
             if md_text is not None:
                 ch_md[ch] = md_text
-    staged = artifact_store.StagedArtifact(doc_dir, "merged")
-    merged_dir = staged.path
+    merged_dir = os.path.join(doc_dir, "merged")
+    if os.path.isdir(merged_dir):
+        shutil.rmtree(merged_dir)
+    os.makedirs(merged_dir, exist_ok=True)
     pipeline.mark_crosspage_merge(ch_data, sizes)  # 跨页并入标记(跨渠道证据版, 需全渠道在场)
     pipeline.backfill_empty_blocks(ch_data, CH)  # 空块借其他渠道同区域文本回填, 记 text_from
     page_index = []
@@ -110,12 +111,11 @@ def merge_doc(doc, doc_dir, sizes=None, in_memory=None):
                                **({"text_from": b["text_from"]} if b.get("text_from") else {}),
                                **({"xmerge": True} if b.get("xmerge") else {})}
                               for b in page_index[p] if b["ch"] == ch] for ch in ch_data}})
-    io.open(os.path.join(merged_dir, "merged.json"), "w", encoding="utf-8").write(
+    io.open(os.path.join(doc_dir, "merged.json"), "w", encoding="utf-8").write(
         json.dumps(payload, ensure_ascii=False))
     stale_md = os.path.join(doc_dir, "merged.md")
     if os.path.isfile(stale_md):
         os.remove(stale_md)
-    staged.commit(range(n), {"blocks": sum(len(x) for x in page_index)})
     return {"doc": doc, "pages": n, "blocks": sum(len(x) for x in page_index)}
 
 

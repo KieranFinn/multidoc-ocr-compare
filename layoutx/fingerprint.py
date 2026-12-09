@@ -36,7 +36,8 @@ def clean(s):
 
 
 def is_abstract(s):
-    return bool(re.match(r"^\s*(?:\*\*)?(?:요약|국문\s*요약|초록|abstract|summary)\b", clean(s), re.I))
+    return bool(re.match(r"^\s*(?:\*\*)?(?:논문\s*요약|요약|국문\s*요약|초록|abstract|summary)\b",
+                         clean(s), re.I))
 
 
 def is_keywords(s):
@@ -55,6 +56,10 @@ def listed_byline(text):
 def title_candidate(p):
     w, h = p["w"], p["h"]
     cand = []
+    # 题名区之后的「논문요약/Abstract」头下方正文不是题名。
+    abstract_heads = [u["box"][3] for u in p["unified"]
+                      if u.get("type") == "Section-header"
+                      and is_abstract(u.get("main_text"))]
     for order, u in enumerate(p["unified"]):
         text = clean(u.get("main_text"))
         x1, y1, x2, y2 = u["box"]
@@ -62,10 +67,18 @@ def title_candidate(p):
             continue
         if is_abstract(text) or is_keywords(text) or listed_byline(text) or re.match(r"^(?:ISSN|DOI|https?://|www\.)", text, re.I):
             continue
+        if (u.get("type") == "Text"
+                and any(y0 <= y1 <= y0 + .18 * h for y0 in abstract_heads)):
+            continue
         if len(text) > (1200 if u.get("type") == "Section-header" else 400) or ("@" in text and u.get("type") != "Section-header"):
             continue
         score = (3 if u.get("type") == "Section-header" else 0)
         score += 4 if len(re.findall(r"[가-힣]", text)) >= 4 else 0
+        # 纯英文题名行(常见尾部 LaTeX 脚注标记)不应输给下方长摘要正文。
+        if (u.get("type") == "Section-header" and len(text) <= 180
+                and not re.search(r"[가-힣]", text)
+                and len(re.findall(r"[A-Za-z]{2,}", text)) >= 3):
+            score += 4
         score += 1.5 if .1 * w < x1 and x2 < .94 * w else 0
         short_heading = (u.get("type") == "Section-header" and len(text) >= 5
                          and y2 - y1 >= .023 * h)

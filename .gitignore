@@ -27,11 +27,11 @@ layout_adaptation_signals.json
 gui_notes.json
 # 实验区(workspaces/<name>/): 各自带 uploads/out/备注, 与正式区同性质, 不入库
 workspaces/
+# ODPS 差异报告(odps.build_report 生成在仓库根, 单份 ~50MB 且含文档内容; 快捷方式同理)
+KCI_layoutx_vs_ODPS*.html
+*.lnk
 # 跨进程名额(crossproc): 并发跑时占位用, 进程崩了会留残留, 不该入库
 .locks/
-
-# ODPS 差异报告(odps.build_report --output 生成在仓库根, 单份 ~50MB 且含文档内容)
-KCI_layoutx_vs_ODPS*.html
 
 # 编辑器/系统
 .vscode/
