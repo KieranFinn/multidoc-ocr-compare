@@ -1,6 +1,7 @@
 import argparse
 import base64
 from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from pathlib import Path
 import gzip
 import html
@@ -13,7 +14,9 @@ import unicodedata as ud
 _PIPE = Path(__file__).resolve().parents[1]
 if str(_PIPE) not in sys.path:
     sys.path.insert(0, str(_PIPE))
+from metapy.cspan import _split_top_level  # noqa: E402
 from metapy.journals import journal_alias  # noqa: E402
+from odps.typography import render_work_titles  # noqa: E402
 
 DEFAULT_ROOTS = {
     "main": Path(__file__).resolve().parents[1],
@@ -40,6 +43,9 @@ FIELDS = [
     ("references", "参考文献", "references[].raw", "references_raw"),
 ]
 TEXT_FIELDS = frozenset(key for key, *_ in FIELDS[:4])
+NUMERIC_FIELDS = {"year", "volume", "issue", "pages", "page_count"}
+KEYWORD_FIELDS = {"keywords", "keywords_en"}
+AUTHOR_FIELDS = {"authors", "authors_en"}
 LOCAL_COMPARED = {
     "title", "title_en", "abstract", "abstract_en", "journal", "journal_en",
     "authors", "affiliations", "keywords", "keywords_en", "year", "volume", "issue", "pages",
@@ -55,7 +61,8 @@ ODPS_JOIN = {"article_kci_id", "来源工作区", "对应文件名ID"}
 STATES = {"same": "完全一致", "empty": "双方为空", "format": "仅格式／顺序差",
           "odps": "仅 ODPS 有", "layout": "仅本地有", "diff": "双方值不同",
           "alias": "同刊异名（有注册证据）"}
-SHAPES = {"contained": "包含／疑似截断", "text": "文字不同", "list": "条目不同",
+SHAPES = {"title_author_tail": "疑似混入作者署名", "title_near": "高相似待核（≥90%）",
+          "contained": "包含／疑似截断", "text": "文字不同", "list": "条目不同",
           "number": "数值或范围不同"}
 LANGUAGE_FLAGS = {
     "fallback": "本地韩文摘要沿用英文",
@@ -100,7 +107,8 @@ def display(value):
 
 
 def normalization(value, punctuation=True):
-    value = ud.normalize("NFKC", MARKUP.sub("", html.unescape(value))).casefold().translate(CONTROL)
+    value = render_work_titles(MARKUP.sub("", html.unescape(value)))
+    value = ud.normalize("NFKC", value).casefold().translate(CONTROL)
     return "".join(char for char in value if not char.isspace() and (not punctuation or char not in PUNCT))
 
 
@@ -593,6 +601,61 @@ def list_key(value, field):
     return normalization(value)
 
 
+TYPOGRAPHIC_VARIANTS = str.maketrans("・･⸱―‒", "···--")
+LATIN_TITLE_APOSTROPHE = re.compile(r"(?<=[A-Za-z])\x60(?=[A-Za-z])")
+# U+6DF8 and U+6E05 are documented CJK variants (RFC 3743, language variant tables).
+ENGLISH_TITLE_HAN_VARIANTS = str.maketrans({"淸": "清"})
+TITLE_REVIEW_SIMILARITY = 0.90
+MARKDOWN_EMPHASIS = re.compile(r"(?<![\w*])(\*{1,2})(?![\s*])([^*\r\n]+?)(?<!\s)\1(?![\w*])")
+TITLE_NOTE = re.compile(
+    r"(?:(?<=[가-힣]{2})|(?<=[^\W\d_]{3}))\s*[*†‡]{1,3}"
+    r"(?=\s*(?:$|[：:–—―（(])|\s+-\s+)"
+)
+AUTHOR_NOTE = re.compile(r"\s*[*†‡]+$")
+
+
+def comparison_key(field, value):
+    """Return a field-specific comparison value without changing the displayed value."""
+    if isinstance(value, list):
+        items = [list_key(item, field) for item in value]
+        if field == "affiliations" or field in KEYWORD_FIELDS:
+            return set(items)
+        if field in AUTHOR_FIELDS:
+            return Counter(items)
+        return items
+    if field in NUMERIC_FIELDS:
+        return numeric(value, field)
+    return normalization(value)
+
+
+def normalize_typography(field, value):
+    if field == "title_en":
+        value = LATIN_TITLE_APOSTROPHE.sub("'", value).translate(ENGLISH_TITLE_HAN_VARIANTS)
+    if field in TEXT_FIELDS:
+        value = MARKDOWN_EMPHASIS.sub(r"\2", value)
+    if field in ("title", "title_en"):
+        value = TITLE_NOTE.sub("", value)
+    if field in AUTHOR_FIELDS:
+        name = AUTHOR_NOTE.sub("", value)
+        if latin_person_name(name) or re.fullmatch(r"[가-힣]{2,5}", re.sub(r"\s+", "", name)):
+            value = name
+    return value.translate(TYPOGRAPHIC_VARIANTS)
+
+
+def typographic_key(field, value):
+    """Compare additional layout variants while retaining list item boundaries."""
+    if not isinstance(value, list):
+        return comparison_key(field, normalize_typography(field, value))
+    if field in KEYWORD_FIELDS:
+        # Decode entities before looking for separators, and retain semicolons inside terms.
+        value = [
+            part for item in value
+            for part, _, _ in _split_top_level(ud.normalize("NFKC", html.unescape(item)))
+            if part.strip()
+        ]
+    return comparison_key(field, [normalize_typography(field, item) for item in value])
+
+
 def language_flags(field, left, right, meta):
     if field not in TEXT_FIELDS:
         return []
@@ -616,13 +679,56 @@ def language_flags(field, left, right, meta):
     return flags
 
 
-def compare(field, local, odps, meta, odps_year=None):
+def title_author_suffix(title, other_key, names):
+    """Look for a whole known byline after an otherwise matching English title."""
+    if len(other_key) < 6:
+        return ""
+    for name in names:
+        if not latin_person_name(name):
+            continue
+        word_count = len(name.split())
+        parts = title.rsplit(None, word_count)
+        if len(parts) != word_count + 1:
+            continue
+        tail = " ".join(parts[1:])
+        if (typographic_key("title_en", parts[0]) == other_key
+                and typographic_key("authors_en", tail) == typographic_key("authors_en", name)):
+            return tail
+    return ""
+
+
+def english_title_review(left, right, left_key, right_key, contained, author_names):
+    author = title_author_suffix(left, right_key, author_names)
+    side = "local"
+    if not author:
+        author = title_author_suffix(right, left_key, author_names)
+        side = "odps"
+    score = SequenceMatcher(None, left_key, right_key, autojunk=False).ratio()
+    if not author and score < TITLE_REVIEW_SIMILARITY:
+        return "", None
+
+    # Use original character positions so the report can show what each side actually says.
+    edits = [
+        [start, end, other_start, other_end]
+        for op, start, end, other_start, other_end
+        in SequenceMatcher(None, left, right, autojunk=False).get_opcodes()
+        if op != "equal"
+    ]
+    detail = dict(kind="title_review", similarity=score, contained=contained, edits=edits)
+    if author:
+        detail.update(author=author, side=side)
+        return "title_author_tail", detail
+    return "title_near", detail
+
+
+def compare(field, local, odps, meta, odps_year=None, *, odps_authors_en=()):
     shape = ""
     alias_row = None
-    lv = "\n".join(local) if isinstance(local, list) else display(local)
-    ov = "\n".join(odps) if isinstance(odps, list) else display(odps)
+    raw_local = "\n".join(local) if isinstance(local, list) else display(local)
+    raw_odps = "\n".join(odps) if isinstance(odps, list) else display(odps)
+    lv, ov = render_work_titles(raw_local), render_work_titles(raw_odps)
     flags = language_flags(field, lv, ov, meta)
-    pairs = None
+    ref_detail = None
     if field == "references":
         local_entries = getattr(local, "entries", None)
         odps_entries = getattr(odps, "entries", None)
@@ -631,28 +737,24 @@ def compare(field, local, odps, meta, odps_year=None):
         if odps_entries is None:
             odps_entries = [odps_reference(value) for value in odps] if isinstance(odps, list) else []
         pairs = match_references(local_entries, odps_entries)
+        ref_detail = reference_detail(local, odps, pairs)
     if not lv and not ov:
         status = "empty"
     elif not lv:
         status = "odps"
     elif not ov:
         status = "layout"
-    elif local == odps or (not isinstance(local, list) and not isinstance(odps, list) and lv == ov):
+    elif local == odps or (not isinstance(local, list) and not isinstance(odps, list) and raw_local == raw_odps):
         status = "same"
     elif field == "references":
-        summary = reference_detail(local, odps, pairs)["summary"]
-        aligned = summary["matched"] == len(local) == len(odps)
+        aligned = ref_detail["summary"]["matched"] == len(local) == len(odps)
         status, shape = ("format", "") if aligned else ("diff", "list")
     elif isinstance(local, list) and isinstance(odps, list):
-        left = [list_key(x, field) for x in local]
-        right = [list_key(x, field) for x in odps]
-        if field in ("affiliations", "keywords", "keywords_en"):
-            left, right = set(left), set(right)
-        elif field in ("authors", "authors_en"):
-            left, right = Counter(left), Counter(right)
+        left, right = comparison_key(field, local), comparison_key(field, odps)
         status, shape = ("format", "") if left == right else ("diff", "list")
-    elif field in ("year", "volume", "issue", "pages", "page_count"):
-        status, shape = ("format", "") if numeric(lv, field) == numeric(ov, field) else ("diff", "number")
+    elif field in NUMERIC_FIELDS:
+        left, right = comparison_key(field, lv), comparison_key(field, ov)
+        status, shape = ("format", "") if left == right else ("diff", "number")
     elif field == "journal" and (journal_repeat_is_format(lv, ov) or journal_dot_is_format(lv, ov)):
         status = "format"
     elif field == "journal" and (alias_row := journal_alias(
@@ -661,7 +763,7 @@ def compare(field, local, odps, meta, odps_year=None):
         # JX-03: 注册证据齐全的同刊异名单列; 原值不改, 形态仍记 text。
         status, shape = "alias", "text"
     else:
-        a, b = normalization(lv), normalization(ov)
+        a, b = comparison_key(field, lv), comparison_key(field, ov)
         if a and a == b:
             status = "format"
         else:
@@ -671,10 +773,22 @@ def compare(field, local, odps, meta, odps_year=None):
                 min_chars = 30 if field.startswith("abstract") else 6
                 if len(short) >= min_chars and len(short) / len(long) >= .35 and short in long:
                     shape = "contained"
+    if status == "diff" and field != "references":
+        left, right = (local, odps) if isinstance(local, list) and isinstance(odps, list) else (lv, ov)
+        a, b = typographic_key(field, left), typographic_key(field, right)
+        if a and a == b:
+            status, shape = "format", ""
+        elif field == "title_en":
+            local_names = (english_author_name(row) for row in as_list(meta.get("authors"))
+                           if isinstance(row, dict))
+            author_names = dict.fromkeys([*odps_authors_en, *local_names])
+            review_shape, review = english_title_review(lv, ov, a, b, shape == "contained", author_names)
+            if review is not None:
+                return [status, review_shape, flags, lv, ov, None, review]
     if field == "references":
         # Count real entries, not wrapped lines in a bibliography.
         sizes = [len(local), len(odps)]
-        return [status, shape, flags, lv, ov, sizes, reference_detail(local, odps, pairs)]
+        return [status, shape, flags, lv, ov, sizes, ref_detail]
     if alias_row is not None:
         detail = dict(kind="alias", main=alias_row["main"], tail=alias_row["tail"],
                       kci=alias_row["kci"], issn=alias_row.get("issn", ""),
@@ -794,7 +908,8 @@ def build(book, output, roots, main_map):
             row = lookup[art]
             local_data, odps_data = local_fields(meta), odps_fields(row)
             matches = [compare(field, local_data[field], odps_data[field], meta,
-                               odps_year=odps_data["year"] if field == "journal" else None)
+                               odps_year=odps_data["year"] if field == "journal" else None,
+                               odps_authors_en=odps_data["authors_en"])
                        for field, *_ in FIELDS]
             records.append([ws, doc, art, title or display(row["a_title"]), basis, generated, matches,
                             [display(local_data["title_en"]), display(odps_data["title_en"]),

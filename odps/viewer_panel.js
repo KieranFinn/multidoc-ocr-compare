@@ -38,6 +38,8 @@
       .value h3 { margin: 0 0 5px; color: #334155; font-size: 12px; }
       pre { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere;
         line-height: 1.55; max-height: 17rem; overflow: auto; }
+      ol { margin: 0; padding-left: 2em; max-height: 17rem; overflow: auto; }
+      li { white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: .3em; }
       .empty { color: #64748b; }
       @media (max-width: 550px) {
         .values { grid-template-columns: minmax(0, 1fr); }
@@ -64,8 +66,19 @@
     return node;
   }
 
-  function valueBox(label, value) {
+  function valueBox(label, value, ordered) {
     const box = element("div", "", "value");
+    if (ordered?.length) {
+      const list = document.createElement("ol");
+      list.tabIndex = 0;
+      for (const [number, raw] of ordered) {
+        const li = element("li", raw);
+        li.value = number;
+        list.append(li);
+      }
+      box.append(element("h3", label), list);
+      return box;
+    }
     const content = element("pre", value || "（空）", value ? "" : "empty");
     if (value && value.length > 350) content.tabIndex = 0;
     box.append(element("h3", label), content);
@@ -89,7 +102,8 @@
     summary.append(element("span", field.status, "status"));
     if (field.shape) summary.append(element("span", field.shape, "shape"));
     const values = element("div", "", "values");
-    values.append(valueBox("本地值", field.local), valueBox("ODPS 值", field.odps));
+    values.append(valueBox("本地值", field.local, field.ordered?.local),
+                  valueBox("ODPS 值", field.odps, field.ordered?.odps));
     row.append(summary, values);
     fields.append(row);
   }

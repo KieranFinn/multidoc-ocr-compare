@@ -21,6 +21,7 @@ r"""unify 归一化层(M1 骨架): 只消费 adapt 产物(out\<doc>\merged\page_
 import os, re, io, json, argparse, datetime, collections
 import pipeline
 from pipeline import _iou, _gdice, _cin, _fold_sym
+from pipeline_io import _similarity_text
 import regress
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -84,9 +85,9 @@ def _main_key(t, typ):
 def _dice_dir(small, big):
     """方向包含相似度: 较短文本的 bigram 在较长文本(全文)中的命中率。
     1:N 包含匹配的文本判据(_gdice 只取前 80 字, 子块落在大块中后段时归零, 故需此方向版)。
-    比较口径同 _gdice: 符号折叠(不改原文) + 去空白。"""
-    small = re.sub(r"\s+", "", _fold_sym(small))
-    big = re.sub(r"\s+", "", _fold_sym(big))[:2000]
+    比较口径同 _gdice。"""
+    small = _similarity_text(small)
+    big = _similarity_text(big)[:2000]
     if len(small) < 2 or len(big) < 2:
         return 0.0
     B = set(big[i:i + 2] for i in range(len(big) - 1))
@@ -279,24 +280,35 @@ def make_unified(g, pno, W, H, in_ref, uid, h_line=None):
         # 即按渠道原顺序, 确定性。
         ch_cat[c] = collections.Counter(cats).most_common(1)[0][0]
     type_c = collections.Counter(ch_cat[c] for c in present).most_common(1)[0][0]
-    # 成员文本(同渠道多单元换行拼接)与主读法:
-    # 存在 >=0.95 互证对时在该对内取空格质量更好者(离群读法不可能当选); 否则全体候选中取空格质量最好者(留档)
+    # 先选相似度最高的非空文本对，再在该对中按文本质量选主读法。
+    # 前缀相同仍可能在段落后半部有 OCR 误读，前缀平分时再比较整块。
     texts = {c: "\n".join((u["text"] or "").strip() for u in g[c] if (u["text"] or "").strip())
              for c in present}
     filled = {c: t for c, t in texts.items() if t.strip()}
     fc = list(filled)
-    pair_best, pair = 0.0, None
+    pair_best, candidates = 0.0, []
     for x in range(len(fc)):
         for y in range(x + 1, len(fc)):
-            d0 = _gdice(filled[fc[x]], filled[fc[y]])
-            if d0 > pair_best:
-                pair_best, pair = d0, (fc[x], fc[y])
-    if pair and pair_best >= DICE_HIGH:
-        # 对内排序: 脚注块行首带号优先, 再比空格质量(见 _main_key)。两家已互证同一段话,
-        # 差别只在"谁多读了行首编号"这种结构信息上, 不该由 CH 顺序(平手)决定。
-        main_c = min(pair, key=lambda c: _main_key(filled[c], type_c))
-    else:
-        main_c = min(filled, key=lambda c: _space_quality(filled[c])) if filled else None
+            a, b = fc[x], fc[y]
+            score = 1.0 if filled[a] == filled[b] else _gdice(filled[a], filled[b])
+            if score > pair_best:
+                pair_best, candidates = score, []
+            if score == pair_best:
+                candidates.append((a, b))
+    pair = candidates[0] if candidates else None
+    if len(candidates) > 1:
+        def full_score(channels):
+            left, right = (filled[channel] for channel in channels)
+            return 1.0 if left == right else _gdice(left, right, limit=None)
+
+        pair = max(candidates, key=full_score)
+    main_c = next(iter(filled), None)
+    if pair:
+        if pair_best >= DICE_HIGH:
+            # 两路强互证时，带行首编号的脚注优先。
+            main_c = min(pair, key=lambda c: _main_key(filled[c], type_c))
+        else:
+            main_c = min(pair, key=lambda c: _space_quality(filled[c]))
     main_t = filled.get(main_c, "")
     readings = []
     for c in present:
@@ -308,7 +320,7 @@ def make_unified(g, pno, W, H, in_ref, uid, h_line=None):
             flags.append("FFFD")
         if any(u.get("xmerge") for u in g[c]):
             flags.append("跨页并入")
-        d = round(_gdice(t, main_t), 3) if (t.strip() and main_t.strip()) else (1.0 if not filled else 0.0)
+        d = 1.0 if t == main_t else round(_gdice(t, main_t), 3)
         if t.strip() and d < DICE_MID:
             flags.append("离群读法(dice=%.2f)" % d)
         readings.append({"ch": c, "text": t, "dice": d, "flags": flags})
@@ -348,7 +360,9 @@ def make_unified(g, pno, W, H, in_ref, uid, h_line=None):
                 rd_c["flags"].append("疑似重复识读(块间dice=%.2f%s)" % (dmax, ",已去重" if removed else ""))
         if fixed != (rd_c["text"] or ""):
             rd_c["text_fixed"] = fixed
-    best = max((r["dice"] for r in readings), default=1.0)
+    # 块级置信只使用跨渠道分数。主读法与自身的比较只用于展示。
+    best = pair_best if filled else 1.0
+    agreement = "最高互证 %s/%s Dice=%.3f" % (*pair, pair_best) if pair else "互证渠道不足"
     trunc = regress.check_entry(main_t, box, H) if (in_ref and main_t.strip()) else []
     # 异粒度(同渠道多单元 / 覆盖关系)与可切分性
     counts = {c: len(g[c]) for c in present}
@@ -382,9 +396,9 @@ def make_unified(g, pno, W, H, in_ref, uid, h_line=None):
         detail = "成员含跨页并入标记(xmerge)"
     elif filled and best < DICE_HIGH:
         kind = "read"
-        detail = "最佳 dice=%.2f(<%.2f)" % (best, DICE_HIGH)
+        detail = agreement
     else:
-        kind, detail = "none", "三家一致" if len(present) == 3 else ""
+        kind, detail = "none", agreement if filled else "各渠道文本均为空"
     # 置信(机械规则按拍板口径: 对象级看最佳dice=双路印证; 政策: 宁送勿漏 -> 非 high 即 review)
     type_ok = len(set(ch_cat.values())) == 1
     reason = []
@@ -393,7 +407,7 @@ def make_unified(g, pno, W, H, in_ref, uid, h_line=None):
     if not type_ok:
         reason.append("类型分歧")
     if best < DICE_HIGH and filled:
-        reason.append("dice=%.2f<%0.2f" % (best, DICE_HIGH))
+        reason.append(agreement)
     for f in ("T2", "T4"):
         if f in trunc:
             reason.append("%s命中" % f)
@@ -423,7 +437,7 @@ def make_unified(g, pno, W, H, in_ref, uid, h_line=None):
         level = "low"
     else:
         level = "mid"
-    basis = "3/3在场·类型一致·最佳dice=%.2f·无T命中" % best if level == "high" else "; ".join(reason) or "采信留档"
+    basis = "3/3在场·类型一致·%s" % (agreement if filled else "各渠道文本均为空") if level == "high" else "; ".join(reason) or "采信留档"
     members = {c: [{k: u[k] for k in ("cat", "box", "text", "parts", "cap", "img") if k in u} for u in g[c]]
                for c in present}
     return {"uid": uid, "page": pno, "box": box, "type": type_c,

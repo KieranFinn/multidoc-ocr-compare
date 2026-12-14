@@ -141,6 +141,9 @@ color:var(--blue);font:10px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-
 .viewer-link:hover{border-color:var(--blue);background:var(--surface3)}
 .ws-tag{display:inline-block;margin-left:6px;color:var(--muted);font-size:10px;white-space:nowrap}
 .cell-value,.full{white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+.reference-values{list-style:none;padding:0}
+.reference-values li{display:grid;grid-template-columns:3em minmax(0,1fr);gap:.45em}
+.reference-ordinal{text-align:right;font-variant-numeric:tabular-nums}
 .blank,.remarks{color:var(--muted);font-size:11px}
 .remarks p{margin:0}
 .remarks .detail-link{margin-top:2px}
@@ -394,9 +397,28 @@ function optionChips(options, labels, counts, set, mode) {
     return n;
   });
 }
-function cell(value, cls) {
+function referenceValue(value, detail, side, count, cls) {
+  if (!value) return null;
+  const entries = (detail?.entries || []).filter(item => item.side === side);
+  const texts = entries.map(item => item.raw);
+  const lines = texts.length && texts.join("\n") === value ? texts : value.split("\n");
+  if (lines !== texts && (lines.length !== count || lines.some(line => !line.trim()))) return null;
+  const list = el("ol", undefined, cls + " reference-values");
+  list.setAttribute("role", "list");
+  lines.forEach((raw, i) => {
+    const number = i + 1;
+    const prefix = /^[ \t]*(?:\[\s*(\d+)\s*\]|(\d+)[.)．、])[ \t]+/.exec(raw);
+    const text = prefix && Number(prefix[1] ?? prefix[2]) === number ? raw.slice(prefix[0].length) : raw;
+    const item = el("li");
+    item.append(el("span", "#" + number, "reference-ordinal"), el("span", text));
+    list.append(item);
+  });
+  return list;
+}
+function cell(value, cls, list) {
   const n = el("td", undefined, cls);
-  if (value) n.append(el("p", value, "cell-value"));
+  if (list) n.append(list);
+  else if (value) n.append(el("p", value, "cell-value"));
   else n.append(el("span", "（空）", "blank"));
   return n;
 }
@@ -447,8 +469,11 @@ function resultRow(entry, n) {
   type.append(el("span", (isGap ? data.gapStates : data.states)[cat], "pill " + colors[cat]));
   const lv = isGap ? (cat === "missing_layout" ? "" : entry.gap[4]) : entry.left;
   const ov = isGap ? (cat === "missing_layout" ? entry.gap[4] : "") : entry.right;
+  const references = !isGap && fieldKeys[entry.i] === "references";
+  const numbered = (value, side, index) => references
+    ? referenceValue(value, entry.detail, side, entry.sizes?.[index], "cell-value") : null;
   tr.append(el("td", fmt(n), "num"), docCell, el("td", art || "—", "art"), type,
-            cell(lv, "lv"), cell(ov, "ov"), notes);
+            cell(lv, "lv", numbered(lv, "本地", 0)), cell(ov, "ov", numbered(ov, "ODPS", 1)), notes);
   return tr;
 }
 function resultTable(entries, from) {
@@ -583,7 +608,8 @@ function showDetail(i) {
   const cols=el("div",undefined,"dialog-columns");
   for(const [name,label,value,count] of [["本地",data.fields[field].local,lv,sizes?.[0]],["ODPS",data.fields[field].odps,ov,sizes?.[1]]]){
     const side=el("section");
-    side.append(el("h3",name+(count===undefined?"":" · "+fmt(count)+" 条")),el("code",label),el("pre",value||"（空）","full"));
+    const list = field === "references" && referenceValue(value, r[6][i][6], name, count, "full");
+    side.append(el("h3",name+(count===undefined?"":" · "+fmt(count)+" 条")),el("code",label),list || el("pre",value||"（空）","full"));
     cols.append(side);
   }
   const extra=[];
@@ -610,12 +636,12 @@ function showDetail(i) {
     body.append(el("p","按 DOI、作者+年份+题名等确定性证据一对一对齐；序号、类型和斜线著录不影响匹配。证据不足只标「无法判定」，不标一致。","blank"));
     const table=el("table",undefined,"ref-table");
     const head=el("tr");
-    for(const label of ["侧别","序号","状态","证据","备注","对应条目","原文"])head.append(el("th",label));
+    for(const label of ["侧别","顺序号","状态","证据","备注","对应条目","原文"])head.append(el("th",label));
     const thead=el("thead"),tbody=el("tbody");
     thead.append(head);
     for(const item of ref.entries){
       const tr=el("tr");
-      for(const value of [item.side,item.no,item.statusLabel,(item.evidence||[]).join("+")||"—",item.note||"—",item.peer?"#" + item.peer:"—"])tr.append(el("td",String(value)));
+      for(const value of [item.side,"#"+item.no,item.statusLabel,(item.evidence||[]).join("+")||"—",item.note||"—",item.peer?"#" + item.peer:"—"])tr.append(el("td",String(value)));
       tr.append(el("td",item.raw,"ref-raw"));
       tbody.append(tr);
     }

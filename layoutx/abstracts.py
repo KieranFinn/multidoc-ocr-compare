@@ -6,6 +6,7 @@ import json
 import os
 import re
 import unicodedata
+from contextlib import closing
 
 from metapy import langid
 from metapy.abs import (ABS_HEAD_EN, ABS_HEAD_KO, ABS_INLINE_KO, ABSTRACT_START,
@@ -27,7 +28,8 @@ def _head(pdata, pages, pattern):
             if u.get("cross_page", {}).get("role") or u["type"] not in ("Text", "Section-header"):
                 continue
             for line in (u.get("main_text") or "").splitlines():
-                if pattern.match(line.strip()):
+                stripped = line.strip()
+                if pattern.match(stripped) or pattern.match(re.sub(r"^#{1,6}\s+", "", stripped)):
                     return u
     return None
 
@@ -204,6 +206,64 @@ def _is_korean_region_head(u):
     return False
 
 
+def _second_page_korean_abstract(pdata, title):
+    """Read the Korean summary on an English cover's following front-matter page."""
+    if not title or 1 not in pdata:
+        return None
+    title_value = title.get("value") or ""
+    if not re.search(r"[가-힣]", title_value):
+        return None
+    page = pdata[1]
+    title_u = next((u for u in page["unified"] if u["uid"] == title.get("uid")), None)
+    if title_u is None:
+        title_key = re.sub(r"[^가-힣0-9A-Za-z]+", "", title_value).casefold()
+        title_u = next((u for u in page["unified"] if u["type"] == "Section-header"
+                        and title_key and title_key == re.sub(
+                            r"[^가-힣0-9A-Za-z]+", "", u.get("main_text") or "").casefold().rstrip("*")), None)
+    if title_u is None:
+        return None
+    following = [u for u in sorted(page["unified"], key=lambda x: (x["box"][1], x["box"][0]))
+                 if u["box"][1] >= title_u["box"][3] - 2
+                 and not u.get("cross_page", {}).get("role")
+                 and u["type"] not in ("Page-header", "Page-footer", "Page-number", "Footnote")]
+    head = next((u for u in following if _is_korean_region_head(u)), None)
+    if head is not None:
+        text, uids = _collect_abstract(pdata, [0, 1], head, max_pages=1)
+        text, uids = _extend_keyword_bounded_front_abstract(pdata, head, text, uids)
+        if len(re.findall(r"[가-힣]", text)) >= 40 and _hangul_ratio(text) >= .45:
+            return {"value": text, "page": 2, "box": head["box"],
+                    "confidence": {"level": "high", "source": "layoutx_second_page_korean",
+                                   "uid_head": head["uid"], "body_uids": uids}}
+    parts, uids = [], []
+    saw_keywords = False
+    for u in following:
+        if u["type"] not in ("Text", "Section-header"):
+            continue
+        lines = []
+        for line in (u.get("main_text") or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if is_abs_boundary(line):
+                saw_keywords = True
+                break
+            if re.match(r"^(?:[ⅠⅡⅢⅣⅤ]+|I{1,3}|\d{1,2})[.)]\s+", line):
+                break
+            lines.append(line)
+        text = "\n".join(lines)
+        if len(re.findall(r"[가-힣]", text)) >= 60 and _hangul_ratio(text) >= .45:
+            parts.append(text)
+            uids.append(u["uid"])
+        if saw_keywords:
+            break
+    text = "\n".join(parts).strip()
+    if saw_keywords and len(re.findall(r"[가-힣]", text)) >= 100:
+        return {"value": text, "page": 2, "box": title_u["box"],
+                "confidence": {"level": "mid", "source": "layoutx_second_page_korean_bounded",
+                               "uid_head": title_u["uid"], "body_uids": uids}}
+    return None
+
+
 def _limit_english_region(pdata, pages, head):
     """返回(英摘收集用 pdata/pages, 边界 uid); 无显式韩文头时原样传参。"""
     start_p = head["page"] - 1
@@ -305,7 +365,8 @@ def _isolate_opposite_column(pdata, pages, head):
     gap = 20.0
     opposite = []
     for u in page["unified"]:
-        if u is head or u.get("cross_page", {}).get("role"):
+        # 对栏归属由当前页坐标决定，跨页标记只表示此块还参与续接。
+        if u is head:
             continue
         if u["type"] in ("Page-header", "Page-footer", "Page-number", "Footnote"):
             continue
@@ -1016,7 +1077,8 @@ def _extend_keyword_bounded_front_abstract(pdata, head, text, uids):
     lines = (head.get("main_text") or "").splitlines()
     if not text or not lines or not _ABS_HEAD_KO_MARKED.fullmatch(lines[0].strip()):
         return text, uids
-    page = pdata[0]
+    page_index = head["page"] - 1
+    page = pdata[page_index]
     boundary = _page_col_boundary(page)
     col = _col_of_b(head, boundary, page["w"])
     span = (head["box"][0], head["box"][2])
@@ -1029,7 +1091,8 @@ def _extend_keyword_bounded_front_abstract(pdata, head, text, uids):
         for u in page["unified"])
     if not has_keywords:
         return text, uids
-    longer, extra_uids = _collect_abstract(pdata, [0], head, max_pages=1, korean=True)
+    longer, extra_uids = _collect_abstract(
+        pdata, range(page_index + 1), head, max_pages=1, korean=True)
     if longer.startswith(text + "\n") and len(longer) >= len(text) + 20:
         return longer, extra_uids
     return text, uids
@@ -1161,7 +1224,135 @@ def _trim_printed_english_tail_lead(pdata, abstract, title):
     return abstract
 
 
-def extract_abstracts(doc, out_root):
+_LATEX_COMMAND = re.compile(r"\\[A-Za-z]+")
+_AFFIX_VALUE = re.compile(r"(?=.*[가-힣])[-가-힣'\"(),·/+]+")
+
+
+def _printed_abstract_key(text):
+    quotes = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"', "–": "-", "−": "-"})
+    return "".join(unicodedata.normalize("NFKC", text).translate(quotes).split())
+
+
+def _only_affixes_replace_math(original, alternate):
+    """Each changed passage must trade multiple TeX commands for Hangul affix text."""
+    a = b = 0
+    repaired = False
+    matcher = difflib.SequenceMatcher(None, original, alternate, autojunk=False)
+    for i, j, size in matcher.get_matching_blocks():
+        if 0 < size < 10:
+            continue
+        old, new = original[a:i], alternate[b:j]
+        if old != new:
+            if len(_LATEX_COMMAND.findall(old)) < 2 or not _AFFIX_VALUE.fullmatch(new):
+                return False
+            repaired = True
+        a, b = i + size, j + size
+    return repaired
+
+
+def _repair_printed_english_affixes(pdata, abstract, source_pdf):
+    """Switch an entire selected OCR block only when its PDF crop confirms every character."""
+    value = abstract.get("value") or ""
+    confidence = abstract.get("confidence") or {}
+    body_uids = set(confidence.get("body_uids") or ())
+    if (not source_pdf or not body_uids or len(_LATEX_COMMAND.findall(value)) < 4
+            or not os.path.isfile(source_pdf)):
+        return abstract
+
+    candidates = []
+    for page_index, page in pdata.items():
+        for block in page["unified"]:
+            if (block["uid"] not in body_uids or block["type"] != "Text"
+                    or (block.get("cross_page") or {}).get("role")):
+                continue
+            original = (block.get("main_text") or "").strip()
+            if len(_LATEX_COMMAND.findall(original)) < 4 or value.count(original) != 1:
+                continue
+            original_key = _printed_abstract_key(original)
+            alternatives = []
+            for entry in block.get("readings") or ():
+                alternate = (entry.get("text") or "").strip()
+                if (not alternate or _LATEX_COMMAND.search(alternate)
+                        or not re.search(r"[가-힣]", alternate)):
+                    continue
+                alternate_key = _printed_abstract_key(alternate)
+                if _only_affixes_replace_math(original_key, alternate_key):
+                    alternatives.append((entry.get("ch"), alternate, alternate_key))
+            if alternatives:
+                candidates.append((page_index, page, block, original, alternatives))
+    if not candidates:
+        return abstract
+
+    import pypdfium2 as pdfium
+
+    revised = value
+    evidence = []
+    try:
+        with closing(pdfium.PdfDocument(source_pdf)) as pdf:
+            for index, data, block, original, alternatives in candidates:
+                if index >= len(pdf) or revised.count(original) != 1:
+                    continue
+                with closing(pdf[index]) as page, closing(page.get_textpage()) as text_page:
+                    width, height = page.get_size()
+                    x1, y1, x2, y2 = block["box"]
+                    sx, sy = width / data["w"], height / data["h"]
+                    printed = text_page.get_text_bounded(
+                        left=x1 * sx - 2, right=x2 * sx + 2,
+                        bottom=height - y2 * sy - 2, top=height - y1 * sy + 2)
+                printed_key = _printed_abstract_key(printed)
+                verified = next(((ch, text) for ch, text, key in alternatives if key == printed_key), None)
+                if verified:
+                    channel, text = verified
+                    revised = revised.replace(original, text, 1)
+                    evidence.append({"rule": "pdf_verified_hangul_affix", "page": index + 1,
+                                     "uid": block["uid"], "box": block["box"], "channel": channel})
+    except (OSError, ValueError, pdfium.PdfiumError):
+        return abstract
+
+    if not evidence:
+        return abstract
+    return dict(abstract, value=revised, confidence=dict(confidence, ocr_corrections=evidence))
+
+
+def _english_from_head(pdata, pages, head, meta, tail):
+    title_fold = _title_fold((meta.get("title_en") or {}).get("value")) or _tail_skip_fold(pdata, head, meta)
+    limited, selected_pages, _ = _limit_english_region(pdata, pages, head)
+    limited, head = _shift_head_to_marked_line(limited, head)
+    limited, selected_pages = _isolate_opposite_column(limited, selected_pages, head)
+    text, uids = _collect_abstract(limited, selected_pages, head, skip_fold=title_fold or None)
+    return {"value": text or None, "page": head["page"], "box": head["box"], "from_tail": tail,
+            "confidence": {"level": "high", "source": "layoutx_header",
+                           "uid_head": head["uid"], "body_uids": uids}}
+
+
+def _english_before_tail_head(pdata, head):
+    page = pdata[head["page"] - 1]
+    for u in sorted(page["unified"], key=lambda x: x["box"][1], reverse=True):
+        if u["type"] != "Text" or u.get("cross_page", {}).get("role"):
+            continue
+        if not (head["box"][1] - .3 * page["h"] <= u["box"][3] <= head["box"][1] + 2):
+            continue
+        lines = [line.strip() for line in (u.get("main_text") or "").splitlines() if line.strip()]
+        start = next((i for i, line in enumerate(lines)
+                      if len(line) >= 80 and len(re.findall(r"[A-Za-z]", line)) >= 60
+                      and _hangul_ratio(line) < .2 and not _english_lead_line(line)), None)
+        if start is None:
+            continue
+        text = "\n".join(lines[start:]).strip()
+        if not _wrong_english_language(text):
+            return {"value": text, "page": head["page"], "box": u["box"], "from_tail": True,
+                    "confidence": {"level": "mid", "source": "layoutx_tail_before_head",
+                                   "uid_head": head["uid"], "body_uids": [u["uid"]]}}
+    return None
+
+
+def _wrong_english_language(text):
+    hangul = len(re.findall(r"[가-힣]", text or ""))
+    latin = len(re.findall(r"[A-Za-z]", text or ""))
+    return not latin or (hangul >= 3 and hangul > latin)
+
+
+def extract_abstracts(doc, out_root, *, source_pdf=None):
     doc_dir = os.path.join(out_root, doc)
     pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
     meta_path = os.path.join(doc_dir, "metadata.json")
@@ -1181,7 +1372,8 @@ def extract_abstracts(doc, out_root):
     else:
         result["abstract"] = _inline_korean(pdata) or korean_tail or _unmarked_korean(pdata)
     if not result["abstract"].get("value"):
-        result["abstract"] = korean_tail or _channel_korean(doc_dir) or result["abstract"]
+        result["abstract"] = (korean_tail or _second_page_korean_abstract(pdata, meta.get("title"))
+                              or _channel_korean(doc_dir) or result["abstract"])
     else:
         # 统一块被标 review(渠道异读)、或正文明显断在句中时, 取渠道读法里更完整的版本。
         # 前缀高度一致才认作同一摘要; 渠道尾部的署名/页脚行按句末标点截掉。
@@ -1220,16 +1412,18 @@ def extract_abstracts(doc, out_root):
     if paired_english and paired_english[2]:
         result["abstract_en"] = paired_english[2]
     elif hen is not None:
-        title_fold = (_title_fold((meta.get("title_en") or {}).get("value"))
-                      or _tail_skip_fold(pdata, hen, meta))
-        en_pdata, en_pages, _ = _limit_english_region(pdata, pages, hen)
-        en_pdata, hen = _shift_head_to_marked_line(en_pdata, hen)
-        en_pdata, en_pages = _isolate_opposite_column(en_pdata, en_pages, hen)
-        text, uids = _collect_abstract(en_pdata, en_pages, hen, skip_fold=title_fold or None)
-        result["abstract_en"] = {"value": text or None, "page": hen["page"], "box": hen["box"],
-                                   "from_tail": tail,
-                                   "confidence": {"level": "high", "source": "layoutx_header",
-                                                  "uid_head": hen["uid"], "body_uids": uids}}
+        result["abstract_en"] = _english_from_head(pdata, pages, hen, meta, tail)
+        if _wrong_english_language(result["abstract_en"].get("value")):
+            tail_head = _head(pdata, list(reversed(pages[1:])), ABS_HEAD_EN)
+            if tail_head is not None and tail_head["uid"] != hen["uid"]:
+                tail_candidate = _english_from_head(pdata, pages, tail_head, meta, True)
+                tail_text = tail_candidate.get("value") or ""
+                if (len(re.findall(r"[A-Za-z]", tail_text)) < 60 or _wrong_english_language(tail_text)):
+                    tail_candidate = _english_before_tail_head(pdata, tail_head) or tail_candidate
+                    tail_text = tail_candidate.get("value") or ""
+                if len(re.findall(r"[A-Za-z]", tail_text)) >= 60 and not _wrong_english_language(tail_text):
+                    tail_candidate["confidence"]["selection_rule"] = "english_tail_over_korean_front"
+                    result["abstract_en"] = tail_candidate
     else:
         result["abstract_en"] = _english_without_header(
             pdata, pages, (meta.get("title_en") or {}).get("value")) or {
@@ -1242,6 +1436,7 @@ def extract_abstracts(doc, out_root):
                                  or result["abstract_en"])
     result["abstract_en"] = _trim_printed_english_tail_lead(
         pdata, result["abstract_en"], (meta.get("title_en") or {}).get("value"))
+    result["abstract_en"] = _repair_printed_english_affixes(pdata, result["abstract_en"], source_pdf)
     latin_lines = []
     if langid.classify_page(pdata[0]) in ("ru", "pt", "fr"):
         latin = _latin_abs_res(pdata, pages)

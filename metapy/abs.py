@@ -327,7 +327,7 @@ def _collect_abstract(pdata, pages, head_u, max_pages=3, skip_fold=None, *, kore
             stop = False
             for ln in take:
                 s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", ln).strip()
-                if re.match(r"^(?:\d+(?:\.\d+)*[.)]?|[IVXⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+[.)])\s+[^\n]*[가-힣]", s, re.I) \
+                if re.match(r"^(?:\d+(?:\.\d+)*[.)]|[IVXⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]+[.)])\s+[^\n]*[가-힣]", s, re.I) \
                         or re.match(r"^[*•·\s]*(?:논문접수|접수일|심사완료|게재확정)", s):
                     stop = True
                     break

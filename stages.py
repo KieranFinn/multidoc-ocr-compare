@@ -273,6 +273,17 @@ def _st_layoutx(ctx):
     lx_extended.publish_active(doc, out_root, dest, meta)
     import final_output
     final_output.sync_metadata(doc, out_root)
+    # 已存在的 HTML 是正式元数据的派生产物。只跑元数据也须刷新其中的题录，
+    # 复用磁盘上的 OCR 和版面数据。显式选择查看器时由最后的查看器阶段生成。
+    if ("viewer" not in ctx.get("requested_stages", ()) and
+            os.path.isfile(os.path.join(out_root, doc, "viewer_compare.html"))):
+        try:
+            from metapy.llmrep import rebuild_viewer
+
+            rebuild_viewer(doc, out_root)
+            ctx.setdefault("log_details", {})["viewer_refreshed"] = True
+        except (OSError, ValueError, KeyError) as exc:
+            ctx["warn"] = " · ".join(filter(None, (ctx.get("warn"), f"查看器刷新失败：{exc}")))
     return "layoutx → %s/%s/metadata.json" % (
         os.path.relpath(out_root, ws_root).replace(os.sep, "/"), doc)
 
@@ -382,7 +393,8 @@ def run(doc, ids, pdf=None, out_root=None, log=print):
         return {"doc": doc, "results": results, "ok": False, "error": "无可执行阶段: 未选择"}
     pdf = pdf or _find_pdf(doc, out_root)
     ctx = {"doc": doc, "doc_dir": dd, "out_root": out_root, "pdf": pdf,
-           "log": log, "sizes": _sizes(dd) if ARTIFACTS["pages"](dd) else []}
+           "log": log, "sizes": _sizes(dd) if ARTIFACTS["pages"](dd) else [],
+           "requested_stages": todo}
     for pos, sid in enumerate(todo):
         have = {k: bool(f(dd)) for k, f in ARTIFACTS.items()}
         miss = _stage_missing(sid, dd, have, pdf)

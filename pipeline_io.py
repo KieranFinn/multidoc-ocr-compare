@@ -461,10 +461,22 @@ def _fold_sym(s):
     """符号变体折叠: 只用于跨渠道"比较口径", 绝不改原始文本(忠实度评估须用原文, 两条口径物理分离)"""
     return "".join(_SYM_FOLD.get(c, c) for c in (s or ""))
 
-def _gdice(a, b):
-    """跨渠道文本相似度: 符号折叠(比较口径) -> 去空白 -> 字符 bigram dice(抗单字 OCR 差异与空格分歧)。
+# 只消除行内成对的 Markdown 加粗。保留转义、独立星号和单词内部的指数运算符。
+_MARKDOWN_BOLD = re.compile(r"(?<![\w*\\])\*\*(?=\S)([^*\r\n]+?)(?<![\s\\])\*\*(?![\w*])")
+
+
+def _similarity_text(text):
+    text = _fold_sym(text)
+    if "**" in text:
+        text = _MARKDOWN_BOLD.sub(r"\1", text)
+    return re.sub(r"\s+", "", text)
+
+
+def _gdice(a, b, *, limit=80):
+    """跨渠道文本相似度，仅在比较时折叠符号、忽略 Markdown 加粗及空白。
     隐患约定见 REVIEW §9.20: 不含上下标/NFKC; 上下标保留结构待 M2, 避免 x² 与 x2 被抹平。"""
-    a = re.sub(r"\s+", "", _fold_sym(a))[:80]; b = re.sub(r"\s+", "", _fold_sym(b))[:80]
+    a = _similarity_text(a)[:limit]
+    b = _similarity_text(b)[:limit]
     if len(a) < 2 or len(b) < 2: return 0.0
     A = set(a[i:i+2] for i in range(len(a)-1)); B = set(b[i:i+2] for i in range(len(b)-1))
     return 2.0*len(A & B)/(len(A)+len(B))

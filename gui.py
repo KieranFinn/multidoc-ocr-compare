@@ -573,6 +573,13 @@ class Runner(object):
             res = {"ok": False, "results": {}, "error": str(e)[:200]}
         ok = bool(res.get("ok"))
         stage_results = res.get("results") or {}
+        odps_synced = False
+        if stage_results.get(stages.ACTIVE_METADATA_ID, {}).get("ok"):
+            try:
+                from odps.workbench_sync import refresh_document
+                odps_synced = refresh_document(doc, out_root)
+            except Exception as error:
+                self.log("[警告] %s ODPS 同步失败: %s" % (doc, error))
         stage_elapsed = {k: int(v.get("elapsed") or 0) for k, v in stage_results.items()}
         ocr_s = stage_elapsed.get("acquire", 0)
         llm_s = stage_elapsed.get("ner", 0)
@@ -603,9 +610,12 @@ class Runner(object):
                 parts.append("OCR %ds%s" % (ocr_s, count))
         if stages.ACTIVE_METADATA_ID in stage_elapsed and stage_results[stages.ACTIVE_METADATA_ID].get("ok"):
             parts.append("元数据 %ds" % stage_elapsed[stages.ACTIVE_METADATA_ID])
+        if odps_synced:
+            parts.append("ODPS 报告与弹窗已同步")
         if "ner" in stage_results and not stage_results["ner"].get("skipped"):
             parts.append("LLM %ds" % llm_s)
-        if stage_results.get("viewer", {}).get("ok"):
+        if stage_results.get("viewer", {}).get("ok") or (stage_results.get(stages.ACTIVE_METADATA_ID, {})
+                .get("log_details", {}).get("viewer_refreshed")):
             parts.append("对照查看器已更新")
         elif "viewer" not in ids and any(stage_results.get(stage, {}).get("ok")
                                          for stage in (*stages.META_IDS, "ner")):
@@ -908,7 +918,7 @@ class App(tk.Tk):
         # 操作条(对选中文档)
         act = ttk.Frame(mid)
         self.stage_vars = {}
-        defaults = stages.ORDER
+        defaults = set(stages.ORDER) - {"ner"}
         for sid, *_ in stages.STAGES:
             self.stage_vars[sid] = tk.BooleanVar(value=(sid in defaults))
         # 一个键两个热区(2026-11-12 用户定):

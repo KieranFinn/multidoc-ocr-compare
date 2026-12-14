@@ -102,8 +102,15 @@ def reference_region(pdata, pages):
 
 
 ADMIN_RE = re.compile(
-    r"투고일|최초접수일|심사일|심사완료일자|게재확정일|"
-    r"본\s*연구는.*지원에\s*의하여|제\s*\d+\s*저자|교신\s*저자", re.I)
+    r"투고일|최초접수일|논문접수일|심사일|심사\(수정\)일|심사완료일자|게재확정일|"
+    r"본\s*연구는.*지원에\s*의하여|제\s*\d+\s*저자|교신\s*저자|"
+    r"관심분야|저자의\s*소속과\s*직위|정회원|우수회원", re.I)
+_KOREAN_SUBMISSION_DATE = re.compile(
+    r"(?:^|SEP(?:SEP)?|(?<=\s))\s*[■□▣▪*•·\[【(]*\s*(?:논\s*문\s*|최\s*초\s*|수\s*정\s*본\s*|"
+    r"(?:수\s*정\s*)?(?:원|윈|완)\s*고\s*)?"
+    r"(?:접\s*수|투\s*고|심\s*사(?:\s*\(\s*수\s*정\s*\)|\s*완\s*료)?"
+    r"|수\s*정(?:\s*제\s*출)?|[게계]\s*재\s*(?:확\s*정|승\s*인|신\s*청))(?:\s*일\s*자?)?"
+    r"\s*[:：]?\s*(?:19|20)\d{2}\s*[년./-]", re.M)
 ADMIN_DATE_RE = re.compile(
     # 投稿状态标签 + 日期：覆盖 Month, D, YYYY / D Month YYYY / (1st) Month D, YYYY
     # 及 Revised(1st: ..., 2nd: ...) 重复修订状态；标签前需行首/项目符号/空白，
@@ -119,10 +126,20 @@ ABSTRACT_RE = re.compile(r"^(?:This\s+study|The\s+purpose\s+of\s+this\s+study|"
                          r"In\s+this\s+study|Abstract\b|본\s*연구는|본고는)", re.I)
 DISCOURSE_RE = re.compile(
     r"^(?:정리하면|하지만|따라서|이와\s*같은|이러한|트럼프|바이든|백악관의|"
-    r"도서국들을|앞에서|면서|특히|또한)")
+    r"도서국들을|앞에서|면서|특히|또한|첫째|둘째|셋째|넷째|마지막으로)")
 
 # 英文摘要尾边界：摘要头必须独立成行；题名/正文中的 Abstract 不算。
 _EN_ABSTRACT_HEAD_RE = re.compile(r"^Abstract\s*(?:[:：\-–—]\s*)?$", re.I)
+_BRACKETED_ABSTRACT_HEAD = re.compile(r"^[<〈＜\[【]\s*Abstract\s*[>〉＞\]】]\s*[:：]?$", re.I)
+_RUNNING_JOURNAL_LINE = re.compile(r"^[A-Z][A-Za-z &]+Vol\.\d+.*\d+\s*$")
+_AUTHOR_BIO_START = re.compile(
+    r"^\s*[*▪■□]\s*(?:[가-힣]\s*){2,5}(?:은|는)\s+"
+    r".{0,120}(?:학위\s*를\s*취득|재직\s*중|현재\s*.*?(?:교수|박사과정))")
+_AUTHOR_BIO_INLINE = re.compile(
+    r"(?:^|\s)[가-힣]{2,4}\([^)\n]{1,20}\):\s*[^\n]*(?:박사과정|재직\s*중|학위\s*를\s*취득)")
+_AUTHOR_CAREER_LINE = re.compile(
+    r"^[·▪■•-]\s*(?:19|20)\d{2}년\s*[:：]?\s*.*(?:학사|석사|박사|교수|재직|현재)")
+_AUTHOR_AFFILIATION_LINE = re.compile(r"^[가-힣]{2,5}\s*\([^()\d]*(?:대학교|대학원|연구소|연구원)[^()\d]*\)$")
 _EN_ABSTRACT_BODY_RE = re.compile(
     r"^(?:This\s+(?:paper|study|article|research|work)|"
     r"In\s+this\s+(?:paper|study|article|work)|"
@@ -132,9 +149,29 @@ _EN_ABSTRACT_BODY_RE = re.compile(
 _EN_ABSTRACT_TAIL_RE = re.compile(r"^(?:Keywords?|Key\s+words)\b\s*[:：]?\s*", re.I)
 
 
+def _trim_author_tail(entry):
+    lines = (entry.get("text") or "").splitlines()
+    cut = None
+    for i, line in enumerate(lines):
+        if not re.match(r"^\s*[\[【〈<]*\s*(?:정회원|우수회원|관심분야)", line):
+            continue
+        cut = i
+        if i and re.fullmatch(r"[가-힣\s]{2,10}\([A-Za-z][^)]*\)", lines[i - 1].strip()):
+            cut = i - 1
+        break
+    if cut is None:
+        return entry
+    return dict(entry, text="\n".join(lines[:cut]).strip())
+
+
 def is_valid_reference(entry):
     text = (entry.get("text") or "").strip()
-    if not text or ADMIN_RE.search(text) or ADMIN_DATE_RE.search(text) or ABSTRACT_RE.match(text):
+    if (not text or ADMIN_RE.search(text) or _KOREAN_SUBMISSION_DATE.search(text)
+            or _BRACKETED_ABSTRACT_HEAD.fullmatch(text) or _RUNNING_JOURNAL_LINE.fullmatch(text)
+            or _AUTHOR_BIO_START.match(text) or _AUTHOR_BIO_INLINE.search(text) or _AUTHOR_CAREER_LINE.match(text)
+            or _AUTHOR_AFFILIATION_LINE.fullmatch(text)
+            or ADMIN_DATE_RE.search(text) or re.match(r"^\s*(?:Received|Revised|Accepted)\s*[:：]", text, re.I)
+            or ABSTRACT_RE.match(text)):
         return False
     if re.match(r"^(?:Keywords?|Key\s+words)\s*[:：]", text, re.I):
         return False
@@ -190,6 +227,11 @@ def first_page_body_uids(pdata, ref_pages, head):
         if u["type"] not in CONTENT_TYPES:
             continue
         if (u.get("cross_page") or {}).get("role") == "head":
+            continue
+        text = (u.get("main_text") or "").strip()
+        single_reference = (grammar.AY_HEAD.match(text) or re.match(
+            r"^(?:대법원|헌법재판소|[^\n]{1,30}지방법원)\s+(?:18|19|20)\d{2}[.]", text))
+        if _has_reference_density(text) or (grammar._cjk_ref_entry_like(text) and single_reference):
             continue
         bx0, bx1 = u["box"][0], u["box"][2]
         if bx1 <= hx0 + 2:
@@ -251,12 +293,41 @@ def _page_has_reference_header(pdata, p):
 def _page_has_reference_density(pdata, p):
     text = "\n".join((u.get("main_text") or "") for u in pdata[p]["unified"]
                      if u["type"] in CONTENT_TYPES)
+    return _has_reference_density(text)
+
+
+def _has_reference_density(text):
     years = len(re.findall(r"(?:19|20)\d{2}", text))
     numbered = len(re.findall(r"(?m)^\s*(?:\[\d{1,3}\]|\d{1,3}[.)])\s+", text))
     return (len(grammar.AY_HEAD.findall(text)) >= 4 and years >= 4) or (numbered >= 4 and years >= 4)
 
 
-def _en_abstract_tail(pdata, ref_pages):
+def _reference_boundary(page):
+    boundary = grammar._page_col_boundary(page)
+    if boundary is not None:
+        return boundary
+    # A whole bibliography column can be represented by one OCR block. Use the
+    # detached right-column heading and paragraph together with the left citations.
+    width = page["w"]
+    units = [u for u in page["unified"] if u["type"] in CONTENT_TYPES]
+    for head in units:
+        if not _EN_ABSTRACT_HEAD_RE.fullmatch((head.get("main_text") or "").strip()):
+            continue
+        x1, _, x2, bottom = head["box"]
+        centre = (x1 + x2) / 2
+        for body in units:
+            left, top, right, _ = body["box"]
+            if not (.46 * width <= left <= centre <= right and top >= bottom - 2):
+                continue
+            if not _en_abstract_body_line(body.get("main_text") or ""):
+                continue
+            opposite = [u for u in units if u["box"][2] <= left - .02 * width]
+            if _has_reference_density("\n".join(u.get("main_text") or "" for u in opposite)):
+                return (max(u["box"][2] for u in opposite) + left) / 2
+    return None
+
+
+def _en_abstract_tail(pdata, ref_pages, colb=None):
     """英文摘要结束边界；返回 (同栏禁入 {(p,col)}, 跨页禁入 {p})。
 
     同页有参考节头/密集书目时只封住摘要所在栏，书目栏继续；独立摘要页则从
@@ -264,7 +335,8 @@ def _en_abstract_tail(pdata, ref_pages):
     """
     if not ref_pages:
         return set(), set()
-    colb = {p: grammar._page_col_boundary(pdata[p]) for p in sorted(ref_pages)}
+    if colb is None:
+        colb = {p: _reference_boundary(pdata[p]) for p in ref_pages}
     col_excluded, page_excluded = set(), set()
     for p in sorted(ref_pages):
         if p not in pdata:
@@ -374,12 +446,27 @@ def _strip_block_headers(text, folds):
 def _reference_blocks(pdata, ref_pages, head):
     doc_heads = grammar._doc_heads(pdata, sorted(ref_pages))
     first_body = first_page_body_uids(pdata, ref_pages, head)
-    abstract_cols, abstract_pages = _en_abstract_tail(pdata, ref_pages)
-    blocks, colb = [], {}
+    colb = {p: _reference_boundary(pdata[p]) for p in ref_pages}
+    abstract_cols, abstract_pages = _en_abstract_tail(pdata, ref_pages, colb)
+    blocks = []
     for p in sorted(ref_pages):
         if p in abstract_pages:
             continue
         page = pdata[p]
+        # A bracketed abstract heading is a lower bound for the tail, not a
+        # reason to drop bibliography printed above it in the same column.
+        caption_y = {}
+        for unit in page["unified"]:
+            lines = (unit.get("main_text") or "").strip().splitlines()
+            if not lines or not _BRACKETED_ABSTRACT_HEAD.fullmatch(lines[0].strip()):
+                continue
+            col = _reference_column(unit, colb[p])
+            top = unit["box"][1]
+            if any(_reference_column(other, colb[p]) == col and other["box"][1] > top
+                   and any(_is_reference_header(other, line) for line in (other.get("main_text") or "").splitlines())
+                   for other in page["unified"]):
+                continue
+            caption_y[col] = min(top, caption_y.get(col, top))
         for u in page["unified"]:
             if u.get("cross_page", {}).get("role") == "head" or u["type"] not in CONTENT_TYPES:
                 continue
@@ -391,10 +478,8 @@ def _reference_blocks(pdata, ref_pages, head):
                 text = "\n".join(lines[1:]).strip()
                 if not text:
                     continue
-            if p not in colb:
-                colb[p] = grammar._page_col_boundary(page)
             col = _reference_column(u, colb[p])
-            if (p, col) in abstract_cols:
+            if (p, col) in abstract_cols or (col in caption_y and u["box"][1] >= caption_y[col]):
                 continue  # 英文摘要尾区不进书目候选
             if u["uid"] in first_body.get(p, ()):
                 continue
@@ -404,8 +489,24 @@ def _reference_blocks(pdata, ref_pages, head):
                 prev = blocks[-1]
                 if prev["p"] in (p - 1, p) and not grammar._complete(prev["t"]):
                     prev["t"] = prev["t"].rstrip() + " " + carry
+            if text and grammar._is_running(text, doc_heads):
+                lines = text.splitlines()
+                if len(lines) > 1 and _has_reference_density("\n".join(lines[1:])):
+                    text = "\n".join(lines[1:]).strip()
             if not text or grammar._is_running(text, doc_heads):
                 continue
+            if blocks and blocks[-1]["p"] == p - 1:
+                prev = blocks[-1]
+                tail = prev["t"].splitlines()[-1].rstrip()
+                first, _, rest = text.partition("\n")
+                if (re.fullmatch(r"[가-힣]{1,6}\s*[,，]\s*(?:19|20)\d{2}[.。]", first.strip())
+                        and _has_reference_density(rest)
+                        and (grammar.AY_HEAD.match(tail) or grammar.DASH_HEAD.match(tail))
+                        and grammar.QUOTE_TITLE.search(tail) and re.search(r"[가-힣]$", tail)
+                        and prev["u"]["box"][3] >= .8 * pdata[p - 1]["h"]):
+                    # The next bibliography column begins with the end of a Korean publisher name.
+                    prev["t"] = prev["t"].rstrip() + first.strip()
+                    text = rest.strip()
             blocks.append({"p": p, "col": col, "y": u["box"][1], "uid": u["uid"], "u": u, "t": text})
     return blocks
 
@@ -494,7 +595,7 @@ def _dated_entries(blocks, ref_pages):
     for b in blocks:
         if b["p"] not in ref_pages:
             continue
-        for line in b["t"].splitlines():
+        for line_no, line in enumerate(b["t"].splitlines()):
             for text in boundary.split(line):
                 text = text.strip()
                 if len(grammar._fold(text)) < grammar.ENTRY_MIN_LEN \
@@ -530,16 +631,20 @@ def _latin_entries(blocks, ref_pages):
     out = []
     head = re.compile(r"^(?:(?:VAN|VON|DE|DEL|DER|DEN|LA|LE)\s+)?[A-ZÀ-Ý][a-zA-ZÀ-ÿ'\-]{1,24}"
                       r"(?:\s+[A-Z](?:\.-?[A-Z])?)?(?:[.,]{1,2}\s|,\s*[A-ZÀ-Ý][a-zA-ZÀ-ÿ'\-]{1,24}\s+[A-Z]{1,4}[a-z]?)")
+    multi_initial = re.compile(r"^[A-ZÀ-Ý][a-zA-ZÀ-ÿ'\-]{1,24}(?:\s+[A-Z]\.){1,3}\s*,")
     for b in blocks:
         if b["p"] not in ref_pages:
             continue
-        for line in b["t"].splitlines():
+        numbered_block = bool(re.search(r"(?m)^\s*\d{1,3}\s*[.、]\s", b["t"]))
+        for line_no, line in enumerate(b["t"].splitlines()):
             s = line.strip()
-            if len(grammar._fold(s)) < grammar.ENTRY_MIN_LEN or not head.match(s) \
-                    or not re.search(r"(?:19|20)\d{2}|;\s*\d{1,3}\s*[:(]", s):
+            if numbered_block and not re.match(r"^\d{1,3}\s*[.、]\s", s):
+                continue
+            if len(grammar._fold(s)) < grammar.ENTRY_MIN_LEN or not (head.match(s) or multi_initial.match(s)) \
+                    or not re.search(r"(?:17|18|19|20)\d{2}|;\s*\d{1,3}\s*[:(]", s):
                 continue
             out.append({"num": None, "text": s, "page": b["p"] + 1, "col": b["col"],
-                        "box": b["u"]["box"], "uid": b["u"]["uid"],
+                        "box": b["u"]["box"], "uid": b["u"]["uid"], "line_no": line_no,
                         "block_review": b["u"]["review"], "block_level": b["u"]["confidence"]["level"]})
     return out
 
@@ -549,12 +654,46 @@ def _cjk_entries(blocks, ref_pages):
     for b in blocks:
         if b["p"] not in ref_pages:
             continue
-        for line in b["t"].splitlines():
+        for line_no, line in enumerate(b["t"].splitlines()):
             s = line.strip()
-            if grammar._cjk_ref_entry_like(s):
+            standalone_source = bool(re.fullmatch(r"[〈<][^〈〉<>]{2,60}[〉>]", s))
+            if (grammar._cjk_ref_entry_like(s) or standalone_source) and not grammar._BIO_MARK.search(s):
                 out.append({"num": None, "text": s, "page": b["p"] + 1, "col": b["col"],
-                            "box": b["u"]["box"], "uid": b["u"]["uid"],
+                            "box": b["u"]["box"], "uid": b["u"]["uid"], "line_no": line_no,
                             "block_review": b["u"]["review"], "block_level": b["u"]["confidence"]["level"]})
+    return out
+
+
+def _cyrillic_entries(blocks, ref_pages):
+    out = []
+    for b in blocks:
+        if b["p"] not in ref_pages:
+            continue
+        for line_no, line in enumerate(b["t"].splitlines()):
+            text = line.strip()
+            if not re.match(r"^[А-ЯЁ_“\"]", text) or len(grammar._fold(text)) < grammar.ENTRY_MIN_LEN:
+                continue
+            if not re.search(r"(?:18|19|20)\d{2}|pp?\.|№|\b[ДФЛ]\.\s*\d+|\bОп\.\s*\d+|https?://", text, re.I):
+                continue
+            out.append({"num": None, "text": text, "page": b["p"] + 1, "col": b["col"],
+                        "box": b["u"]["box"], "uid": b["u"]["uid"],
+                        "block_review": b["u"]["review"], "block_level": b["u"]["confidence"]["level"]})
+    return out
+
+
+def _numbered_entries(blocks, ref_pages):
+    out = []
+    for b in blocks:
+        if b["p"] not in ref_pages:
+            continue
+        for line_no, line in enumerate(b["t"].splitlines()):
+            text = line.strip()
+            match = re.match(r"^(\d{1,3})\s*[.、]\s+(.+)$", text)
+            if not match or len(grammar._fold(match.group(2))) < grammar.ENTRY_MIN_LEN:
+                continue
+            out.append({"num": int(match.group(1)), "text": text, "page": b["p"] + 1, "col": b["col"],
+                        "box": b["u"]["box"], "uid": b["u"]["uid"],
+                        "block_review": b["u"]["review"], "block_level": b["u"]["confidence"]["level"]})
     return out
 
 
@@ -592,15 +731,131 @@ def _entry_key(entry):
     return "".join(c for c in text if c.isalnum())
 
 
-def _dedup_entries(entries):
-    out, seen = [], set()
+def _split_independent_entries(entries):
+    out = []
     for entry in entries:
+        lines = [line.strip() for line in (entry.get("text") or "").splitlines() if line.strip()]
+        starts = []
+        for i, line in enumerate(lines):
+            numbered = re.match(r"^(?:\[\d{1,3}\]|\d{1,3}[.、]\s)", line)
+            url_source = (re.match(r"^[«≪《〈<]", line)
+                          and not re.match(r"^[〈<]\s*(?:https?://|www\.|doi\s*[:/])", line, re.I)
+                          and re.search(r"https?://|doi\s*[:/]", line, re.I))
+            if numbered or grammar.AY_HEAD.match(line) or grammar.DASH_HEAD.match(line) or url_source:
+                starts.append(i)
+        if len(lines) < 2 or not starts or (len(starts) == 1 and starts[0] == 0):
+            out.append(entry)
+            continue
+        cuts = starts + [len(lines)]
+        if starts[0] > 0:
+            cuts = [0] + cuts
+        for left, right in zip(cuts, cuts[1:]):
+            if left == right:
+                continue
+            text = "\n".join(lines[left:right]).strip()
+            if text:
+                out.append(dict(entry, text=text, split_independent=True))
+    return out
+
+
+def _merge_numbered_continuations(entries):
+    numbered = [entry for entry in entries if entry.get("num") is not None]
+    consumed, replacements = set(), {}
+    for i, fragment in enumerate(entries):
+        if fragment.get("num") is not None or not fragment.get("fallback"):
+            continue
+        if fragment.get("line_no") != 0:
+            continue
+        successors = [entry for entry in numbered
+                      if entry.get("page") == fragment.get("page")
+                      and entry.get("uid") == fragment.get("uid")]
+        if not successors:
+            continue
+        successor = min(successors, key=lambda entry: entry["num"])
+        previous = [entry for entry in numbered if entry.get("num") == successor["num"] - 1]
+        if len(previous) != 1:
+            continue
+        previous = previous[0]
+        head_lines = [line for line in previous["text"].splitlines()
+                      if not _RUNNING_JOURNAL_LINE.fullmatch(line.strip())]
+        head = "\n".join(head_lines).strip()
+        if re.search(r"[.!?。][\"”’)\]]*$", head) or grammar.AY_HEAD.match(fragment["text"]) \
+                or re.match(r"^(?:\[\d{1,3}\]|\d{1,3}[.、]\s)", fragment["text"]):
+            continue
+        combined = head.rstrip() + " " + fragment["text"].strip()
+        replacements[id(previous)] = dict(previous, text=combined,
+                                          continuation_merged={"page": fragment.get("page"),
+                                                               "uid": fragment.get("uid"),
+                                                               "next_num": successor["num"]})
+        consumed.add(i)
+    return [replacements.get(id(entry), entry) for i, entry in enumerate(entries) if i not in consumed]
+
+
+def _dedup_entries(entries):
+    # A newspaper/site label can be a separate source even when OCR joined it
+    # to the preceding citation. Keep that citation when removing the repeated tail.
+    source_label = re.compile(r"[〈<][^〈〉<>]{2,60}[〉>]")
+    standalone = {(entry.get("page"), _entry_key(entry)) for entry in entries
+                  if source_label.fullmatch(entry["text"].strip())}
+    out, seen, numbered = [], set(), {}
+    for entry in entries:
+        lines = entry["text"].strip().splitlines()
+        while (len(lines) > 1 and source_label.fullmatch(lines[-1].strip())
+               and (entry.get("page"), _entry_key({"text": lines[-1]})) in standalone):
+            lines.pop()
+        if len(lines) != len(entry["text"].strip().splitlines()):
+            entry = dict(entry, text="\n".join(lines))
         key = _entry_key(entry)
         if not key or key in seen:
             continue
+        match = re.match(r"^\s*(?:\[(\d+)\]|(\d{1,3})[.、]\s)", entry["text"])
+        number = entry.get("num") or (int(match[1] or match[2]) if match else None)
+        if number is not None:
+            group = (entry.get("page"), entry.get("uid"), number)
+            base = _channel_cmp_key(entry)
+            prior = numbered.get(group, [])
+            duplicate = next(((index, previous) for index, previous in prior
+                              if base.startswith(previous) or previous.startswith(base)), None)
+            if duplicate:
+                index, previous = duplicate
+                if len(base) > len(previous):
+                    out[index] = entry
+                    prior[prior.index(duplicate)] = (index, base)
+                seen.add(key)
+                continue
+            numbered.setdefault(group, []).append((len(out), base))
         seen.add(key)
         out.append(entry)
-    return out
+    # Drop an unnumbered reading only when it duplicates the complete text
+    # of a numbered citation at the same OCR source occurrence.
+    numbered_text = {(page, uid, base) for (page, uid, _), matches in numbered.items() for _, base in matches}
+    primary_lines, complete_by_origin = set(), collections.defaultdict(list)
+    for entry in out:
+        if entry.get("fallback"):
+            continue
+        page, uid = entry.get("page"), entry.get("uid")
+        if page is not None and uid:
+            complete_by_origin[(page, uid)].append(_entry_key(entry))
+        lines = entry["text"].splitlines()
+        if uid and len(lines) > 1:
+            primary_lines.update((page, uid, _entry_key({"text": line}))
+                                 for i, line in enumerate(lines) if i == 0 or not grammar.AY_HEAD.match(line))
+    return [entry for entry in out if _keep_reference_reading(entry, numbered_text, primary_lines, complete_by_origin)]
+
+
+def _keep_reference_reading(entry, numbered_text, primary_lines, complete_by_origin):
+    key = _entry_key(entry)
+    origin = (entry.get("page"), entry.get("uid"), key)
+    if entry.get("fallback"):
+        if origin in primary_lines:
+            return False
+        text, page, uid = entry["text"], entry.get("page"), entry.get("uid")
+        quotes = text.count("“") - text.count("”")
+        if page is not None and uid and quotes and entry.get("num") is None:
+            for complete in complete_by_origin.get((page, uid), ()):
+                if len(complete) > len(key) and (complete.startswith(key) if quotes > 0 else complete.endswith(key)):
+                    return False
+    return entry.get("num") is not None or key != _channel_cmp_key(entry) or origin not in numbered_text
 
 
 _CHANNEL_NUM_RE = re.compile(r"^\s*(?:\[\s*\d{1,3}\s*\]|\d{1,3}\s*[.、)]?\s+)")
@@ -677,22 +932,27 @@ def extract_references(doc, out_root):
             entries.insert(0, first)
             entries = [e for e in entries
                        if _entry_key(e) != _entry_key({"text": tail})]
-    if not entries and ref_pages:
-        entries = _latin_entries(blocks, ref_pages) or _cjk_entries(blocks, ref_pages)
     if ref_pages:
-        dated = _dated_entries(blocks, ref_pages)
         covered = {_entry_key(e) for e in entries}
+        for candidate in (_latin_entries(blocks, ref_pages) + _cjk_entries(blocks, ref_pages)
+                          + _cyrillic_entries(blocks, ref_pages) + _numbered_entries(blocks, ref_pages)):
+            key = _entry_key(candidate)
+            if key and key not in covered:
+                entries.append(dict(candidate, fallback=True))
+                covered.add(key)
+        dated = _dated_entries(blocks, ref_pages)
         for candidate in dated:
             key = _entry_key(candidate)
             if key and key not in covered:
-                entries.append(candidate)
+                entries.append(dict(candidate, fallback=True))
                 covered.add(key)
         head_blocks = _cross_page_reference_heads(pdata, ref_pages)
-        extra = _latin_entries(head_blocks, ref_pages) + _cjk_entries(head_blocks, ref_pages)
+        extra = (_latin_entries(head_blocks, ref_pages) + _cjk_entries(head_blocks, ref_pages)
+                 + _cyrillic_entries(head_blocks, ref_pages) + _numbered_entries(head_blocks, ref_pages))
         for candidate in extra:
             key = _entry_key(candidate)
             if key and key not in covered:
-                entries.append(candidate)
+                entries.append(dict(candidate, fallback=True))
                 covered.add(key)
     streams = list(channel_lines(doc_dir))
     if ref_pages:
@@ -702,9 +962,35 @@ def extract_references(doc, out_root):
                 entries = _merge_channel_entries(entries, candidates)
         if not entries:
             entries = grammar._appendix_table_entries(pdata, ref_pages)
+    entries = _split_independent_entries(entries)
+    entries = _merge_numbered_continuations(entries)
+    entries.sort(key=lambda e: (e["page"], e.get("col", 0), e["box"][1], e["box"][0]))
+    entries = [_trim_author_tail(e) for e in entries]
+    trimmed = []
+    for entry in entries:
+        text = entry["text"]
+        date = _KOREAN_SUBMISSION_DATE.search(text)
+        if date:
+            text = text[:date.start()].rstrip()
+        if text.endswith("SEPSEP"):
+            text = text.removesuffix("SEPSEP").rstrip()
+        bio = _AUTHOR_BIO_INLINE.search(text)
+        if bio:
+            text = text[:bio.start()].rstrip()
+        lines = text.splitlines()
+        stop = next((i for i, line in enumerate(lines) if _AUTHOR_BIO_START.match(line)
+                     or _BRACKETED_ABSTRACT_HEAD.fullmatch(line.strip())), len(lines))
+        if text != entry["text"] or stop != len(lines):
+            entry = dict(entry, text="\n".join(lines[:stop]).strip())
+        trimmed.append(entry)
+    pre_filter_count = sum(bool(e.get("text")) for e in trimmed)
+    entries = [e for e in trimmed if is_valid_reference(e)]
+    filtered_count = pre_filter_count - len(entries)
+    # Invalid combined blocks should never suppress a separately read citation.
     entries = _dedup_entries(entries)
-    pre_filter_count = len(entries)
-    entries = [e for e in entries if is_valid_reference(e)]
+    numbered = sum(e.get("num") is not None for e in entries)
+    if numbered >= 3 and numbered >= .8 * len(entries):
+        entries.sort(key=lambda e: (e.get("num") is None, e.get("num") or 0))
     refs, audits = _field_entries(entries, style, doc_dir, pdata) if entries else ([], [])
 
     meta = _read_meta(doc_dir)
@@ -724,7 +1010,7 @@ def extract_references(doc, out_root):
     _write_meta(doc_dir, meta)
     validation = {"entry_count": len(refs), "region_pages": sorted(p + 1 for p in ref_pages),
                   "candidate_blocks": len(blocks), "candidate_entries": len(entries),
-                  "non_reference_filtered": pre_filter_count - len(entries)}
+                  "non_reference_filtered": filtered_count}
     audit = load_audit(doc_dir)
     audit.update({"references": audits, "layout_reference_region": validation,
                   "ref_yield_guard": grammar._yield_guard(pdata, pages, ref_pages, len(refs)),

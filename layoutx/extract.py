@@ -5,12 +5,15 @@ import json
 import os
 import re
 import sys
+import unicodedata
+from contextlib import closing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = os.path.dirname(HERE)
 sys.path.insert(0, PIPE)
 from workspaces import layout_mirror
-from layoutx.abstracts import _quoted_korean_tail_abstract, paired_tail_english_region
+from layoutx.abstracts import (_is_korean_region_head, _quoted_korean_tail_abstract,
+                               paired_tail_english_region)
 from metapy import front, langid
 from fingerprint import clean, is_abstract, is_keywords, listed_byline, load, margin, title_candidate
 import profile as layout_profile
@@ -2085,16 +2088,20 @@ def keyword_continuation_from_merged(pages, pi, ch, content):
     return ""
 
 
-def _channel_keyword_candidates(doc, english=False):
-    """列出各渠道的关键词候选（保留渠道名），供完整性与异读投票共用。"""
+def _keyword_pages(doc):
     folder = os.path.join(ROOT, doc, "merged")
     if not os.path.isdir(folder):
         return []
+    return [load(os.path.join(folder, name))
+            for name in sorted((x for x in os.listdir(folder) if re.fullmatch(r"page_\d+\.json", x)),
+                               key=lambda x: int(x[5:-5]))]
+
+
+def _channel_keyword_candidates(doc, english=False, *, pages=None, located=False):
+    """列出各渠道的关键词候选；同页互证和 PDF 回查需要来源框。"""
+    pages = _keyword_pages(doc) if pages is None else pages
     label = keyword_label(english)
     candidates = []
-    pages = [load(os.path.join(folder, name))
-             for name in sorted((x for x in os.listdir(folder) if re.fullmatch(r"page_\d+\.json", x)),
-                                key=lambda x: int(x[5:-5]))]
     for pi, p in enumerate(pages):
         channels = p.get("channels") or {}
         for ch in ("dots", "paddle", "mineru"):
@@ -2112,19 +2119,20 @@ def _channel_keyword_candidates(doc, english=False):
                         if re.search(r"[,，;；]", line):
                             vals = clean_keyword_values(re.split(r"[;；,，]", line))
                             if vals:
-                                candidates.append((vals, ch))
+                                candidates.append((vals, ch, pi, b.get("box")))
                             continue
                     if i + 1 < len(lines) and re.match(label_only, lines[i + 1], re.I) and re.search(r"[,，;；]", line):
                         vals = clean_keyword_values(re.split(r"[;；,，]", line))
                         if vals:
-                            candidates.append((vals, ch))
+                            candidates.append((vals, ch, pi, b.get("box")))
                         continue
-                    embedded = re.search(r"주제어", line) if not english else None
-                    if embedded and re.search(r"[,，]", line[:embedded.start()]):
-                        content = line[:embedded.start()].rstrip(" ,가")
+                    # OCR 有时把标签排在词表后；只接受行末独立标签，排除正文里的 주제어로 等。
+                    trailing_label = re.search(r"\s+주제어\s*[:：]?$", line) if not english else None
+                    if trailing_label and re.search(r"[,，]", line[:trailing_label.start()]):
+                        content = line[:trailing_label.start()].rstrip(" ,，;；")
                         vals = clean_keyword_values(split_keyword_content(content))
                         if vals:
-                            candidates.append((vals, ch))
+                            candidates.append((vals, ch, pi, b.get("box")))
                         continue
                     m = re.match(label + r"\s*[:：]?\s*(.*)$", line, re.I)
                     if m:
@@ -2137,19 +2145,117 @@ def _channel_keyword_candidates(doc, english=False):
                         vals = [clean(x).strip(" .") for x in split_keyword_content(content)]
                         vals = clean_keyword_values(vals)
                         if vals:
-                            candidates.append((vals, ch))
-    return candidates
+                            candidates.append((vals, ch, pi, b.get("box")))
+    return candidates if located else [(values, ch) for values, ch, _, _ in candidates]
+
+
+def _keyword_key(values):
+    return tuple(fold(value).lower() for value in values)
+
+
+def _keyword_region_values(text, label, *, allow_unlabelled=False):
+    lines = [line.strip() for line in (text or "").replace("**", "").splitlines() if line.strip()]
+    for i, line in enumerate(lines):
+        match = re.match(label + r"\s*[:：]?\s*(.*)$", line, re.I)
+        if match:
+            content = keyword_content(lines, i, match, label)
+            return clean_keyword_values([clean(value).strip(" .") for value in split_keyword_content(content)])
+    if allow_unlabelled and len(lines) == 1 and re.search(r"[,，;；]", lines[0]):
+        return clean_keyword_values([clean(value).strip(" .") for value in split_keyword_content(lines[0])])
+    return []
+
+
+def _keyword_row_votes(candidate, pages, label):
+    values, source, page, box = candidate
+    if not box or len(values) < 3:
+        return 0
+    x1, y1, x2, y2 = box
+    width, height = x2 - x1, y2 - y1
+    if width <= 0 or height <= 0:
+        return 0
+    key = _keyword_key(values)
+    votes = 0
+    for channel, blocks in pages[page]["channels"].items():
+        if channel == source:
+            continue
+        matches = []
+        for block in blocks or []:
+            if not block.get("box"):
+                continue
+            left, top, right, bottom = block["box"]
+            # Keep evidence on the same line and in the same column as the labelled list.
+            if (not .5 * height <= bottom - top <= 2 * height
+                    or min(y2, bottom) - max(y1, top) < .65 * min(height, bottom - top)
+                    or min(x2, right) - max(x1, left) < .75 * min(width, right - left)):
+                continue
+            other = _keyword_region_values(block.get("text"), label, allow_unlabelled=True)
+            if len(other) == len(values):
+                hits = sum(a == b for a, b in zip(key, _keyword_key(other)))
+                if 3 * hits >= 2 * len(key):
+                    matches.append(hits)
+        votes += max(matches, default=0)
+    return votes
+
+
+def _printed_keyword_key(doc, finalists, pages, label):
+    """Resolve a tie only when the text inside a labelled PDF crop matches a full candidate."""
+    filename = os.path.join(os.path.dirname(ROOT), "uploads", doc + ".pdf")
+    if not os.path.isfile(filename):
+        return None
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        return None
+    keys = {_keyword_key(values) for values, _, _, _ in finalists}
+    verified = set()
+    seen = set()
+    try:
+        with closing(pdfium.PdfDocument(filename)) as pdf:
+            for _, _, pno, box in finalists:
+                if not box or pno >= len(pdf) or not (pages[pno].get("w") and pages[pno].get("h")):
+                    continue
+                region = (pno, tuple(box))
+                if region in seen:
+                    continue
+                seen.add(region)
+                with closing(pdf[pno]) as page, closing(page.get_textpage()) as text_page:
+                    width, height = page.get_size()
+                    sx, sy = width / pages[pno]["w"], height / pages[pno]["h"]
+                    x1, y1, x2, y2 = box
+                    value = text_page.get_text_bounded(left=x1 * sx - 2, right=x2 * sx + 2,
+                                                       bottom=height - y2 * sy - 2, top=height - y1 * sy + 2)
+                key = _keyword_key(_keyword_region_values(value, label))
+                if key in keys:
+                    verified.add(key)
+    except (OSError, ValueError, pdfium.PdfiumError):
+        return None
+    return next(iter(verified)) if len(verified) == 1 else None
 
 
 def channel_keywords(doc, english=False):
-    candidates = _channel_keyword_candidates(doc, english)
+    pages = _keyword_pages(doc)
+    candidates = _channel_keyword_candidates(doc, english, pages=pages, located=True)
+    if not candidates:
+        return []
+    frequencies = collections.Counter(key for values, _, _, _ in candidates for key in _keyword_key(values))
+
     def candidate_score(v):
         bad = sum(bool(len(x) > 45 or re.search(r"본고|본\s*연구|하였다|다\.|살았다$|수행한\s*결과|[가-힣][A-Za-z]+[가-힣]|주\s*제\s*어|키\s*워\s*드", x)) for x in v)
-        vals = [x for v2, _ in candidates for x in v2]
-        votes = sum(sum(fold(x).lower() == fold(y).lower() for y in vals) for x in v)
         # 同样干净时按分隔符完整切分（不能为了票数高而漏掉末尾关键词）。
-        return (-bad, len(v), votes, sum(x.count("-") for x in v), -max([len(x) for x in v] or [0]), -sum(len(x) for x in v))
-    return max((v for v, _ in candidates), key=candidate_score) if candidates else []
+        return -bad, len(v), sum(frequencies[key] for key in _keyword_key(v))
+
+    scores = [candidate_score(values) for values, _, _, _ in candidates]
+    top = max(scores)
+    finalists = [candidate for score, candidate in zip(scores, candidates) if score == top]
+    if len({_keyword_key(c[0]) for c in finalists}) == 1:
+        return min((c[0] for c in finalists), key=lambda values: (max(map(len, values)), sum(map(len, values))))
+
+    label = keyword_label(english)
+    reviewed = max(finalists, key=lambda c: _keyword_row_votes(c, pages, label))
+    printed = _printed_keyword_key(doc, finalists, pages, label)
+    if printed is not None:
+        return next(values for values, _, _, _ in finalists if _keyword_key(values) == printed)
+    return reviewed[0]
 
 
 def _hangul_syllable_plausibility(doc, token):
@@ -3189,6 +3295,114 @@ def tail_byline_evidence(ps, title_en):
         return legacy
     return None
 
+# 只在有印刷英题锚点且两路独立互证的回退中，按上标编号切分连续署名。
+_BYLINE_NUMBER = re.compile(
+    r"<sup\b[^>]*>\s*(?:\*?[1-9][)†*]*\s*){1,3}</sup>"
+    r"|\$\s*\^\s*\{\s*\*?[1-9][)†*]*\s*\}\s*\$"
+    r"|[¹²³⁴⁵⁶⁷⁸⁹]+\)?[†*]*|(?<=[A-Za-z])\s*\*?[1-9]\)[†*]*", re.I)
+_PRINTED_SURNAME_VARIANTS = {"진": {"jin"}}
+
+
+def _printed_name_row(text):
+    """复用署名解析，先剥离独立括注机构和作者序号。"""
+    text = re.sub(r"\(([^()]+)\)", lambda m: " " if (
+        _TAIL_ORG.search(m[1]) or re.search(r"\bUniv\b", m[1], re.I)) else m[0], text)
+    numbered = _BYLINE_NUMBER.sub("·", text)
+    if numbered != text:
+        text = re.sub(r"(?:[·∙•⋅․・,;]\s*){2,}", "·", numbered).strip(" ·,;")
+    names = tail_roman_names(text, allow_caps=True)
+    return names if not any(_tail_bad_roman(name) for name in names) else []
+
+
+def _printed_surname_tokens(name):
+    tokens = re.findall(r"[a-z]+", name.casefold().split(",", 1)[0])
+    return {tokens[0], tokens[-1]} if tokens else set()
+
+
+def _printed_byline_on_page(page, title_key, surnames, korean_names):
+    """只取英题之后的相邻署名行，保留各渠道的原块坐标。"""
+    hits = {}
+    for channel, blocks in (page.get("channels") or {}).items():
+        rows = [(line.strip(), block["box"]) for block in
+                sorted((b for b in blocks if b.get("box") and b.get("cat") in ("Text", "Section-header")),
+                       key=lambda b: (b["box"][1], b["box"][0]))
+                for line in norm_spaces(block.get("text")).splitlines() if line.strip()]
+        keys = [title_fold(line).casefold().strip("#*") for line, _ in rows]
+        for start, key in enumerate(keys):
+            if not key or not title_key.startswith(key):
+                continue
+            for end in range(start, min(len(rows), start + 5)):
+                combined = "".join(keys[start:end + 1])
+                if not title_key.startswith(combined):
+                    break
+                if combined != title_key:
+                    continue
+                names, name_box = [], None
+                title_box = rows[end][1]
+                for line, box in rows[end + 1:end + 10]:
+                    if box[1] - title_box[3] > .16 * page["h"]:
+                        break
+                    if box[2] <= title_box[0] or box[0] >= title_box[2]:
+                        break
+                    compact_korean = re.sub(r"[\s·∙•⋅․・,]+", "", _tail_strip_markup(line))
+                    if not names and compact_korean in korean_names:
+                        continue
+                    parsed = _printed_name_row(line)
+                    if not parsed:
+                        break
+                    names.extend(parsed)
+                    name_box = name_box or box
+                if len(names) == len(surnames) and all(
+                        choices & _printed_surname_tokens(name)
+                        for choices, name in zip(surnames, names)):
+                    norm = tuple(re.sub(r"[^a-z]", "", name.casefold()) for name in names)
+                    if len(set(norm)) == len(names):
+                        hits.setdefault(norm, {})[channel] = (names, name_box)
+                break
+    return hits
+
+
+def fill_printed_english_byline(doc, pages, title_en, authors):
+    """仅补整组空缺，要求两路一致且作者人数、顺序、每个人的姓均可对应。"""
+    if not authors or any(a.get("roman") for a in authors):
+        return
+    title_key = title_fold((title_en or {}).get("value")).casefold()
+    if len(re.findall(r"[a-z]", title_key)) < 15:
+        return
+    korean_names = [fold(a.get("name")) for a in authors]
+    surnames = [_tail_surname_variants(name) or _PRINTED_SURNAME_VARIANTS.get(name[:1])
+                for name in korean_names]
+    if any(not family for family in surnames):
+        return
+    if any(a & b for n, a in enumerate(surnames) for b in surnames[n + 1:]):
+        return  # 仅靠姓和次序无法排除同姓作者换绑。
+    korean_names = {*korean_names, "".join(korean_names)}
+    page_numbers = {p.get("page") for p in pages[-3:]} | {1, (title_en or {}).get("page")}
+    supported = {}
+    for number in sorted(n for n in page_numbers if isinstance(n, int) and n > 0):
+        path = os.path.join(ROOT, doc, "merged", f"page_{number - 1}.json")
+        if not os.path.isfile(path):
+            continue
+        try:
+            page = load(path)
+        except (OSError, ValueError):
+            continue
+        if not page.get("h"):
+            continue
+        for key, sources in _printed_byline_on_page(page, title_key, surnames, korean_names).items():
+            if len(sources) >= 2:
+                supported.setdefault(key, (number, sources))
+    if len(supported) != 1:
+        return
+    number, sources = next(iter(supported.values()))
+    names, box = next(sources[ch] for ch in ("dots", "paddle", "mineru") if ch in sources)
+    for author, name in zip(authors, names):
+        author["roman"] = name
+        author.setdefault("evidence", {})["printed_byline"] = {
+            "page": number, "box": box, "channels": sorted(sources),
+            "source": "printed_english_title", "title": (title_en or {}).get("value")}
+
+
 def bind_tail_roman_byline(doc, ps, title_en, authors, prior_title_en=None,
                            prior_authors_en=None):
     """仅给全部 roman 为空、人数一一对应的作者补写印刷英文名。"""
@@ -3249,6 +3463,139 @@ def bind_tail_roman_byline(doc, ps, title_en, authors, prior_title_en=None,
         return authors
     _fill(authors, names)
     return authors
+
+def _printed_title_key(value):
+    return "".join(char for char in unicodedata.normalize("NFKC", value).casefold() if char.isalnum())
+
+
+def _verified_title_in_pdf(doc, page, unit, choices, anchors):
+    """Use the original front-matter crop to adjudicate conflicting OCR titles."""
+    if not doc or (len(choices) < 2 and not anchors):
+        return None, None
+    filename = os.path.join(os.path.dirname(ROOT), "uploads", doc + ".pdf")
+    if not os.path.isfile(filename):
+        return None, None
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        return None, None
+    try:
+        with closing(pdfium.PdfDocument(filename)) as pdf:
+            with closing(pdf[0]) as printed, closing(printed.get_textpage()) as text:
+                width, height = printed.get_size()
+                sx, sy = width / page["w"], height / page["h"]
+                def read_title(box):
+                    x1, y1, x2, y2 = box
+                    region = text.get_text_bounded(left=x1 * sx - 3, right=x2 * sx + 3,
+                                                   bottom=height - y2 * sy - 3, top=height - y1 * sy + 3)
+                    return clean(" ".join(region.splitlines()))
+
+                source = _printed_title_key(read_title(unit["box"]))
+                matches = [key for key in choices if key in source]
+                if len(matches) == 1:
+                    return matches[0], None
+
+                # A labelled member box excludes the byline that may occupy the
+                # same unified block. Accept one full, nearly identical printed title.
+                crops = {}
+                for reading, box in anchors:
+                    source = read_title(box)
+                    key, candidate = _printed_title_key(source), _printed_title_key(reading)
+                    if (len(re.findall(r"[가-힣]", source)) < 5
+                            or re.search(r"[\ufffd\ue000-\uf8ff]", source)
+                            or abs(len(key) - len(candidate)) > 2
+                            or difflib.SequenceMatcher(None, key, candidate, autojunk=False).ratio() < .92):
+                        continue
+                    crops[key] = source
+                if len(crops) == 1:
+                    key, source = next(iter(crops.items()))
+                    return (key, None) if key in choices else (None, source)
+    except (OSError, ValueError, pdfium.PdfiumError):
+        return None, None
+    return None, None
+
+
+def recover_korean_title(ps, title, title_u, english_title, *, doc=None):
+    """Recover a printed Korean title without replacing the independent English title."""
+    if not title or not english_title or re.search(r"[가-힣]", title):
+        return title, title_u, None
+    if len(ps) > 1:
+        page = ps[1]
+        candidates = []
+        for u in page["unified"]:
+            if u.get("cross_page", {}).get("role") or u["type"] != "Section-header":
+                continue
+            if not (.1 * page["h"] <= u["box"][1] <= .28 * page["h"]):
+                continue
+            lines = [line for line in (u.get("main_text") or "").splitlines() if line.strip()]
+            if len(lines) > 1 and all(re.search(r"[가-힣]", line) for line in lines):
+                text = clean(" ".join(strip_title(line) for line in lines))
+            else:
+                text = strip_title(u.get("main_text"))
+            if len(re.findall(r"[가-힣]", text)) >= 5 and len(fold(text)) >= 8:
+                candidates.append((text, u))
+        if len(candidates) == 1:
+            text, candidate = candidates[0]
+            following = [u for u in page["unified"] if u["box"][1] >= candidate["box"][3] - 2]
+            body_top = next((u["box"][1] for u in following
+                             if u["type"] in ("Text", "Section-header")
+                             and len(re.findall(r"[가-힣]", u.get("main_text") or "")) >= 60), None)
+            keyword_top = next((u["box"][1] for u in following
+                                if is_keywords(u.get("main_text") or "")), None)
+            abstract_top = next((u["box"][1] for u in following if _is_korean_region_head(u)), None)
+            section_top = next((u["box"][1] for u in following
+                                if re.match(r"^(?:[#\s]*)(?:[ⅠⅡⅢⅣⅤ]+|I{1,3})[.)]\s+",
+                                            u.get("main_text") or "")), None)
+            keyword_bounded = body_top is not None and keyword_top is not None and body_top < keyword_top
+            marked_bounded = (abstract_top is not None and body_top is not None
+                              and section_top is not None and abstract_top <= body_top < section_top)
+            if keyword_bounded or marked_bounded:
+                return text, candidate, "second_page_korean_front"
+    if title_u:
+        page = ps[0]
+        for u in page["unified"]:
+            if u.get("cross_page", {}).get("role"):
+                continue
+            same_unit = u["uid"] == title_u["uid"]
+            if not same_unit and not (title_u["box"][3] - 2 <= u["box"][1] <= title_u["box"][3] + .35 * page["h"]):
+                continue
+            printed, text_tails, anchors = [], [], []
+            for channel, blocks in (u.get("members") or {}).items():
+                for b in blocks:
+                    lines = [line for line in (b.get("text") or "").splitlines() if line.strip()]
+                    if b.get("cat") == "Section-header":
+                        text = clean(" ".join(filter(None, map(strip_title, lines))))
+                        if len(re.findall(r"[가-힣]", text)) >= 5 and len(fold(text)) >= 8:
+                            printed.append((text, channel))
+                            box = b.get("box") or b.get("bbox")
+                            if box:
+                                anchors.append((text, box))
+                    elif b.get("cat") == "Text":
+                        text_tails.extend((clean(" ".join(lines[-size:])), channel)
+                                          for size in range(1, min(len(lines), 4) + 1))
+            if printed:
+                choices = {_printed_title_key(text) for text, _ in printed}
+                verified, original = _verified_title_in_pdf(doc, page, u, choices, anchors)
+                if original:
+                    return original, u, "english_then_korean_title_pdf"
+                corroborated = printed + [(text, channel) for text, channel in text_tails
+                                          if _printed_title_key(text) in choices]
+                if verified:
+                    corroborated = [(text, channel) for text, channel in corroborated
+                                    if _printed_title_key(text) == verified]
+                    return vote_title_readings(corroborated)[0], u, "english_then_korean_title_pdf"
+                # A mixed text block may substantiate a title when its final lines
+                # agree with the entire candidate from another OCR channel.
+                groups = collections.defaultdict(dict)
+                for text, channel in corroborated:
+                    readings = groups[_printed_title_key(text)]
+                    if channel not in readings or len(text) > len(readings[channel]):
+                        readings[channel] = text
+                qualifying = max(groups.values(), key=lambda readings: (
+                    len(readings), max(map(len, readings.values()))))
+                return max(qualifying.values(), key=len), u, "english_then_korean_title"
+    return title, title_u, None
+
 
 def extract(fp, clusters):
     key = tuple(fp["cluster_key"])
@@ -3419,15 +3766,19 @@ def extract(fp, clusters):
     abstain_reason = "no_author_evidence" if abstain else None
     affs = extract_affiliations(p0, fp["title"], authors, fp["doc"]) or front._xpage_affils(os.path.dirname(folder))
     affs = merge_author_affiliations(affs, authors)
+    title, recovered_title_u, title_selection_rule = recover_korean_title(
+        ps, title, fp["title"], en, doc=fp["doc"])
     base.update({"layout": {"cluster_id": observed_cluster_id, "observed_cluster_id": observed_cluster_id,
                  "template_id": template["cluster_id"] if matched else None, "template": template,
                  "confidence": 1.0 if matched else .45, "fingerprint": list(key), "title_channel": source,
                  "profile_rules": layout_profile.RULES_VERSION, "signature_rules": signature.RULES_VERSION,
                  "hybrid_rules": hybrid.VERSION, "hybrid_selected": hybrid_selected,
                  "hybrid_attempted": hybrid_attempts},
-                 "title": value(title, fp["title"]), "title_en": value(en, en_u, en_u.get("page", 1) if en_u else 1), "authors": authors,
+                 "title": value(title, recovered_title_u, recovered_title_u.get("page", 1) if recovered_title_u else 1), "title_en": value(en, en_u, en_u.get("page", 1) if en_u else 1), "authors": authors,
                  "affiliations": affs, "keywords": ko_kw, "keywords_en": en_kw,
                  "abstain": abstain, "abstain_reason": abstain_reason})
+    if title_selection_rule:
+        base["title"]["evidence"]["selection_rule"] = title_selection_rule
     if subtitle:
         block = subtitle[1]
         base["title"]["evidence"]["subtitle"] = {
@@ -3445,6 +3796,7 @@ def extract(fp, clusters):
     for a in base["authors"]:
         if not a.get("roman") and fold(a.get("name")) in prior_roman:
             a["roman"] = prior_roman[fold(a.get("name"))]
+    fill_printed_english_byline(fp["doc"], ps, base.get("title_en"), base["authors"])
     # 低置信兜底：新路径完全没产出，且旧值多数项仍有渠道原文支持时保留旧值。
     # 这是画像未覆盖体例的保守回退，不改变任何已有新值，也不引入跨篇状态。
     prior = prior_metadata(fp["doc"])

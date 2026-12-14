@@ -4,9 +4,16 @@
 不读取或改写 OCR 数据；pipeline.py 保留同名 re-export。
 """
 import os, re, io, json, html, hashlib
+from pathlib import Path
 import qc   # 公共判据(正文/机构三源)唯一实现处, 2026-11-17 收敛
-from odps.viewer_panel import viewer_panel_markup
+from odps.viewer_panel import replace_bytes, viewer_panel_markup
+from odps.typography import render_work_titles
 from pipeline_io import _cin, _fold_sym, _gdice, _iou
+
+REFERENCE_STYLE = ('<style id="reference-sequence-style">'
+                   '.refs tr[id^="reference-"]{scroll-margin-top:64px}'
+                   '.refs tr[id^="reference-"]:target{outline:2px solid #d97706;outline-offset:-2px}'
+                   '</style>')
 
 NS = {"Section-header":"sec","Text":"txt","Footnote":"ftn","Picture":"pic","Caption":"cap",
       "Page-header":"hd","Page-footer":"ft","Page-number":"pn","Table":"tbl","Formula":"fm"}
@@ -48,6 +55,7 @@ def texlite(s):
     无公式特征时原样返回。"""
     if not s or not any(ch in s for ch in "$\\_^"):
         return s
+    s = render_work_titles(s)
     s = re.sub(r"\\\((.+?)\\\)", lambda m: _tex_conv(m.group(1)), s)
     s = re.sub(r"\$([^$\n]+?)\$", lambda m: _tex_conv(m.group(1)), s)
     return _tex_conv(s)
@@ -696,6 +704,17 @@ def _mf_dot():
     return '<i class="md"></i>'
 
 
+def _abstract_evidence(field, evidence):
+    confidence = field.get("confidence") or {}
+    if confidence.get("uid_body_start"):
+        return confidence["uid_body_start"]
+    if evidence:
+        body = evidence(field["value"][:140], field.get("page") or 1)
+        if body and (not confidence.get("body_uids") or body in confidence["body_uids"]):
+            return body
+    return confidence.get("uid_head")
+
+
 def _meta_evidence_finder(unified_pages):
     import unicodedata
     blocks = []
@@ -846,11 +865,12 @@ def _meta_cell(meta, pno, audit=None, evidence=None):
             inner = _mf_dot() + "<b>%s</b> " % lab
             if len(v) > 140:
                 inner += ('<details class="mfd"><summary>%s…(全文 %d 字)</summary>'
-                          '<div class="mft">%s</div></details>' % (_texesc(v[:140]), len(v), _texesc(v)))
+                          '<div class="mft">%s</div></details>' % (
+                              _texesc(render_work_titles(v)[:140]), len(v), _texesc(v)))
             else:
                 inner += _texesc(v)
             grp.append(("摘要", _mf_row((f.get("confidence") or {}).get("level", "mid"),
-                                    _uid(v, (f.get("confidence") or {}).get("uid_head"), f.get("page") or 1), inner)))
+                                    _abstract_evidence(f, evidence), inner)))
     # —— 本页文献和脚注引文（footnote_refs） ——
     def _ref_rows(refs_list, au_map, kind):
         trs = []
@@ -900,29 +920,37 @@ def _meta_cell(meta, pno, audit=None, evidence=None):
                  '<col style="width:26%"></colgroup>')
     def _raw_rows(items, kind, cur_page=None):
         rows = []
-        for item in items:
+        for sequence, item in items:
             text = item.get("raw") or (item.get("title") if kind == "ref" else "") or "(无原文)"
             tip = re.sub(r"</?(?:sub|sup|b|i|dive)\b[^>]*>", "", text, flags=re.I)
             lv = (item.get("confidence") or {}).get("level", "low")
             cont = ""
             if cur_page and item.get("page") and item["page"] < cur_page:
                 cont = '<span class="mftag">续上页 p%d</span>' % item["page"]
-            rows.append('<tr class="mf %s" data-u="%s" data-e="%s" title="%s"><td class="cnum">'
+            original = item.get("num")
+            anchor = ''
+            label = esc(str(original)) if original is not None else "-"
+            if sequence is not None:
+                anchor = ' id="reference-%d" tabindex="-1"' % sequence
+                label = str(sequence)
+                if original is not None:
+                    cont += '<span class="mftag">原编号 %s</span>' % esc(str(original))
+            rows.append('<tr class="mf %s"%s data-u="%s" data-e="%s" title="%s"><td class="cnum">'
                         '<i class="md"></i>#%s</td><td colspan="4" class="rawtext">'
                         '<span class="mftag">原文</span>%s%s</td></tr>'
-                        % (lv, html.escape(str(item.get("uid") or ""), quote=True),
+                        % (lv, anchor, html.escape(str(item.get("uid") or ""), quote=True),
                            _evidence_key(kind, item), html.escape(tip[:400], quote=True),
-                           item.get("num") if item.get("num") is not None else "-", cont,
-                           _blk_html(text)))
+                           label, cont, _blk_html(text)))
         return rows
 
-    refs = [r for r in (meta.get("references") or []) if r.get("page") == pno]
+    references = meta.get("references") or []
+    refs = [(i, r) for i, r in enumerate(references, 1) if (r.get("page") or 1) == pno]
     if refs:
         val = (audit or {}).get("ref_validation") or {}
         seq_ok = (val.get("num_sequence") or {}).get("ok")
         badge = ""
         if seq_ok is not None:
-            badge = '<span class="mbadge %s">编号连续%s</span>' % ("ok" if seq_ok else "bad",
+            badge = '<span class="mbadge %s">原编号连续%s</span>' % ("ok" if seq_ok else "bad",
                                                                     "✓" if seq_ok else "✗")
         grp.append(("文献%s" % badge,
                     _mf_dot() + '<b>本页文献 %d 条(原文)</b>' % len(refs)
@@ -937,7 +965,7 @@ def _meta_cell(meta, pno, audit=None, evidence=None):
         grp.append(("脚注",
                     _mf_dot() + '<b>本页脚注 %d 条(原文)</b>%s' % (
                         len(fnrefs), '（含续上页 %d 条）' % _cont if _cont else "")
-                    + tbl_head + "".join(_raw_rows(fnrefs, "fref", pno)) + "</table>"))
+                    + tbl_head + "".join(_raw_rows(((None, r) for r in fnrefs), "fref", pno)) + "</table>"))
     # —— 行内引文句(--stage cspan): 同段同句合并展示; 引文高亮+对号徽标; hover=原图块框 ——
     cspans = [s for s in (meta.get("citation_spans") or []) if s.get("page") == pno]
     if cspans:
@@ -959,7 +987,6 @@ def _meta_cell(meta, pno, audit=None, evidence=None):
                 cursor = b
             out.append(_texesc(sent[cursor:]))
             return "".join(out)
-        ref_by_idx = {i: r for i, r in enumerate(meta.get("references") or [])}
         kind_tag = {"narrative": u"名字+年", "parenthetical": u"括号", "numeric": u"数字"}
         lv_map = {"exact": "high", "partial": "mid", "unlinked": "low"}
         lv_rank = {"high": 0, "mid": 1, "low": 2}
@@ -976,14 +1003,13 @@ def _meta_cell(meta, pno, audit=None, evidence=None):
             for s in group:
                 for lr in s.get("linked_refs") or []:
                     idx = lr.get("index")
-                    if idx in seen:
+                    if not isinstance(idx, int) or not 0 <= idx < len(references) or idx in seen:
                         continue
                     seen.add(idx)
-                    tgt = ref_by_idx.get(idx)
-                    if tgt is not None:
-                        links.append("<span class=mftag>→ #%s %s</span>" % (
-                            tgt.get("num") if tgt.get("num") is not None else "-",
-                            esc((tgt.get("title") or "(未抽出)")[:38])))
+                    target = references[idx]
+                    links.append('<a class="mftag" href="#reference-%d" onclick="event.stopPropagation()">'
+                                 '→ #%d %s</a>' % (idx + 1, idx + 1,
+                                                    esc((target.get("title") or "(未抽出)")[:38])))
             tip = html.escape(("%s | %s" % (sent, "/".join(confs)))[:400], quote=True)
             kind_s = "/".join(kind_tag.get(k, k) for k in kinds)
             conf_s = "".join('<span class="mftag">%s</span>' % esc(c) for c in confs)
@@ -1127,13 +1153,14 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None):
     if kws:
         grp.append(("关键词", _mf_row("mid", _uid(_kw_raw(False) or ", ".join(kws),
                                   (kw_src.get("source") or {}).get("uid")),
-                                  _mf_dot() + "<b>关键词 %d 个</b> " % len(kws) + esc(", ".join(kws)[:200]))))
+                                  _mf_dot() + "<b>关键词 %d 个</b> " % len(kws)
+                                  + esc(render_work_titles(", ".join(kws))[:200]))))
     kws_en = meta.get("keywords_en") or []
     if kws_en:
         grp.append(("关键词", _mf_row("mid", _uid(_kw_raw(True) or ", ".join(kws_en),
                                   (kw_src.get("source_en") or {}).get("uid")),
                                   _mf_dot() + "<b>关键词(英) %d 个</b> " % len(kws_en)
-                                  + esc(", ".join(kws_en)[:200]))))
+                                  + esc(render_work_titles(", ".join(kws_en))[:200]))))
     # —— 摘要(折叠全文) ——
     for k, lab in (("abstract", u"摘要"), ("abstract_en", u"摘要(英)")):
         f = meta.get(k) or {}
@@ -1144,17 +1171,18 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None):
                 inner += '<span class="mftag">证据在第 %d 页</span>' % f["page"]
             if len(v) > 140:
                 inner += ('<details class="mfd"><summary>%s…(全文 %d 字)</summary>'
-                          '<div class="mft">%s</div></details>' % (_texesc(v[:140]), len(v), _texesc(v)))
+                          '<div class="mft">%s</div></details>' % (
+                              _texesc(render_work_titles(v)[:140]), len(v), _texesc(v)))
             else:
                 inner += _texesc(v)
             grp.append(("摘要", _mf_row((f.get("confidence") or {}).get("level", "mid"),
-                                    _uid(v, (f.get("confidence") or {}).get("uid_head"), f.get("page") or 1), inner)))
+                                    _abstract_evidence(f, evidence), inner)))
     # —— 三类大列表: 全库计数 + 分布(明细在每页横带) ——
     refs = meta.get("references") or []
     if refs:
         val = (audit or {}).get("ref_validation") or {}
         seq_ok = (val.get("num_sequence") or {}).get("ok")
-        badge = ('<span class="mbadge %s">编号连续%s</span>' % ("ok" if seq_ok else "bad",
+        badge = ('<span class="mbadge %s">原编号连续%s</span>' % ("ok" if seq_ok else "bad",
                                                                  u"✓" if seq_ok else u"✗")) if seq_ok is not None else ""
         cnt = collections.Counter((r.get("confidence") or {}).get("level") for r in refs)
         grp.append(("文献", _mf_row("mid", None,
@@ -1425,6 +1453,6 @@ def build_compare_viewer(out_fp, title, sizes, per_ch, src_dirs=None, unified_pa
         ubox[gid]["panes"] = g["panes"]
     v = v.replace("@@UBOX@@", json.dumps(ubox, ensure_ascii=False))
     v = v.replace("@@ODPS_PANEL@@", viewer_panel_markup(out_fp))
-    with io.open(out_fp, "w", encoding="utf-8") as fh:
-        fh.write(v)
+    v = v.replace("</head>", REFERENCE_STYLE + "</head>", 1)
+    replace_bytes(Path(out_fp), v.encode("utf-8"))
     return len(data)

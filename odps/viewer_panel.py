@@ -73,14 +73,21 @@ def comparison_data(payload, record):
         status, shape, _, local, odps, *_ = result
         if status in ("same", "empty"):
             continue
-        fields.append({
+        field = {
             "key": key,
             "label": payload["fields"][key]["label"],
             "status": payload["states"][status],
             "shape": payload["shapes"].get(shape, ""),
             "local": local,
             "odps": odps,
-        })
+        }
+        if key == "references" and len(result) > 6 and result[6]:
+            entries = result[6].get("entries") or []
+            field["ordered"] = {
+                name: [[entry["no"], entry["raw"]] for entry in entries if entry["side"] == side]
+                for name, side in (("local", "本地"), ("odps", "ODPS"))
+            }
+        fields.append(field)
     return {
         "workspace": workspace,
         "doc": doc,
@@ -89,6 +96,26 @@ def comparison_data(payload, record):
         "snapshot": snapshot,
         "fields": fields,
     }
+
+
+def install_panel(root):
+    asset = Path(__file__).with_suffix(".js").read_bytes()
+    panel = root / PANEL_FILE
+    if not panel.is_file() or panel.read_bytes() != asset:
+        replace_bytes(panel, asset)
+
+
+def publish_document(root, doc, data):
+    folder = root / doc
+    if folder.resolve().parent != root.resolve():
+        raise ValueError(f"文档目录在工作区之外：{folder}")
+    encoded = json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    sidecar = folder / DATA_FILE
+    content = b"globalThis.kciOdpsComparison = " + encoded + b";\n"
+    if not sidecar.is_file() or sidecar.read_bytes() != content:
+        replace_bytes(sidecar, content)
+    viewer = folder / VIEWER_FILE
+    return update_viewer(viewer, enabled=True) if viewer.is_file() else None
 
 
 def publish(payload, roots):
@@ -103,12 +130,10 @@ def publish(payload, roots):
             raise ValueError(f"重复配对：{workspace}/{doc}")
         records[workspace][doc] = comparison_data(payload, record)
 
-    asset = Path(__file__).with_suffix(".js").read_bytes()
     failures = []
     for workspace, root in outputs.items():
         stats = Counter()
-        if not (root / PANEL_FILE).is_file() or (root / PANEL_FILE).read_bytes() != asset:
-            replace_bytes(root / PANEL_FILE, asset)
+        install_panel(root)
         matched = records[workspace]
         for doc, data in matched.items():
             folder = root / doc
@@ -116,18 +141,8 @@ def publish(payload, roots):
                 if not folder.is_dir():
                     stats["目录缺失"] += 1
                     continue
-                if folder.resolve().parent != root:
-                    raise ValueError(f"文档目录在工作区之外：{folder}")
-                encoded = json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode("ascii")
-                sidecar = folder / DATA_FILE
-                content = b"globalThis.kciOdpsComparison = " + encoded + b";\n"
-                if not sidecar.is_file() or sidecar.read_bytes() != content:
-                    replace_bytes(sidecar, content)
-                viewer = folder / VIEWER_FILE
-                if viewer.is_file():
-                    stats["已更新" if update_viewer(viewer, enabled=True) else "已是最新"] += 1
-                else:
-                    stats["待生成查看器"] += 1
+                updated = publish_document(root, doc, data)
+                stats[{True: "已更新", False: "已是最新", None: "待生成查看器"}[updated]] += 1
             except (OSError, ValueError) as error:
                 failures.append(f"{workspace}/{doc}: {error}")
 

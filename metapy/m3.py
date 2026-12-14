@@ -19,6 +19,19 @@ def _cols_guarded(unified_list, j):
     return cols
 
 
+def _keyword_line(line):
+    """识别元数据标签，避免把正文里的普通词形当作关键词行。"""
+    line = line.strip()
+    marker = KW_LINE.match(line)
+    if not marker:
+        return False
+    suffix = line[marker.end(1):]
+    if not suffix or suffix.lstrip().startswith((":", "：", "**")):
+        return True
+    return (suffix[0].isspace() and not _complete(suffix)
+            and any(separator in suffix for separator in ",，;；、"))
+
+
 def _annotate_join(tail_u, head_u, W, H, in_ref, line_h, how, stexts=(), doc_heads=(),
                    head_stexts=()):
     """执行拼接: 以尾成员重建组跑 make_unified(尾侧共识/置信/缺陷检测), 主读法=尾主读法+sep+页首主读法
@@ -27,6 +40,10 @@ def _annotate_join(tail_u, head_u, W, H, in_ref, line_h, how, stexts=(), doc_hea
     head_main, _ = _clean_lines(head_u["main_text"], head_stexts, doc_heads)
     if not head_main.strip():
         return None, ""   # 页首块清洗后为空(running 脚误标等) → 不拼
+    # 关键词行是字段边界。跨栏或跨页的段落续接不能吞并它，也不能把正文接到词表尾部。
+    tail_main, _ = _clean_lines(tail_u["main_text"], stexts, doc_heads)
+    if _keyword_line(head_main.splitlines()[0]) or any(_keyword_line(line) for line in tail_main.splitlines()):
+        return None, ""
     head_fold = _fold(head_main)
     g = {}
     for ch, units in tail_u["members"].items():

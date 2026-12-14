@@ -138,6 +138,37 @@ def _title_tokens_as_authors(meta):
     return fragments >= 2
 
 
+def _has_printed_bilingual_byline(authors):
+    if not authors:
+        return False
+    for author in authors:
+        proof = (author.get("evidence") or {}).get("printed_byline") or {}
+        if (not re.fullmatch(r"[가-힣]{2,5}", re.sub(r"\s+", "", author.get("name") or ""))
+                or not author.get("roman") or proof.get("source") != "printed_english_title"
+                or len({"mineru", "dots", "paddle"}.intersection(proof.get("channels") or ())) < 2):
+            return False
+    return True
+
+
+def _preserve_printed_authors(authors, fallback):
+    """按印刷署名保留作者身份，同时承接同一人的明确机构和角色。"""
+    def identity(value):
+        return "".join(ch for ch in (value or "").casefold() if ch.isalpha())
+
+    result = []
+    for author in authors:
+        name, roman = (identity(author.get(field)) for field in ("name", "roman"))
+        keys = {name, roman, name + roman, roman + name}
+        matches = [item for item in fallback if identity(item.get("name")) in keys]
+        merged = dict(author)
+        for field in ("affiliation", "role", "markers"):
+            values = [item[field] for item in matches if item.get(field)]
+            if not merged.get(field) and values and all(value == values[0] for value in values):
+                merged[field] = values[0]
+        result.append(merged)
+    return result
+
+
 def _recover_front_fields(doc, work_root, work_dir, layout_meta, baseline):
     with io.open(os.path.join(work_dir, "unified", "page_0.json"), encoding="utf-8") as fh:
         first_page = json.load(fh)
@@ -162,6 +193,9 @@ def _recover_front_fields(doc, work_root, work_dir, layout_meta, baseline):
         candidates["authors"] = [author for author in candidates["authors"]
                                  if front._valid_author_name(author.get("name"))
                                  and not front._is_noise_author_line(author.get("name"))]
+        # 首页语种是启发式提示，不能覆盖已由两路原文互证的完整双语署名。
+        if multilingual and _has_printed_bilingual_byline(current_authors):
+            candidates["authors"] = _preserve_printed_authors(current_authors, candidates["authors"])
     if roman_only:
         local = (candidates.get("authors") or [])
         if len(local) == 1 and re.fullmatch(r"[가-힣]{2,5}", local[0].get("name") or "") and any(
@@ -346,7 +380,8 @@ def complete_metadata(doc, out_root, layout_meta, source_root, *, workbench=Fals
         references.extract_references(doc, work_root)
         if workbench:
             _recover_references(doc, work_root, work_dir, baseline)
-        abstracts.extract_abstracts(doc, work_root)
+        source_pdf = os.path.join(os.path.dirname(os.path.abspath(source_root)), "uploads", doc + ".pdf")
+        abstracts.extract_abstracts(doc, work_root, source_pdf=source_pdf)
         if workbench:
             _recover_scalar_fields(doc, work_root, work_dir, baseline,
                                    ("abstract", "abstract_en"), abstract_doc)

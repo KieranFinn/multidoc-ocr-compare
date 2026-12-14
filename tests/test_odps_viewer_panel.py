@@ -2,10 +2,23 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from odps.viewer_panel import MARKUP_CRLF, MARKUP_LF, update_viewer
+from odps.viewer_panel import MARKUP_CRLF, MARKUP_LF, comparison_data, update_viewer
 
 
 class ViewerPanelMarkupTests(unittest.TestCase):
+    def test_reference_rows_use_entry_numbers_without_splitting_wrapped_text(self):
+        schema = {"fields": {"references": {"label": "参考文献"}},
+                  "states": {"diff": "双方值不同"}, "shapes": {}}
+        raw = "A book\nwith a wrapped title"
+        record = ["main", "123", "ART123", "", "matched", "", [["diff", "", [], raw, "Other", None,
+                  {"entries": [{"side": "本地", "no": 1, "raw": raw},
+                               {"side": "ODPS", "no": 1, "raw": "Other"}]}]], []]
+
+        data = comparison_data(schema, record)["fields"][0]
+
+        self.assertEqual(data["ordered"], {"local": [[1, raw]], "odps": [[1, "Other"]]})
+        self.assertEqual(data["local"], raw)
+
     def test_refresh_and_remove_preserve_both_viewer_line_endings(self):
         with TemporaryDirectory() as directory:
             viewer = Path(directory) / "viewer_compare.html"

@@ -1112,7 +1112,9 @@ class ExtendedMetadataTests(unittest.TestCase):
         calls = []
 
         def update(field, value):
-            def run(doc, root):
+            def run(doc, root, *, source_pdf=None):
+                if field == "abstract":
+                    self.assertEqual(os.path.join(folder, "uploads", doc + ".pdf"), source_pdf)
                 calls.append(field)
                 doc_dir = os.path.join(root, doc)
                 meta = extended._read(doc_dir)

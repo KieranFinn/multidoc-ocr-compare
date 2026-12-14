@@ -372,6 +372,27 @@ class UnifiedSafetyTest(unittest.TestCase):
         overview = viewer._meta_overview(meta)
         self.assertIn("引文句 2 条</b> · 3 处引文", overview)
 
+    def test_reference_sequence_is_document_wide_and_distinct_from_source_number(self):
+        meta = {
+            "references": [
+                {"page": 2, "num": 9, "raw": "First", "uid": "u1_0"},
+                {"page": 3, "num": None, "raw": "Second", "uid": "u2_2"},
+                {"page": 3, "num": 9, "raw": "Third", "uid": "u2_3"},
+            ],
+            "footnote_refs": [{"page": 3, "num": 12, "raw": "A footnote"}],
+            "citation_spans": [{"page": 1, "uid": "u0_1", "kind": "numeric", "sentence": "See [9].",
+                                "linked_refs": [{"index": 2}], "confidence": "exact"}],
+        }
+        first, second, citation = (viewer._meta_cell(meta, page) for page in (2, 3, 1))
+        self.assertIn('id="reference-1"', first)
+        self.assertIn('id="reference-2"', second)
+        self.assertIn('id="reference-3"', second)
+        self.assertIn("原编号 9", first)
+        self.assertIn("#12</td>", second)
+        self.assertIn('href="#reference-3"', citation)
+        self.assertIn("→ #3 (未抽出)", citation)
+        self.assertEqual([r["num"] for r in meta["references"]], [9, None, 9])
+
     def test_meta_overview_entity_checklist(self):
         meta = {
             "title": {"value": "제목"}, "keywords": ["k1"],
