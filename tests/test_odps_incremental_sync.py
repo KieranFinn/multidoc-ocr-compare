@@ -11,8 +11,14 @@ from odps import build_report as br, viewer_panel, workbench_sync as sync
 
 
 class IncrementalOdpsTests(unittest.TestCase):
+    def _enter(self, manager):
+        """兼容 3.10：TestCase.enterContext 自 3.11 才有，CI 同时跑 3.10。"""
+        value = manager.__enter__()
+        self.addCleanup(manager.__exit__, None, None, None)
+        return value
+
     def setUp(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = self._enter(tempfile.TemporaryDirectory())
         self.root = Path(tmp)
         self.out = self.root / "out"
         self.report = self.root / "韩语对照.html"
@@ -45,7 +51,7 @@ class IncrementalOdpsTests(unittest.TestCase):
         packed = base64.b64encode(gzip.compress(json.dumps(payload).encode("utf-8"))).decode("ascii")
         self.report.write_text(f'{sync.PAYLOAD}{packed}</script>\n<script>\n{sync.START}\n</script>', encoding="utf-8")
         self.bind()
-        self.index = self.enterContext(patch.object(br, "load_odps", return_value=(
+        self.index = self._enter(patch.object(br, "load_odps", return_value=(
             {"ART1": self.odps_row, "ART2": self.odps_row},
             {"1124": {"1": {"ART1"}, "2": {"ART2"}}}, {"1124": {"ART1", "ART2"}})))
 
