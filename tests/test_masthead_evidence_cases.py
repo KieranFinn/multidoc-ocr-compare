@@ -45,6 +45,22 @@ class MastheadEvidenceTests(unittest.TestCase):
         self.assertEqual(grammar._jname_from_line("106 기록과 정보·문화 연구 20호"),
                          ("기록과 정보·문화 연구", None))
 
+    def test_season_issue_is_a_printed_journal_boundary(self):
+        self.assertEqual(masthead._primary_journal_cue("범죄수사학연구 통권 제23호"),
+                         ("범죄수사학연구", "citation"))
+        self.assertEqual(masthead._primary_journal_cue("188 • 중소기업정책연구(2025년 여름호)"),
+                         ("188 • 중소기업정책연구", "citation"))
+        self.assertEqual(masthead._primary_journal_cue("중소기업정책연구(2025년 여름호)"),
+                         ("중소기업정책연구", "citation"))
+        self.assertEqual(masthead._primary_journal_cue("중소기업정책연구(2025년 통권호)"),
+                         ("중소기업정책연구(2025년 통권호)", None))
+
+    def test_running_band_uses_relative_page_edges(self):
+        self.assertTrue(masthead._running_band(3, [100, 1620, 500, 1650], 1754))
+        self.assertTrue(masthead._running_band(3, [100, 20, 500, 60], 1754))
+        self.assertFalse(masthead._running_band(3, [100, 800, 500, 850], 1754))
+        self.assertFalse(masthead._running_band(0, [100, 1620, 500, 1650], 1754))
+
     def test_running_noise_never_becomes_journal(self):
         res = _res()
         src = [(p, "u%d" % p, "OPEN ACCESS") for p in range(3)]
@@ -103,6 +119,40 @@ class MastheadEvidenceTests(unittest.TestCase):
         grammar._apply_running_journal(res, src, set())
         self.assertEqual(res["journal"]["value"], "기존刊名")
         self.assertEqual(res["journal_en"]["value"], "Existing Journal")
+
+    def test_channel_header_corrects_one_character_ocr_error(self):
+        res = _res()
+        res["journal"] = {"value": "한국비데이터학회지", "uid": "u0",
+                          "confidence": {"level": "mid", "source": "regex"}}
+        rows = [("mineru", "Page-header", "한국빅데이터학회지 <sup>부수</sup>제10권 제1호, 2025"),
+                ("dots", "Page-header", "한국비데이터학회지\n제10권 제1호, 2025"),
+                ("paddle", "Page-header", "한국빅데이터학회지\n제10권 제1호, 2025")]
+        audit = masthead._correct_channel_ocr_typo(res, rows)
+        self.assertEqual(res["journal"]["value"], "한국빅데이터학회지")
+        self.assertEqual(res["journal"]["confidence"]["level"], "high")
+        self.assertEqual(set(audit["channels"]), {"mineru", "paddle"})
+
+    def test_channel_header_removes_one_glued_character(self):
+        res = _res()
+        res["journal"] = {"value": "한국빅데이터학회지디", "uid": "u0",
+                          "confidence": {"level": "mid", "source": "regex"}}
+        rows = [("dots", "Page-header", "한국비데이터학회지\n제8권 제1호, 2023"),
+                ("paddle", "Page-header", "한국빅데이터학회지\n제8권 제1호, 2023")]
+        audit = masthead._correct_channel_ocr_typo(res, rows)
+        self.assertEqual(res["journal"]["value"], "한국빅데이터학회지")
+        self.assertEqual(res["journal"]["confidence"]["level"], "mid")
+        self.assertEqual(set(audit["channels"]), {"paddle"})
+
+    def test_channel_ocr_repair_rejects_unanchored_or_real_name_changes(self):
+        for old, kind, line in [
+                ("한국비데이터학회지", "Text", "한국빅데이터학회지 제8권 제1호, 2023"),
+                ("한국비데이터학회지", "Page-header", "한국빅데이터학회지"),
+                ("한국비데이터학회지", "Page-header", "한국빅데이터논문지 제8권 제1호, 2023")]:
+            res = _res()
+            res["journal"] = {"value": old, "uid": "u0",
+                              "confidence": {"level": "mid", "source": "regex"}}
+            self.assertIsNone(masthead._correct_channel_ocr_typo(res, [("paddle", kind, line)]))
+            self.assertEqual(res["journal"]["value"], old)
 
     def test_end_to_end_masthead_from_synthetic_unified(self):
         root = tempfile.mkdtemp(prefix="masthead_evidence_")

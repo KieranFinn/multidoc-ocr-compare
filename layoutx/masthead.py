@@ -209,10 +209,22 @@ def _channel_editorial_year(doc_dir, pages):
     return next(iter(years)) if len(years) == 1 else None
 
 
-def _channel_doi_masthead(doc_dir, result, source):
+def _channel_doi_masthead(doc_dir, result, source, meta=None):
     """Accept a short printed journal label only when the article DOI agrees."""
-    if result["journal"]["value"]:
-        return
+    current = result["journal"]
+    existing = current["value"] or ""
+    replace = False
+    if existing:
+        if current["confidence"]["source"] == "doi_registry":
+            return
+        titles = [_title_key(((meta or {}).get(field) or {}).get("value") or "")
+                  for field in ("title", "title_en")]
+        old_key = _title_key(existing)
+        is_article = any(len(old_key) >= 3 and old_key in title for title in titles if title)
+        is_citation_or_list = bool(re.search(r"[『』「」<>]|참고문헌|,\s*[^,]+,", existing))
+        replace = is_article or is_citation_or_list
+        if not replace:
+            return
     dois = {name.casefold() for page, _, line in source if page <= 1
             for name in re.findall(r"\b10\.\d{4,9}/([a-z][a-z0-9]+)\.", line, re.I)}
     volume = result["volume"]["value"]
@@ -264,6 +276,56 @@ def _channel_named_masthead(doc_dir, result, excluded):
     if len(supported) == 1:
         result["journal"] = {"value": supported[0], "uid": None,
                              "confidence": {"level": "mid", "source": "layoutx_repeated_named_masthead"}}
+
+
+_CHANNEL_OCR_JOURNAL = re.compile(
+    r"[가-힣][가-힣 ·]{1,48}?(?:학회지|학술지|논문집|학보|회지|저널)")
+
+
+def _within_one_edit(left, right):
+    if left == right or abs(len(left) - len(right)) > 1:
+        return False
+    if len(left) == len(right):
+        return sum(a != b for a, b in zip(left, right)) == 1
+    if len(left) > len(right):
+        left, right = right, left
+    positions = [i for i, (a, b) in enumerate(zip(left, right)) if a != b]
+    if not positions:
+        return True
+    i = positions[0]
+    return left[:i] == right[:i] and left[i:] == right[i + 1:]
+
+
+def _correct_channel_ocr_typo(result, rows):
+    """用首页原始渠道页眉纠正单字 OCR 错读；年卷期锚定，唯一候选才覆盖 regex 值。
+
+    非结构行、无年卷期、跨字改名和多候选均拒绝；证据保留渠道及原文行。
+    回滚时移除 analyze_masthead 中的调用即可恢复统一层候选。
+    """
+    current = result["journal"]
+    old = current["value"]
+    if not old or current["uid"] is None or current["confidence"]["source"] != "regex":
+        return None
+    votes = {}
+    for channel, kind, text in rows:
+        if kind != "Page-header":
+            continue
+        printable = html.unescape(re.sub(r"<[^>]*>", " ", text))
+        volume = grammar._KWAN.search(printable)
+        if not volume or not grammar._HO.search(printable) or not grammar._YEAR.search(printable):
+            continue
+        prefix = printable[:volume.start()]
+        for match in _CHANNEL_OCR_JOURNAL.finditer(prefix):
+            name = match.group().strip()
+            if _within_one_edit(old, name):
+                votes.setdefault(name, {})[channel] = printable.strip()
+    if len(votes) != 1:
+        return None
+    name, evidence = next(iter(votes.items()))
+    result["journal"] = {"value": name, "uid": current["uid"],
+                         "confidence": {"level": "high" if len(evidence) >= 2 else "mid",
+                                        "source": "layoutx_channel_ocr_typo"}}
+    return {"old": old, "new": name, "channels": evidence}
 
 
 _IMPRINT_LINE = re.compile(
@@ -431,6 +493,23 @@ def _strong_en_masthead(source, pdata, pages, excluded, lang):
     return winner, rows[0][1], ("high" if len(seen) >= 2 else "mid")
 
 
+def _correct_month_journal_fragment(result, source, pdata, pages, excluded, lang):
+    current = result["journal"]
+    if not re.fullmatch(r"(?i)january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec",
+                        current["value"] or ""):
+        return None
+    strong = _strong_en_masthead(source, pdata, pages, excluded, "en")
+    if not strong:
+        return None
+    name, uid, level = strong
+    if _title_key(result["journal_en"]["value"] or "") != _title_key(name):
+        return None
+    old = current["value"]
+    result["journal"] = {"value": name, "uid": uid,
+                         "confidence": {"level": level, "source": "layoutx_en_masthead"}}
+    return {"old": old, "new": name, "uid": uid}
+
+
 def _title_key(value):
     return re.sub(r"[^\w]+", "", value.casefold())
 
@@ -439,6 +518,9 @@ _PRINTED_QUOTED_JOURNAL = re.compile(
     r"[『「｢]([^』」｣]{2,45})[』」｣]\s*(?:제\s*)?\d{1,4}\s*[권호집]")
 _PRINTED_JOURNAL_BOUNDARY = re.compile(
     r"(?i)(?:\s*(?:[pe][ -]?)?ISSN\s*[:：]?\s*\d{4}\s*[-–]\s*\d{3}[\dX]"
+    r"|\s*\(\s*(?:19|20)\d{2}\s*년\s*(?:봄|여름|가을|겨울)\s*호\s*\)"
+    r"|\s*통권\s*(?=제?\s*\d{1,4}\s*호)"
+    r"|\s*제\s*권\s*제\s*호(?=\s+(?:19|20)\d{2}\s*년)"
     r"|\s*(?:제\s*)?\d{1,4}\s*권\s*(?:제\s*)?\d{1,4}\s*호"
     r"|\s*(?:제\s*)?\d{1,4}\s*호\s*(?=\s|[.,(]|$)"
     r"|\s+\d{1,3}\s*\(\s*\d{1,3}\s*\)\s*:"
@@ -469,9 +551,15 @@ def _primary_journal_cue(text):
     return text, None
 
 
+def _running_band(page, box, height):
+    return page > 0 and len(box) == 4 and (box[3] < .10 * height or box[1] > .90 * height)
+
+
 def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, excluded):
     """Prefer the primary Korean or Hanja name when the article prints it with corroboration."""
     primary = result["journal"]
+    if (primary.get("confidence") or {}).get("source") == "layoutx_channel_ocr_typo":
+        return None
     existing = primary["value"] or ""
     old_key = _title_key(existing)
     is_latin = bool(re.search(r"[A-Za-z]{2}", existing) and not re.search(r"[가-힣]", existing))
@@ -480,8 +568,8 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
     height = (front.get("h") or 1)
     titles = [_title_key((meta.get(k) or {}).get("value") or "") for k in ("title", "title_en")]
 
-    def add(page, channel, uid, text, kind, in_front_band, nearby_citation=False):
-        has_context = kind in ("Page-header", "Page-footer") or in_front_band
+    def add(page, channel, uid, text, kind, in_front_band, nearby_citation=False, in_running_band=False):
+        has_context = kind in ("Page-header", "Page-footer") or in_front_band or in_running_band
         if not has_context:
             return
         for line in text.splitlines():
@@ -492,7 +580,7 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
                     votes.setdefault(key, []).append((page, channel, uid, printed, "nlm_rubric", line.strip()))
                     continue
             name, cue = _primary_journal_cue(line)
-            if cue is None and (kind != "Page-header" and not in_front_band):
+            if cue is None and kind != "Page-header" and not (in_front_band or in_running_band):
                 continue
             name = re.sub(r"^\s*\d{1,4}\s+[/|· ]*", "", name).strip(" 「」『』｢｣,·|")
             english = re.search(
@@ -501,7 +589,8 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
             if english and re.search(r"[가-힣]", name[:english.start()]):
                 name = name[:english.start()].rstrip(" (")
                 cue = cue or "bilingual"
-            if nearby_citation and len(name.split()) <= 3 and len(_title_key(name)) <= 14:
+            if (nearby_citation and len(name.split()) <= 3 and len(_title_key(name)) <= 14
+                    and not _PRINTED_PUBLISHER_SUFFIX.search(name)):
                 cue = cue or "adjacent_issue"
             if (not _PRINTED_KO_NAME.fullmatch(name) or grammar._JOURNAL_NOISE.fullmatch(name)
                     or _ISSUE_RUBRIC.fullmatch(name)
@@ -509,9 +598,11 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
                         and not name.endswith("연구"))):
                 continue
             key = _title_key(name)
-            if len(key) < 3 or _fold(name) in excluded or any(
-                    len(key) >= 8 and (key == title or grammar._gdice(key, title[:len(key)]) >= .9)
-                    for title in titles if title):
+            strongly_anchored = cue in ("citation", "quoted_issue", "bilingual", "adjacent_issue")
+            if (len(key) < 3 or (not strongly_anchored and _fold(name) in excluded)
+                    or (not strongly_anchored and any(
+                        len(key) >= 8 and (key == title or grammar._gdice(key, title[:len(key)]) >= .9)
+                        for title in titles if title))):
                 continue
             votes.setdefault(key, []).append((page, channel, uid, name, cue, line.strip()))
 
@@ -519,7 +610,8 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
         for unit in pdata[page]["unified"]:
             box = unit.get("box") or [0, 0, 0, 0]
             add(page, "unified", unit["uid"], unit.get("main_text") or "", unit["type"],
-                page == 0 and box[1] <= .28 * height and unit["type"] in ("Text", "Section-header"))
+                page == 0 and box[1] <= .28 * height and unit["type"] in ("Text", "Section-header"),
+                in_running_band=_running_band(page, box, height))
     raw = channel_blocks(doc_dir)
     for page in range(1, min(9, len(pages) + 1)):
         blocks = raw.get(page, ())
@@ -527,13 +619,42 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
                          if page == 1 and kind in ("Text", "Page-header") and len(box) == 4
                          and box[1] <= .28 * height and
                          (grammar._VOLEN.search(source) and grammar._NOEN.search(source)
-                          or re.search(r"^\s*제\s*\d+\s*권\s*제\s*\d+\s*호", source))]
+                          or re.search(r"^\s*제\s*\d+\s*권\s*제\s*\d+\s*호", source)
+                          or re.search(r"^\s*제\s*\d+\s*호\s*[·]?\s*(?:19|20)\d{2}\s*년", source))]
         for channel, kind, box, source in blocks:
-            near = kind in ("Text", "Page-header") and len(box) == 4 and any(
-                other == channel and 0 < y - box[1] <= .08 * height for other, y in citation_rows)
+            own_citation = bool(grammar._VOLEN.search(source) and grammar._NOEN.search(source)
+                                or re.search(r"(?:^|\n)\s*제\s*\d+\s*권\s*제\s*\d+\s*호", source)
+                                or re.search(r"(?:^|\n)\s*제\s*\d+\s*호\s*[·]?\s*(?:19|20)\d{2}\s*년", source))
+            near = (page == 1 and kind in ("Text", "Page-header") and len(box) == 4
+                    and (own_citation or any(
+                        other == channel and 0 < y - box[1] <= .08 * height for other, y in citation_rows)))
             add(page - 1, channel, None, source, kind,
                 page == 1 and len(box) == 4 and box[1] <= .28 * height and kind in ("Text", "Section-header"),
-                near)
+                near, in_running_band=_running_band(page - 1, box, pdata[page - 1].get("h") or height))
+
+    source_citation = False
+    source_anchored = False
+    if primary["uid"]:
+        for page in pages:
+            for unit in pdata[page]["unified"]:
+                if unit["uid"] != primary["uid"]:
+                    continue
+                for line in (unit.get("main_text") or "").splitlines():
+                    if existing not in line:
+                        continue
+                    if grammar._BOUNDARY.search(line) or grammar._ISSN.search(line) or grammar._DOI.search(line):
+                        source_anchored = True
+                    tail = line.split(existing, 1)[1]
+                    if re.match(r"\s*(?:\((?:19|20)\d{2}\)|[』」])", tail):
+                        source_citation = True
+    source_unanchored = bool(primary["uid"]) and not source_anchored
+
+    author_keys = [_title_key(author.get("name") or "") for author in meta.get("authors") or []]
+    author_keys = [key for key in author_keys if key]
+    current_authors = bool(author_keys and all(key in old_key for key in author_keys)
+                           and sum(len(key) for key in author_keys) * 2 >= len(old_key))
+    current_unsupported = bool(existing) and not any(
+        key == old_key and any(row[4] for row in rows) for key, rows in votes.items())
 
     # A channel can glue an institutional publisher to the journal name.
     # Only corroborate a shorter name that another channel prints directly.
@@ -550,17 +671,25 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
     for key, rows in votes.items():
         if key == old_key or key in fused_keys:
             continue
+        if (old_key.startswith(key) and re.search(r"[가-힣]", existing)
+                and re.search(r"[A-Za-z]", existing)):
+            continue
         anchored = [r for r in rows if r[4]]
         corroboration = rows + glued.get(key, [])
         channels = {r[1] for r in corroboration if r[1] != "unified"}
         anchored_channels = {r[1] for r in corroboration if r[4] and r[1] != "unified"}
+        unified_pages = {r[0] for r in corroboration if r[1] == "unified" and r[4]}
         earlier = any(r[0] == 0 for r in rows)
         standalone_journal = len(key) <= 14 and any(
             r[0] == 0 and _JOURNAL_NAME_SUFFIX.search(r[3]) and re.fullmatch(r"[가-힣 ]+", r[3])
             for r in rows)
         distinct_pages = len({r[0] for r in corroboration})
         quote = any(r[4] == "quoted_issue" for r in anchored)
+        front_doi = any(r[0] == 0 and r[4] == "citation" and grammar._DOI.search(r[5])
+                        and grammar._VOLEN.search(r[5]) and grammar._NOEN.search(r[5]) for r in corroboration)
         if not (len(anchored_channels) >= 2 or (anchored and distinct_pages >= 2 and len(channels) >= 2)
+                or (len(unified_pages) >= 2 and len(channels) >= 1 and distinct_pages >= 3)
+                or (front_doi and len(channels) >= 1)
                 or (quote and earlier and len(channels) >= 2)
                 or (standalone_journal and len(channels) >= 2 and (is_latin or not existing))):
             continue
@@ -568,10 +697,14 @@ def _prefer_primary_printed_journal(result, doc_dir, pdata, pages, meta, exclude
         is_publisher = bool(_PRINTED_PUBLISHER_SUFFIX.search(existing) or
                             re.search(r"학회(?:\s*논문집|\s*\[.*\])$", existing))
         shares_name = old_key.startswith(key) or old_key.endswith(key)
-        is_article = any(len(old_key) >= 6 and old_key in title for title in titles if title)
-        is_author_list = earlier and bool(anchored) and bool(
-            _HANGUL_AUTHOR_SEQUENCE.fullmatch(re.sub(r"\s+", "", existing)))
-        if existing and not (is_latin or is_polluted or is_publisher or shares_name or is_article or is_author_list or quote):
+        is_article = any(len(old_key) >= 3 and old_key in title for title in titles if title)
+        is_author_list = current_authors or (earlier and bool(anchored) and bool(
+            _HANGUL_AUTHOR_SEQUENCE.fullmatch(re.sub(r"\s+", "", existing))))
+        is_prose = bool(len(old_key) > 60 or existing.count(",") >= 2
+                        or re.search(r"^(?:본 연구|셋째|다음으로|마지막으로|또한|관계회사|금융시장)|[<>#]|[가-힣][.!?](?:\s|$)", existing))
+        if existing and not (is_latin or is_polluted or is_publisher or shares_name or is_article
+                             or is_author_list or source_citation or source_unanchored or current_unsupported
+                             or is_prose or quote):
             continue
         score = (quote, bool(anchored), earlier, len(anchored_channels), distinct_pages, len(channels))
         scored.append((score, rows, corroboration))
@@ -699,7 +832,9 @@ def _correct_printed_journal(result, pdata, pages, meta):
         ck = _title_key(label or "")
         if not ck or ck == key or any(ck in title for title in title_keys if len(title) > 7):
             continue
-        if grammar._JOURNAL_NOISE.fullmatch(label):
+        if grammar._JOURNAL_NOISE.fullmatch(label) or re.fullmatch(
+                r"(?i)january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec",
+                str(label)):
             continue
         votes.setdefault(label, []).append((page, uid, weight))
     ranked = []
@@ -735,6 +870,11 @@ def analyze_masthead(doc_dir, meta):
     lang = _langid.classify_page(pdata[0])
     excluded = _excluded(meta)
     result = grammar.extract(source, len(pages), excluded, lang=lang)
+    channel_ocr = _correct_channel_ocr_typo(result, [
+        (channel, kind, text)
+        for channel, kind, _box, text in channel_blocks(doc_dir).get(1, ())])
+    if channel_ocr:
+        result.setdefault("_audit", {})["journal_channel_ocr"] = channel_ocr
     if result["volume"]["value"] is None:
         header_ids = {u["uid"] for p in pages for u in pdata[p]["unified"]
                       if u["type"] in ("Page-header", "Page-footer")}
@@ -845,8 +985,9 @@ def analyze_masthead(doc_dir, meta):
     grammar._latin_biblio_overrides(result, source, lang)
     _channel_issue_fields(doc_dir, result)
     _apply_channel_imprint(doc_dir, result, pages)
-    _channel_doi_masthead(doc_dir, result, source)
+    _channel_doi_masthead(doc_dir, result, source, meta)
     _channel_named_masthead(doc_dir, result, _excluded({k: meta.get(k) for k in ("title", "title_en")}))
+    month_fragment = _correct_month_journal_fragment(result, source, pdata, pages, excluded, lang)
     if result["year"]["value"] is None:
         year = _channel_editorial_year(doc_dir, pages)
         if year:
@@ -860,6 +1001,8 @@ def analyze_masthead(doc_dir, meta):
     result.pop("_internal", None)
     if registry_journal:
         audit["journal_registry"] = registry_journal
+    if month_fragment:
+        audit["journal_month_fragment"] = month_fragment
     if journal_selection:
         audit["journal_masthead_selection"] = journal_selection
     audit["layout_candidate_count"] = len(source)

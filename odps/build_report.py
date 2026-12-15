@@ -721,6 +721,45 @@ def english_title_review(left, right, left_key, right_key, contained, author_nam
     return "title_near", detail
 
 
+def printed_name_order(local, odps, meta):
+    """Require a complete ordered byline and identical spelling under one surname rotation."""
+    from layoutx.roman_names import _tail_surname_variants
+
+    authors = meta.get("authors") or []
+    if not authors or not len(authors) == len(local) == len(odps):
+        return False
+    if not all(isinstance(a, dict) and english_author_name(a) == name for a, name in zip(authors, local)):
+        return False
+
+    def variants(name, family):
+        if not re.fullmatch(r"[A-Za-z]+(?:[ ,\-]+[A-Za-z]+){1,4}", name):
+            return set()
+        tokens = re.findall(r"[a-z]+", name.lower())
+        options = set()
+        for pos in (0, -1):
+            rest = tokens[1:] if pos == 0 else tokens[:-1]
+            if tokens[pos] in family and len("".join(rest)) >= 3:
+                options.add((tokens[pos], "".join(rest), pos))
+        return options
+
+    changed = False
+    for author, left, right in zip(authors, local, odps):
+        if normalization(left) == normalization(right):
+            continue
+        native = display(author.get("name"))
+        if not re.fullmatch(r"[가-힣]{2,4}", native):
+            return False
+        family = _tail_surname_variants(native) or set()
+        a, b = variants(left, family), variants(right, family)
+        if len(a) != 1 or len(b) != 1:
+            return False
+        surname, given, position = a.pop()
+        if (surname, given, -1 - position) not in b:
+            return False
+        changed = True
+    return changed
+
+
 def compare(field, local, odps, meta, odps_year=None, *, odps_authors_en=()):
     shape = ""
     alias_row = None
@@ -778,6 +817,9 @@ def compare(field, local, odps, meta, odps_year=None, *, odps_authors_en=()):
         a, b = typographic_key(field, left), typographic_key(field, right)
         if a and a == b:
             status, shape = "format", ""
+        elif (field == "authors_en" and isinstance(local, list) and isinstance(odps, list)
+              and printed_name_order(local, odps, meta)):
+            return ["format", "", flags, lv, ov, None, {"kind": "printed_name_order_v1"}]
         elif field == "title_en":
             local_names = (english_author_name(row) for row in as_list(meta.get("authors"))
                            if isinstance(row, dict))

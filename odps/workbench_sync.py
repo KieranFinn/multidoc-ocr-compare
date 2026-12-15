@@ -109,13 +109,21 @@ def _display(value):
 def _refresh_cell(field, old, local, odps, meta, states):
     old_detail = (old[6] or {}) if len(old) > 6 else {}
     left, right = _display(local[field]), _display(odps[field])
-    if [left, right] == old[3:5] and not old_detail.get("sourceRepair"):
+    # A Korean byline correction can change the surname evidence even with identical Latin text.
+    refresh_order = (field == "authors_en" and
+                     (old[0] == "diff" or old_detail.get("kind") == "printed_name_order_v1")
+                     and not old_detail.get("sourceAudit"))
+    if [left, right] == old[3:5] and not old_detail.get("sourceRepair") and not refresh_order:
         cell = list(old)
         cell[2] = br.language_flags(field, left, right, meta)
         return cell
 
     cell = br.compare(field, local[field], odps[field], meta, odps_year=odps["year"],
                       odps_authors_en=odps["authors_en"])
+    if (refresh_order and [left, right] == old[3:5] and cell[0] == old[0] == "diff"
+            and not old_detail.get("sourceRepair")):
+        # Preserve prior review details for unresolved records.
+        return list(old[:2]) + [cell[2]] + list(old[3:])
     if cell[0] == "format" and "format" not in states:
         cell[0] = "same"
     prior = old_detail.get("priorSourceReview")

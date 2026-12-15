@@ -361,7 +361,7 @@ def _apply_source_review(meta, source_dir, work_dir):
     save_audit(work_dir, audit)
 
 
-def complete_metadata(doc, out_root, layout_meta, source_root, *, workbench=False):
+def complete_metadata(doc, out_root, layout_meta, source_root, *, workbench=False, disabled_boundaries=()):
     """在独立输出根中计算完整字段，工作台链路启用有来源的补充证据。"""
     dest_dir = os.path.join(out_root, doc)
     with tempfile.TemporaryDirectory(prefix="layoutx_extended_") as work_root:
@@ -377,7 +377,10 @@ def complete_metadata(doc, out_root, layout_meta, source_root, *, workbench=Fals
 
         # 文献区与页底脚注区由 layoutx 定位；摘要和刊源使用本轮六字段做边界判断。
         references.extract_footnotes(doc, work_root)
-        references.extract_references(doc, work_root)
+        if "printed_citations" in disabled_boundaries:
+            references.extract_references(doc, work_root, split_printed=False)
+        else:
+            references.extract_references(doc, work_root)
         if workbench:
             _recover_references(doc, work_root, work_dir, baseline)
         source_pdf = os.path.join(os.path.dirname(os.path.abspath(source_root)), "uploads", doc + ".pdf")
@@ -420,6 +423,14 @@ def complete_metadata(doc, out_root, layout_meta, source_root, *, workbench=Fals
             merged[field] = layout_meta.get(field)
         for field in ("layout", "abstain", "abstain_reason"):
             merged[field] = layout_meta.get(field)
+        if __package__:
+            from . import source_boundaries
+        else:
+            import source_boundaries
+        audit = load_audit(work_dir)
+        audit["source_boundaries"] = source_boundaries.reconcile(
+            merged, source_dir, source_pdf, disabled=disabled_boundaries)
+        save_audit(work_dir, audit)
         if workbench:
             _apply_source_review(merged, source_dir, work_dir)
         merged["generated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")

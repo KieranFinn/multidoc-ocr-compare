@@ -12,6 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = os.path.dirname(HERE)
 sys.path.insert(0, PIPE)
 from workspaces import layout_mirror
+from layoutx.roman_names import _tail_surname_variants
 from layoutx.abstracts import (_is_korean_region_head, _quoted_korean_tail_abstract,
                                paired_tail_english_region)
 from metapy import front, langid
@@ -2707,6 +2708,84 @@ def prefer_channel_keywords(primary, fallback, doc=None):
     return primary
 
 
+def _restore_keyword_bullet(doc, values):
+    """Remove only a detached label bullet confirmed by a second labelled reading."""
+    audit = {"rule": "keyword_label_bullet_v1", "field": "keywords"}
+    if len(values) < 2 or not re.match(r"^●\s+[가-힣]", values[0]):
+        return values, dict(audit, reason="no_label_bullet")
+    first = values[0][1:].lstrip()
+    for index in range(2):
+        path = os.path.join(ROOT, doc, "merged", f"page_{index}.json")
+        if not os.path.isfile(path):
+            continue
+        channels = load(path).get("channels") or {}
+        marked, corroborated = {}, {}
+        for channel in ("dots", "paddle", "mineru"):
+            for block in channels.get(channel) or []:
+                for line in norm_spaces(block.get("text")).splitlines():
+                    match = re.match(r"^\s*주제어(?:\s+(●|\$\\bullet\$)\s+|\s*)([^,，]+)[,，]", line)
+                    if not match or fold(match[2]) != fold(first) or not block.get("box"):
+                        continue
+                    group = marked if match[1] == "●" else corroborated
+                    group[channel] = {"box": block["box"], "line": line}
+        if marked and corroborated.keys() - marked.keys():
+            return [first] + values[1:], dict(audit, reason="matched", page=index + 1,
+                                             before=values[0], after=first,
+                                             channels={**corroborated, **marked})
+    return values, dict(audit, reason="no_independent_label")
+
+
+def _restore_keyword_boundary(doc, values, authors):
+    """Require two independent first-page keyword/byline pairs before trimming."""
+    audit = {"rule": "keyword_byline_v1", "field": "keywords", "page": 1}
+    if len(values) < 2:
+        return values, dict(audit, reason="short_list")
+    last = values[-1]
+    names = {fold(a.get("name")) for a in authors if a.get("page", 1) == 1}
+    names = {n for n in names if re.fullmatch(r"[가-힣]{2,5}", n) and n in fold(last)[1:]}
+    if not names:
+        return values, dict(audit, reason="no_author_suffix")
+    byline_start = re.compile(r"(?:" + "|".join(r"\s*".join(n) for n in sorted(names)) + r")[\s*·•,]")
+    path = os.path.join(ROOT, doc, "merged", "page_0.json")
+    if not os.path.isfile(path):
+        return values, dict(audit, reason="no_front_page")
+    page = load(path)
+    height = page.get("h") or 0
+    if height <= 0:
+        return values, dict(audit, reason="no_geometry")
+    votes = collections.defaultdict(dict)
+    candidates = _channel_keyword_candidates(doc, pages=[page], located=True)
+    for terms, channel, _, box in candidates:
+        if not box or len(terms) != len(values):
+            continue
+        # Earlier OCR variants do not change the boundary. Require at least half of the preceding terms, normally two or more.
+        anchors = zip(_keyword_key(terms[:-1]), _keyword_key(values[:-1]))
+        if sum(a == b for a, b in anchors) < min(len(values) - 1, max(2, len(values) // 2)):
+            continue
+        key = fold(terms[-1])
+        if not key or not fold(last).startswith(key):
+            continue
+        suffix = fold(last)[len(key):].replace("*", "")
+        if not any(suffix.startswith(n) and len(suffix) >= len(n) + 2 for n in names):
+            continue
+        for block in page["channels"][channel]:
+            upper = block.get("box")
+            if not upper or upper[3] + .2 * height > box[1]:
+                continue
+            for line in (block.get("text") or "").splitlines():
+                if (fold(line).replace("*", "") == suffix
+                        and byline_start.match(line.strip())):
+                    votes[key][channel] = {"keyword_box": box, "byline_box": upper, "line": line}
+    if len(votes) != 1 or len(next(iter(votes.values()))) < 2:
+        return values, dict(audit, reason="conflicting_or_insufficient_pairs")
+    key, evidence = next(iter(votes.items()))
+    # Keep the original spelling and spacing of every surviving term.
+    end = list(re.finditer(r"[^\s\uf613]", last))[len(key) - 1].end()
+    restored = last[:end]
+    return values[:-1] + [restored], dict(audit, reason="matched", channels=evidence,
+                                         before=last, after=restored)
+
+
 def _drop_keyword_subtitle(doc, values, subtitle):
     """Restore a keyword when unified attached a confirmed front-page subtitle."""
     if not values or not subtitle or not values[-1].endswith(subtitle):
@@ -2930,52 +3009,6 @@ def _tail_structural_title(units, title_u):
 def _tail_name_surname(name):
     """仅用于歧义检测：逗号形取姓，空格形取末词；不做任何罗马化。"""
     return (name.split(",", 1)[0] if "," in name else name.split()[-1]).strip().casefold()
-
-
-# 常见韩姓 -> 罗马转写变体（保守守卫用；只做「是否可能同一人」的宽松判定）。
-_TAIL_SURNAME_VARIANTS = {
-    "김": {"kim", "gim"}, "이": {"lee", "yi", "rhee"}, "박": {"park", "bak", "pak"},
-    "최": {"choi", "choe"}, "정": {"jung", "jeong", "chung"}, "조": {"cho", "jo"},
-    "윤": {"yoon", "yun"}, "장": {"jang", "chang"}, "임": {"lim", "im"},
-    "한": {"han"}, "오": {"oh"}, "서": {"seo", "suh"}, "신": {"shin", "sin"},
-    "권": {"kwon", "kweon"}, "황": {"hwang"}, "안": {"ahn", "an"}, "송": {"song"},
-    "유": {"yoo", "yu", "ryu"}, "류": {"yoo", "yu", "ryu"},
-    "전": {"jeon", "jun", "chun"}, "홍": {"hong"}, "고": {"ko", "go"},
-    "문": {"moon", "mun"}, "양": {"yang"}, "손": {"son"},
-    "배": {"bae", "pae"}, "백": {"baek", "paek"}, "남": {"nam"},
-    "심": {"shim", "sim"}, "노": {"noh", "roh"}, "강": {"kang", "gang"},
-    "구": {"koo", "gu"},
-    # 2 字复姓优先于首字判定
-    "남궁": {"namkung", "namgoong", "namgung"}, "사공": {"sagong", "sakong"},
-    "선우": {"sunwoo", "seonwoo"}, "제갈": {"jegal", "jekal"},
-    "황보": {"hwangbo"},
-}
-_TAIL_COMPOUND_SURNAMES = ("남궁", "사공", "선우", "제갈", "황보")
-
-# 语料中确证的高频异写补充（上表逐项保留，仅扩充 allowed variants，
-# 避免把 "Yim, Young-eon"(임) / "You, Hyo Jin"(유) / "Goo, Hye Kyoung"(구)
-# / "Paik, Chan Young"(백) 这类正确署名误判成跨作者错配）。
-_TAIL_SURNAME_ALIASES = {
-    "임": {"yim"}, "유": {"you"}, "류": {"you"},
-    "구": {"goo"}, "백": {"paik"},
-}
-
-
-def _tail_surname_variants(author_name):
-    """取 authors[0] 的姓：复姓优先，否则首字；无法判定返回 None。"""
-    name = (author_name or "").strip()
-    for comp in _TAIL_COMPOUND_SURNAMES:
-        if name.startswith(comp):
-            return set(_TAIL_SURNAME_VARIANTS[comp]) | _TAIL_SURNAME_ALIASES.get(comp, set())
-    if name and "\uac00" <= name[0] <= "\ud7a3":
-        # 外文姓名音译（如 고바야시요시아키）无法按韩姓拆姓，放行不拦。
-        m = re.match(r"[\uac00-\ud7a3]+", name)
-        if m and len(m.group(0)) >= 5:
-            return None
-        base = _TAIL_SURNAME_VARIANTS.get(name[0])
-        if base is not None:
-            return set(base) | _TAIL_SURNAME_ALIASES.get(name[0], set())
-    return None
 
 
 def _tail_first_surname_aligned(authors, names):
@@ -3597,7 +3630,7 @@ def recover_korean_title(ps, title, title_u, english_title, *, doc=None):
     return title, title_u, None
 
 
-def extract(fp, clusters):
+def extract(fp, clusters, *, restore_keyword_byline=True, restore_keyword_bullet=True):
     key = tuple(fp["cluster_key"])
     observed_cluster_id = next((c["cluster_id"] for c in clusters if tuple(c["key"]) == key), None)
     template = template_for_fingerprint(key)
@@ -3815,6 +3848,12 @@ def extract(fp, clusters):
                                evidence={"source": "prior_supported", "box": old.get("box")})
         else:
             base[field] = old
+    if restore_keyword_bullet and base["keywords"] and base["keywords"][0].startswith("●"):
+        base["keywords"], base["layout"]["keyword_bullet"] = _restore_keyword_bullet(
+            fp["doc"], base["keywords"])
+    if restore_keyword_byline:
+        base["keywords"], base["layout"]["keyword_boundary"] = _restore_keyword_boundary(
+            fp["doc"], base["keywords"], base["authors"])
     return base
 
 
@@ -3829,6 +3868,14 @@ def main():
                     help="A/B 开关：关闭指定署名 parser（规则 id 见 signature.RULES）")
     ap.add_argument("--disable-hybrid-rules", nargs="*", default=(),
                     help="A/B 开关：关闭指定混合分派规则")
+    ap.add_argument("--disable-keyword-byline", action="store_true",
+                    help="禁用首页署名粘连关键词修复")
+    ap.add_argument("--disable-keyword-bullet", action="store_true",
+                    help="禁用韩文关键词标签圆点修复")
+    from layoutx.source_boundaries import RULES as boundary_rules
+    ap.add_argument("--disable-source-boundaries", nargs="*", default=(),
+                    choices=(*boundary_rules, "printed_citations"),
+                    help="禁用指定的原文边界规则")
     args = ap.parse_args()
     output = os.path.normcase(os.path.realpath(args.out))
     for path in (args.root, ROOT, layout_mirror(args.root), layout_mirror(ROOT)):
@@ -3841,18 +3888,24 @@ def main():
     clusters = load(args.clusters)["cluster_list"]
     with open(args.fingerprints, encoding="utf-8") as fh:
         fps = [json.loads(x) for x in fh if x.strip()]
+    keyword_options = {}
+    if args.disable_keyword_byline:
+        keyword_options["restore_keyword_byline"] = False
+    if args.disable_keyword_bullet:
+        keyword_options["restore_keyword_bullet"] = False
     wanted = set(args.docs or [])
     count = 0
     for fp in fps:
         if wanted and fp["doc"] not in wanted:
             continue
         doc = fp["doc"]
-        meta = extract(fp, clusters)
+        meta = extract(fp, clusters, **keyword_options)
         try:
             from . import extended
         except ImportError:
             import extended
-        meta = extended.complete_metadata(doc, NEW, meta, ROOT)
+        options = {"disabled_boundaries": args.disable_source_boundaries} if args.disable_source_boundaries else {}
+        meta = extended.complete_metadata(doc, NEW, meta, ROOT, **options)
         count += 1
         if count % 100 == 0:
             print("extracted", count, file=sys.stderr)

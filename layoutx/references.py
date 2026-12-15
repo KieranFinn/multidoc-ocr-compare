@@ -918,7 +918,25 @@ def _merge_channel_entries(base, channel):
     return merged
 
 
-def extract_references(doc, out_root):
+def _split_printed_citations(entries):
+    """Separate only complete, unnumbered citations with independent publication years."""
+    out = []
+    evidence = []
+    for entry in entries:
+        text = entry.get("text") or ""
+        parts = re.split(r"(?<=\.)[ \t]*\n(?=[가-힣]{2,4},\s*「)",text)
+        if (entry.get("num") is not None or len(parts)!=2
+                or not re.search(r"『[^』]+』.*(?:19|20)\d{2}\.$",parts[0])
+                or not re.search(r"「[^」]+」.*『[^』]+』.*(?:19|20)\d{2}",parts[1])
+                or not all(is_valid_reference({"text":line}) for line in parts)):
+            out.append(entry)
+            continue
+        evidence.append({"page":entry["page"],"uid":entry["uid"],"raw":text})
+        out.extend(dict(entry,text=line,split_independent=True) for line in parts)
+    return out,evidence
+
+
+def extract_references(doc, out_root, *, split_printed=True):
     doc_dir = os.path.join(out_root, doc)
     pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
     ref_pages, head = reference_region(pdata, pages)
@@ -987,6 +1005,9 @@ def extract_references(doc, out_root):
     entries = [e for e in trimmed if is_valid_reference(e)]
     filtered_count = pre_filter_count - len(entries)
     # Invalid combined blocks should never suppress a separately read citation.
+    separated = []
+    if split_printed:
+        entries, separated = _split_printed_citations(entries)
     entries = _dedup_entries(entries)
     numbered = sum(e.get("num") is not None for e in entries)
     if numbered >= 3 and numbered >= .8 * len(entries):
@@ -1012,6 +1033,7 @@ def extract_references(doc, out_root):
                   "candidate_blocks": len(blocks), "candidate_entries": len(entries),
                   "non_reference_filtered": filtered_count}
     audit = load_audit(doc_dir)
+    audit["printed_citations_v1"] = {"enabled":split_printed, "field":"references","matches":separated}
     audit.update({"references": audits, "layout_reference_region": validation,
                   "ref_yield_guard": grammar._yield_guard(pdata, pages, ref_pages, len(refs)),
                   "ref_coverage_guard": grammar._coverage_guard(meta, pdata, pages)})

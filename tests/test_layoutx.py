@@ -985,6 +985,66 @@ class ExtendedMetadataTests(unittest.TestCase):
             self.assertEqual(name if clean_channels == 2 else "Case report" + name, fields["journal"]["value"])
             self.assertEqual("nlm_rubric" if clean_channels == 2 else None, evidence and evidence["cue"])
 
+    def test_primary_printed_journal_replaces_short_article_title(self):
+        rows = [(channel, "Page-header", [0, 20, 500, 50], "구성주의유아교육연구 제11권 제2호")
+                for channel in ("mineru", "dots")]
+        fields = {"journal": {"value": "순천만", "uid": None,
+                              "confidence": {"level": "mid", "source": "running_header"}}}
+        meta = {"title": {"value": "어린이 그림책 『순천만』 생태표현의 예술성 분석"}}
+        with mock.patch.object(masthead, "channel_blocks", return_value={1: rows, 2: rows}):
+            evidence = masthead._prefer_primary_printed_journal(
+                fields, "sample", {0: {"h": 1000, "unified": []}, 1: {"h": 1000, "unified": []}},
+                [0, 1], meta, set())
+        self.assertEqual("구성주의유아교육연구", fields["journal"]["value"])
+        self.assertEqual("citation", evidence["cue"])
+
+    def test_primary_printed_journal_preserves_bilingual_current(self):
+        printed = "문화와 정치 ∙ Culture and Politics"
+        rows = [(channel, "Page-footer", [0, 950, 500, 980], printed)
+                for channel in ("mineru", "dots")]
+        fields = {"journal": {"value": printed, "uid": None,
+                              "confidence": {"level": "mid", "source": "running_header"}}}
+        with mock.patch.object(masthead, "channel_blocks", return_value={1: rows, 2: rows}):
+            evidence = masthead._prefer_primary_printed_journal(
+                fields, "sample", {0: {"h": 1000, "unified": []}, 1: {"h": 1000, "unified": []}},
+                [0, 1], {}, set())
+        self.assertIsNone(evidence)
+        self.assertEqual(printed, fields["journal"]["value"])
+
+    def test_primary_printed_journal_allows_article_about_the_journal(self):
+        printed = "상담학연구: 사례 및 실제 Korean Journal of Counseling: Case Studies and Practice 2025, Vol. 10, No. 2"
+        rows = [(channel, "Page-header", [0, 20, 900, 60], printed)
+                for channel in ("mineru", "dots")]
+        fields = {"journal": {"value": "한국상담학회", "uid": None,
+                              "confidence": {"level": "mid", "source": "running_header"}}}
+        meta = {"title": {"value": "「상담학연구: 사례 및 실제」의 발전 방향성 및 과제"}}
+        with mock.patch.object(masthead, "channel_blocks", return_value={1: rows, 2: rows}):
+            evidence = masthead._prefer_primary_printed_journal(
+                fields, "sample", {0: {"h": 1000, "unified": []}, 1: {"h": 1000, "unified": []}},
+                [0, 1], meta, set())
+        self.assertEqual("상담학연구: 사례 및 실제", fields["journal"]["value"])
+        self.assertEqual("citation", evidence["cue"])
+
+    def test_doi_logo_replaces_article_title_with_printed_label(self):
+        candidate = {"journal": {"value": "해리 포터", "uid": "u2",
+                                 "confidence": {"level": "mid", "source": "regex"}},
+                     "volume": {"value": 19}}
+        source = [(0, "doi", "https://doi.org/10.23086/trans.2025.19.04")]
+        meta = {"title": {"value": "『해리 포터』의 미디어 전환에 따른 주제 의식의 변화"}}
+        reads = [("paddle", "Page-footer", [], "trans- 19")]
+        with mock.patch.object(masthead, "channel_blocks", return_value={1: reads}):
+            masthead._channel_doi_masthead("sample", candidate, source, meta)
+        self.assertEqual("trans-", candidate["journal"]["value"])
+
+    def test_month_fragment_uses_corroborated_english_masthead(self):
+        result = {"journal": {"value": "April", "uid": "u0"},
+                  "journal_en": {"value": "Journal of Real Estate Analysis"}}
+        with mock.patch.object(masthead, "_strong_en_masthead",
+                               return_value=("Journal of Real Estate Analysis", "u1", "high")):
+            evidence = masthead._correct_month_journal_fragment(result, [], {}, [0], set(), "en")
+        self.assertEqual("Journal of Real Estate Analysis", result["journal"]["value"])
+        self.assertEqual("April", evidence["old"])
+
     def test_publication_rubric_does_not_win_running_journal(self):
         from metapy import issue
         source = [(p, None, label) for p in (0, 1, 2)
