@@ -113,17 +113,22 @@ def _refresh_cell(field, old, local, odps, meta, states):
     refresh_order = (field == "authors_en" and
                      (old[0] == "diff" or old_detail.get("kind") == "printed_name_order_v1")
                      and not old_detail.get("sourceAudit"))
-    if [left, right] == old[3:5] and not old_detail.get("sourceRepair") and not refresh_order:
+    refresh_english = (field == "journal_en" and "alias" in states and old[0] in ("diff", "alias")
+                       and not old_detail.get("sourceAudit"))
+    if [left, right] == old[3:5] and not old_detail.get("sourceRepair") and not (refresh_order or refresh_english):
         cell = list(old)
         cell[2] = br.language_flags(field, left, right, meta)
         return cell
 
     cell = br.compare(field, local[field], odps[field], meta, odps_year=odps["year"],
                       odps_authors_en=odps["authors_en"])
-    if (refresh_order and [left, right] == old[3:5] and cell[0] == old[0] == "diff"
+    if ((refresh_order or refresh_english) and [left, right] == old[3:5] and cell[0] == old[0] == "diff"
             and not old_detail.get("sourceRepair")):
         # Preserve prior review details for unresolved records.
         return list(old[:2]) + [cell[2]] + list(old[3:])
+    if field == "journal_en" and cell[0] == "alias" and "alias" not in states:
+        cell = cell[:6]
+        cell[0] = "diff"
     if cell[0] == "format" and "format" not in states:
         cell[0] = "same"
     prior = old_detail.get("priorSourceReview")
@@ -175,7 +180,7 @@ def refresh_document(doc, out_root, *, config_path=CONFIG_PATH):
         workbook = Path(config["workbook"])
         workbook_stamp = _stamp(workbook)
         source_version = [meta["publish_id"], str(workbook), *workbook_stamp, *report_stamp]
-        if not entry or entry.get("sourceVersion") != source_version:
+        if not entry or entry.get("sourceVersion") != source_version or entry.get("comparisonVersion") != 2:
             lookup, mappings, arts = _workbook_index(workbook, workbook_stamp, tuple(config["roots"].items()))
             article = base[2]
             ids = mappings[workspace].get(doc)
@@ -185,7 +190,7 @@ def refresh_document(doc, out_root, *, config_path=CONFIG_PATH):
             local, odps = br.local_fields(meta), br.odps_fields(row)
             cells = [_refresh_cell(field, old, local, odps, meta, schema["states"])
                      for field, old in zip(schema["fields"], base[6], strict=True)]
-            entry = dict(sourceVersion=source_version, snapshot=meta["generated"],
+            entry = dict(sourceVersion=source_version, comparisonVersion=2, snapshot=meta["generated"],
                          title=br.display(local["title"]) or br.display(row["a_title"]),
                          titles=[br.display(local["title_en"]), br.display(odps["title_en"]),
                                  br.display(row["a_title"])],

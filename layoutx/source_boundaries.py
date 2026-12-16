@@ -2,12 +2,70 @@
 
 import collections
 import copy
+import itertools
 import json
 import re
 import unicodedata
 from contextlib import closing
 from pathlib import Path
 
+if __package__:
+    from . import (
+        printed_appointments,
+        printed_blocks,
+        printed_endmatter,
+        printed_fronts,
+        printed_headings,
+        printed_imprint,
+        printed_medical,
+        printed_notes,
+        printed_pairs,
+        printed_paragraphs,
+        printed_recovery,
+        printed_references,
+        printed_rosters,
+        printed_sections,
+        printed_synopses,
+        printed_vocabulary,
+    )
+    from .roman_names import _TAIL_SURNAME_ALIASES, _TAIL_SURNAME_VARIANTS
+else:
+    import printed_appointments
+    import printed_blocks
+    import printed_endmatter
+    import printed_fronts
+    import printed_headings
+    import printed_imprint
+    import printed_medical
+    import printed_notes
+    import printed_pairs
+    import printed_paragraphs
+    import printed_recovery
+    import printed_references
+    import printed_rosters
+    import printed_sections
+    import printed_synopses
+    import printed_vocabulary
+    from roman_names import _TAIL_SURNAME_ALIASES, _TAIL_SURNAME_VARIANTS
+
+EXTENSION_VERSION = "printed_extensions_v2"
+EXTENSIONS = (
+    printed_sections,
+    printed_paragraphs,
+    printed_vocabulary,
+    printed_imprint,
+    printed_rosters,
+    printed_medical,
+    printed_pairs,
+    printed_notes,
+    printed_recovery,
+    printed_headings,
+    printed_fronts,
+    printed_synopses,
+    printed_endmatter,
+    printed_appointments,
+)
+ADDITIONAL_RULES = tuple(rule for module in EXTENSIONS for rule in module.RULES) + printed_references.RULES
 VERSION = "source_boundaries_v1"
 RULES = (
     "korean_summary",
@@ -31,9 +89,12 @@ RULES = (
     "published_summary",
     "tail_continuation",
     "printed_title_block",
+    "printed_title_suffix",
     "running_roster",
     "marked_organizations",
     "running_names",
+    *printed_blocks.RULES,
+    *ADDITIONAL_RULES,
 )
 HEAD = re.compile(
     r"(?m)^[ ❶❚■▣◆│•●【\[]*(?:국문\s*초록|국문\s*요약|한글요약|논문요약|초\s*록|요\s*약)[】\]]?\s+"
@@ -44,6 +105,18 @@ NOISE = re.compile(
     re.IGNORECASE,
 )
 HANGUL = re.compile("[가-힣]")
+TITLE_ORGANIZATION = re.compile(
+    r"(?i)\b(?:university|univ\.?|college|institute|school|department|division|ministry|bureau|"
+    r"laborator(?:y|ies)|center|centre|academy|hospital|foundation|research)\b"
+)
+TITLE_PERSON = re.compile(r"[A-Z][A-Za-z'’-]+(?:\s+[A-Z][A-Za-z'’-]+){1,3}")
+TITLE_FUNCTION_WORDS = re.compile(
+    r"(?i)\b(?:of|the|for|with|between|among|from|under|on|in|to|as|by|and|"
+    r"focusing|focused|analysis|study|effect|effects|development|comparison|considerations)\b"
+)
+ROMAN_SURNAMES = {variant for values in _TAIL_SURNAME_VARIANTS.values() for variant in values}
+ROMAN_SURNAMES.update(variant for values in _TAIL_SURNAME_ALIASES.values() for variant in values)
+ROMAN_SURNAMES.update({"heo", "hur"})
 
 
 def compact(value):
@@ -52,6 +125,129 @@ def compact(value):
 
 def plain(value):
     return " ".join(value.replace("\uf613", " ").split())
+
+
+def _alnum(value):
+    return "".join(char for char in unicodedata.normalize("NFKC", value or "") if char.isalnum())
+
+
+def _alnum_prefix(value, length):
+    count = 0
+    for index, char in enumerate(value):
+        for normalized in unicodedata.normalize("NFKC", char):
+            if normalized.isalnum():
+                count += 1
+        if count >= length:
+            return value[: index + 1], value[index + 1 :]
+
+
+def _person_fragment(value):
+    cleaned = re.sub(r"\$\s*\^\s*\{[^}]*\}\s*\$", " ", value)
+    cleaned = re.sub(r"[\d*†‡¹²³⁴⁵⁶⁷⁸⁹⁰ª$^{}]", " ", cleaned)
+    if TITLE_FUNCTION_WORDS.search(cleaned):
+        return False
+    words = re.findall(r"[A-Za-z][A-Za-z'’-]*", cleaned)
+    return (
+        2 <= len(words) <= 5
+        and all(word[0].isupper() for word in words)
+        and any(word.casefold() in ROMAN_SURNAMES for word in words)
+    )
+
+
+def _person_line(value, has_following_organization=False):
+    if TITLE_FUNCTION_WORDS.search(value.replace(" and ", " ")):
+        return False
+    if " and " in value:
+        return all(_person_fragment(part) for part in value.split(" and "))
+    if "·" in value or "∙" in value:
+        return all(_person_fragment(part) for part in re.split("[·∙]", value))
+    if "," in value:
+        parts = [part.strip() for part in value.split(",")]
+        return all(_person_fragment(part) for part in parts) or (
+            has_following_organization and _person_fragment(value)
+        )
+    return has_following_organization and _person_fragment(value)
+
+
+def _organization_line(value, affiliations):
+    if re.match(
+        r"(?i)^(?:division|department|ministry|bureau|university|college|institute|school|center|centre|laboratory)\s+of\b",
+        value,
+    ):
+        return True
+    folded = _alnum(value)
+    return bool(folded) and any(folded == _alnum(org) for org in affiliations)
+
+
+def _byline_lines(lines, affiliations):
+    if not lines:
+        return False
+    second_organization = len(lines) > 1 and _organization_line(lines[1], affiliations)
+    first = lines[0]
+    if _person_line(first, second_organization) or _organization_line(first, affiliations):
+        return True
+    words = re.findall(r"[A-Za-z][A-Za-z'’-]*", first)
+    return bool(
+        TITLE_PERSON.search(first)
+        and TITLE_ORGANIZATION.search(first)
+        and not TITLE_FUNCTION_WORDS.search(first)
+        and any(word.casefold() in ROMAN_SURNAMES for word in words)
+    )
+
+
+def _printed_title_suffix(value, text, affiliations):
+    """Match a complete printed title followed by an independent byline or organization."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    current = _alnum(value)
+    candidates = {}
+    for start in range(len(lines)):
+        for end in range(start + 1, min(start + 7, len(lines) + 1)):
+            printed = _alnum(" ".join(lines[start:end]))
+            if not 18 <= len(printed) < len(current) or not current.startswith(printed):
+                continue
+            split = _alnum_prefix(value, len(printed))
+            if not split:
+                continue
+            raw_title, raw_suffix = split
+            if raw_suffix[:1] and not raw_suffix[0].isspace():
+                continue
+            title, suffix = raw_title.strip(), raw_suffix.strip()
+            if len(_alnum(suffix)) < 8 or any(
+                _byline_lines(lines[position : position + 2], affiliations)
+                for position in range(start + 1, end)
+            ):
+                continue
+            for skip in range(2):
+                # A missing byline can separate the title and a copied organization.
+                if skip and (end >= len(lines) or not _person_line(lines[end], True)):
+                    continue
+                for width in range(1, 4):
+                    following = lines[end + skip : end + skip + width]
+                    if len(following) != width or not _byline_lines(following, affiliations):
+                        continue
+                    anchor = _alnum(" ".join(following))
+                    if len(anchor) < 5 or _alnum(suffix) != anchor:
+                        continue
+                    if skip and not _organization_line(following[0], affiliations):
+                        continue
+                    if not skip and _organization_line(following[0], affiliations):
+                        continue
+                    if width > 1 and not all(
+                        a.endswith(",") or b.startswith(",") or _organization_line(b, affiliations)
+                        for a, b in itertools.pairwise(following)
+                    ):
+                        continue
+                    candidates[title] = {
+                        "title_lines": lines[start:end],
+                        "byline_lines": following,
+                        "removed": suffix,
+                    }
+    if not candidates:
+        return
+    longest = max(len(_alnum(title)) for title in candidates)
+    best = [item for item in candidates.items() if len(_alnum(item[0])) == longest]
+    if len(best) == 1:
+        return best[0]
 
 
 def read_pdf(filename):
@@ -98,6 +294,7 @@ def _summary(text):
         or "교신저자" in body
         or len(HANGUL.findall(body)) < 75
         or NOISE.search(body)
+        or re.search(r"[,，](?:\s*[,，]){2,}", body)
         or re.search(r"[가-힣]ž[가-힣]", body)
         or re.search(r"(?m)^\s*(?:[ⅠI1][.．]\s*서|참고문헌|Abstract\b|[*†])", body)
     ):
@@ -128,6 +325,24 @@ def _continued(pages):
     ):
         return
     return left + " " + right
+
+
+def _without_repeated_title(body, title, prior):
+    key = compact(title)
+    if len(key) < 8 or not compact(body).startswith(key):
+        return body
+    match = re.match(r"^\s*" + r"\s*".join(re.escape(char) for char in key) + r"(?=\s|$)", body)
+    if not match:
+        return
+    stripped = body[match.end() :].strip()
+    previous = compact(prior)
+    if (
+        len(compact(stripped)) < 120
+        or not stripped.endswith(("다.", "다。"))
+        or (previous and previous[:40] not in compact(stripped)[:180])
+    ):
+        return
+    return stripped
 
 
 def _ko_body(body, old):
@@ -867,6 +1082,7 @@ def reconcile(meta, source_dir, pdf, *, disabled=(), printed=None):
         else:
             meta[field] = new
 
+    title = value("title")
     summaries = [(i, _summary(pages.get(i, ""))) for i in (1, 2)]
     summaries = [(i, s) for i, s in summaries if s]
     if not summaries:
@@ -883,7 +1099,8 @@ def reconcile(meta, source_dir, pdf, *, disabled=(), printed=None):
         combined = _continued(pages)
         if combined:
             prior = value("abstract")
-            if compact(prior)[:24] in compact(combined) or not HANGUL.search(prior):
+            combined = _without_repeated_title(combined, title, prior)
+            if combined and (compact(prior)[:24] in compact(combined) or not HANGUL.search(prior)):
                 change(
                     "korean_summary",
                     "abstract",
@@ -893,18 +1110,20 @@ def reconcile(meta, source_dir, pdf, *, disabled=(), printed=None):
                 )
     if len(summaries) == 1:
         page, (body, tail, label) = summaries[0]
-        change(
-            "korean_summary",
-            "abstract",
-            _ko_body(body, value("abstract")),
-            page,
-            {
-                "start": body[:45],
-                "end": body[-45:],
-                "label": label,
-                "end_page": page if label in pages[page] else 2,
-            },
-        )
+        body = _without_repeated_title(body, title, value("abstract"))
+        if body:
+            change(
+                "korean_summary",
+                "abstract",
+                _ko_body(body, value("abstract")),
+                page,
+                {
+                    "start": body[:45],
+                    "end": body[-45:],
+                    "label": label,
+                    "end_page": page if label in pages[page] else 2,
+                },
+            )
         terms = _terms(tail, meta.get("keywords") or [])
         if not terms and label == "핵심주제어":
             parts = [t.strip() for t in tail.lstrip(" \t\n:：").split("\n")[0].split(",")]
@@ -929,7 +1148,6 @@ def reconcile(meta, source_dir, pdf, *, disabled=(), printed=None):
             change("front_terms", "keywords", terms, page, tail.strip()[:260])
 
     # A subtitle may have swallowed an entire abstract table.
-    title = value("title")
     boundary = re.search(
         r"\s*[:：]\s*<table[^>]*>\s*<tr>\s*<td>\s*국문\s*(?:초록|요약)", title, re.IGNORECASE
     )
@@ -1098,6 +1316,12 @@ def reconcile(meta, source_dir, pdf, *, disabled=(), printed=None):
             )
             or title_key in old_key
             or old_key.startswith(("thisstudy", "thispaper", "thepurpose"))
+            or (
+                compact(value("title")).lower() == title_key
+                and len(old_key) >= len(title_key) + 30
+                and re.search(r"[.!?](?:\s|$)", old)
+                and (meta.get("title_en") or {}).get("page") != count
+            )
             or re.search(r"\b(?:19|20)\d{2},\s*\d+;", old)
         ):
             change("english_tail", "title_en", english, count, {"byline": names})
@@ -1164,6 +1388,12 @@ def reconcile(meta, source_dir, pdf, *, disabled=(), printed=None):
                 page,
                 {"pages": used, "start": body[:45], "end": body[-45:]},
             )
+    if "title_en" not in changes and "printed_title_suffix" not in disabled:
+        old = meta.get("title_en") or {}
+        page = old.get("page") or 1
+        restored = _printed_title_suffix(value("title_en"), pages.get(page, ""), meta.get("affiliations") or [])
+        if restored:
+            change("printed_title_suffix", "title_en", restored[0], page, restored[1])
     if "title_en" not in changes:
         old = value("title_en")
         for i, page in pages.items():
@@ -1179,4 +1409,65 @@ def reconcile(meta, source_dir, pdf, *, disabled=(), printed=None):
             ):
                 change("labelled_title", "title_en", plain(match[1]), i, match[2])
                 break
+
+    def read_byline_page(number):
+        if not pdf or not Path(pdf).is_file():
+            return ""
+        try:
+            import pypdfium2 as pdfium
+
+            with closing(pdfium.PdfDocument(str(pdf))) as document:
+                if number < 1 or number > len(document):
+                    return ""
+                with closing(document[number - 1]) as pg, closing(pg.get_textpage()) as text:
+                    return text.get_text_bounded().replace("\r", "").replace("\uf613", " ")
+        except (ImportError, OSError, ValueError, RuntimeError) as error:
+            audit["byline_pdf_error"] = type(error).__name__
+            return ""
+
+    printed_blocks.reconcile(meta, pages, count, change, changes, disabled, units, read_byline_page)
+    author_change = changes.get("authors", {})
+    if author_change.get("rule") in ("running_byline", "column_roster"):
+        detail = author_change["evidence"]
+        if detail.get("english") and "column_names" not in disabled:
+            audit["rules"]["column_names"] = "matched"
+        if detail.get("column_affiliations") and "column_organizations" not in disabled:
+            audit["rules"]["column_organizations"] = "matched"
+
+    # An earlier accepted correction owns its field. Keep the modules
+    # ordered, and preserve the exact field identity for reversal.
+    audit["extension_version"] = EXTENSION_VERSION
+
+    def dispatch(module):
+        def offer(rule, field, new, page, evidence):
+            if rule not in module.RULES:
+                raise ValueError("unregistered rule: " + rule)
+            if field in changes or rule in disabled:
+                return
+            if field == "authors" and any(
+                isinstance(a, dict) and a.get("source") in {"odps_manual", "web_record", "publisher_registry"}
+                for a in meta.get("authors") or []
+            ):
+                audit["rules"][rule] = "curated"
+                return
+            if module is not printed_recovery and field == "authors" and meta.get("abstain"):
+                return
+            change(rule, field, new, page, dict(evidence, version=module.VERSION))
+            if field in changes and module is printed_recovery and field == "authors":
+                changes[field]["coupled_before"] = {
+                    "abstain": meta["abstain"], "abstain_reason": meta["abstain_reason"]
+                }
+                meta.update(abstain=False, abstain_reason=None)
+
+        if not disabled.issuperset(module.RULES):
+            if module is printed_endmatter:
+                module.reconcile(meta, pages, units, offer, disabled, read_byline_page, pdf)
+            else:
+                module.reconcile(meta, pages, units, offer, disabled)
+
+    for module in EXTENSIONS:
+        dispatch(module)
+    structured = printed_references.reconcile(meta, pages, read_byline_page, disabled)
+    audit["structured_references"] = structured
+    audit["rules"].update(structured["rules"])
     return audit

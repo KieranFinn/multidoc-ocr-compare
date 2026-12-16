@@ -760,7 +760,22 @@ def printed_name_order(local, odps, meta):
     return changed
 
 
-def compare(field, local, odps, meta, odps_year=None, *, odps_authors_en=()):
+def _english_journal_alias(left, right, meta, odps_year):
+    """Use the primary journal's registered identity, never a free-standing acronym."""
+    primary = display(field_value(meta, "journal"))
+    if not all(LATIN.search(s) and not KO.search(s) for s in (left, right, primary)):
+        return
+    local_year = display(field_value(meta, "year"))
+    year = display(odps_year) or local_year
+    if not year or (local_year and year != local_year):
+        return
+    volume = numeric(display(field_value(meta, "volume")), "volume")
+    evidence = journal_alias(primary, right, year, local_volume=volume)
+    if evidence and journal_alias(left, right, year, local_volume=volume) is evidence:
+        return evidence
+
+
+def compare(field, local, odps, meta, odps_year=None, *, odps_authors_en=(), allow_english_alias=True):
     shape = ""
     alias_row = None
     raw_local = "\n".join(local) if isinstance(local, list) else display(local)
@@ -817,6 +832,9 @@ def compare(field, local, odps, meta, odps_year=None, *, odps_authors_en=()):
         a, b = typographic_key(field, left), typographic_key(field, right)
         if a and a == b:
             status, shape = "format", ""
+        elif (field == "journal_en" and allow_english_alias
+              and (alias_row := _english_journal_alias(lv, ov, meta, odps_year))):
+            status, shape = "alias", "text"
         elif (field == "authors_en" and isinstance(local, list) and isinstance(odps, list)
               and printed_name_order(local, odps, meta)):
             return ["format", "", flags, lv, ov, None, {"kind": "printed_name_order_v1"}]
@@ -837,6 +855,9 @@ def compare(field, local, odps, meta, odps_year=None, *, odps_authors_en=()):
                       eissn=alias_row.get("eissn", ""), doiPrefix=alias_row.get("doi_prefix", ""),
                       years=list(alias_row.get("years", ())), cross=alias_row.get("cross", 0),
                       evidence=alias_row["evidence"])
+        if field == "journal_en":
+            detail.update(rule="english_registered_v1", matchedYear=display(odps_year) or display(field_value(meta, "year")),
+                          printedJournal=display(field_value(meta, "journal")))
         if "volumes" in alias_row:
             detail["matchedVolume"] = display(field_value(meta, "volume"))
         return [status, shape, flags, lv, ov, None, detail]
@@ -950,7 +971,7 @@ def build(book, output, roots, main_map):
             row = lookup[art]
             local_data, odps_data = local_fields(meta), odps_fields(row)
             matches = [compare(field, local_data[field], odps_data[field], meta,
-                               odps_year=odps_data["year"] if field == "journal" else None,
+                               odps_year=odps_data["year"] if field in ("journal", "journal_en") else None,
                                odps_authors_en=odps_data["authors_en"])
                        for field, *_ in FIELDS]
             records.append([ws, doc, art, title or display(row["a_title"]), basis, generated, matches,

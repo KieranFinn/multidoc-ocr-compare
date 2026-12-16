@@ -55,6 +55,7 @@ class PrintedFields(unittest.TestCase):
             self.front + "\n주제어 : 또",
             self.front.replace("논문", "교신저자"),
             self.front.replace("지역", "지\ufffd역"),
+            self.front.replace("한국 지역", "한국 , , , , 지역"),
         ):
             self.assertIsNone(sb._summary(text))
 
@@ -62,6 +63,33 @@ class PrintedFields(unittest.TestCase):
         self.meta["abstract"]["confidence"] = {"source": "odps_manual"}
         self.apply({1: self.front})
         self.assertEqual(self.meta["abstract"]["value"], self.sentence)
+
+    def test_repeated_title_is_not_abstract_content(self):
+        title = "지역 문화의 변화에 관한 연구"
+        self.meta["title"] = {"value": title}
+        self.meta["abstract"]["value"] = self.text
+        front = "국문초록\n" + title + "\n" + self.text + "\n주제어 : 하나, 둘, 셋"
+        self.apply({1: front})
+        self.assertEqual(self.meta["abstract"]["value"], self.text)
+        self.meta["abstract"]["value"] = "다른 문장으로만 구성된 짧은 요약이다."
+        self.apply({1: front})
+        self.assertEqual(self.meta["abstract"]["value"], "다른 문장으로만 구성된 짧은 요약이다.")
+
+    def test_matching_front_and_tail_title_reject_prose_title(self):
+        self.meta["title"] = {"value": "A Long Study of Regional Arts"}
+        self.meta["title_en"] = {
+            "value": "Earlier results explain another section in detail. " * 2,
+            "page": 3,
+        }
+        self.apply({1: self.front, 10: self.tail})
+        self.assertEqual(self.meta["title_en"]["value"], "A Long Study of Regional Arts")
+        self.meta["title"]["value"] = "A Different Printed Title"
+        self.meta["title_en"] = {
+            "value": "Earlier results explain another section in detail. " * 2,
+            "page": 3,
+        }
+        self.apply({1: self.front, 10: self.tail})
+        self.assertTrue(self.meta["title_en"]["value"].startswith("Earlier results"))
 
     def test_two_page_summary(self):
         pages = {
@@ -164,6 +192,54 @@ class PrintedFields(unittest.TestCase):
     def test_similar_title_does_not_select_two_byline_rows(self):
         wrapped = self.tail.replace("Jin Kim", "Yun Lee·Eun Park\nJin Kim")
         self.assertIsNone(sb._tail(wrapped))
+
+
+class PrintedTitleSuffix(unittest.TestCase):
+    def setUp(self):
+        self.title = "A Long Study of Regional Arts"
+        self.value = self.title + " Jin Kim, Bom Lee"
+        self.text = (
+            "A Long Study of\nRegional Arts\nJin Kim, Bom Lee\n"
+            "Department of Regional Studies, Example University\n"
+        )
+        self.meta = {"title_en": {"value": self.value, "page": 1}, "affiliations": []}
+
+    def apply(self, disabled=()):
+        with tempfile.TemporaryDirectory() as folder:
+            return sb.reconcile(self.meta, folder, "", disabled=disabled, printed=(1, {1: self.text}, "text"))
+
+    def test_complete_title_and_independent_byline(self):
+        self.assertEqual(sb._printed_title_suffix(self.value, self.text, [])[0], self.title)
+        self.apply()
+        self.assertEqual(self.meta["title_en"]["value"], self.title)
+        self.assertFalse(self.apply()["changes"])
+
+    def test_organization_after_author(self):
+        title = "Policy direction for regional emergency care"
+        suffix = "Division of Emergency Healthcare, Bureau of Public Health Policy"
+        self.meta["title_en"]["value"] = title + " " + suffix
+        self.text = title + "\nEun Young Kim\n" + suffix + "\n"
+        self.apply()
+        self.assertEqual(self.meta["title_en"]["value"], title)
+
+    def test_title_words_and_partial_byline_are_rejected(self):
+        for value, text in [
+            ("A Study on University Innovation for the Shared Growth of University and Community",
+             "A Study on University Innovation for the Shared Growth of University and Community"),
+            (self.value, "A Long Study of\nRegional Arts\n"),
+            (self.title + " Instructional Leadership and Teacher Efficacy", self.text),
+        ]:
+            with self.subTest(value=value):
+                self.text = text
+                self.meta["title_en"]["value"] = value
+                old = copy.deepcopy(self.meta)
+                self.apply()
+                self.assertEqual(self.meta, old)
+        self.text = "A Long Study of\nRegional Arts\nJin Kim, Bom Lee\nDepartment of Regional Studies, Example University\n"
+        self.meta["title_en"]["value"] = self.value
+        old = copy.deepcopy(self.meta)
+        self.apply(["printed_title_suffix"])
+        self.assertEqual(self.meta, old)
 
 
 class OrderedNameComparison(unittest.TestCase):
