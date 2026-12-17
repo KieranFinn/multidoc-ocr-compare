@@ -26,6 +26,11 @@ if __package__:
         printed_rosters,
         printed_sections,
         printed_synopses,
+        printed_title_bands,
+        printed_abstract_flow,
+        printed_term_flow,
+        printed_byline_flow,
+        printed_native_flow,
         printed_vocabulary,
     )
     from .roman_names import _TAIL_SURNAME_ALIASES, _TAIL_SURNAME_VARIANTS
@@ -45,6 +50,11 @@ else:
     import printed_rosters
     import printed_sections
     import printed_synopses
+    import printed_title_bands
+    import printed_abstract_flow
+    import printed_term_flow
+    import printed_byline_flow
+    import printed_native_flow
     import printed_vocabulary
     from roman_names import _TAIL_SURNAME_ALIASES, _TAIL_SURNAME_VARIANTS
 
@@ -64,6 +74,11 @@ EXTENSIONS = (
     printed_synopses,
     printed_endmatter,
     printed_appointments,
+    printed_title_bands,
+    printed_abstract_flow,
+    printed_term_flow,
+    printed_byline_flow,
+    printed_native_flow,
 )
 ADDITIONAL_RULES = tuple(rule for module in EXTENSIONS for rule in module.RULES) + printed_references.RULES
 VERSION = "source_boundaries_v1"
@@ -1460,7 +1475,13 @@ def reconcile(meta, source_dir, pdf, *, disabled=(), printed=None):
                 meta.update(abstain=False, abstain_reason=None)
 
         if not disabled.issuperset(module.RULES):
-            if module is printed_endmatter:
+            if module in (printed_title_bands, printed_abstract_flow):
+                audit[module.VERSION] = module.reconcile(meta, pages, units, offer, disabled, read_byline_page, pdf)
+            elif module in (printed_term_flow, printed_byline_flow, printed_native_flow):
+                audit[module.VERSION] = module.reconcile(
+                    meta, pages, units, offer, disabled, read_byline_page, pdf, set(changes)
+                )
+            elif module is printed_endmatter:
                 module.reconcile(meta, pages, units, offer, disabled, read_byline_page, pdf)
             else:
                 module.reconcile(meta, pages, units, offer, disabled)
