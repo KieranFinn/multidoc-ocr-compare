@@ -246,8 +246,9 @@ def extract_layoutx_candidate(doc, out_root, dest):
     import qc
     root = os.path.dirname(os.path.abspath(out_root))
     article = os.path.join(out_root, doc)
-    if os.path.basename(os.path.abspath(out_root)).lower() == "out" and (
-            qc._body_stats(doc, article, cache=False)[1] == "韩文"):
+    if (os.path.basename(os.path.abspath(out_root)).lower() == "out"
+            and os.path.isfile(os.path.join(root, "uploads", doc + ".pdf"))
+            and qc._body_stats(doc, article, cache=False)[1] == "韩文"):
         from localblocks.engine import extract_one
         meta, decision, _, audit = extract_one(root, doc, workspace=True, include_input=True)
         audit["source_only"] = {"inputs": ["pdf", "ocr"], "sha256": decision["source"],
