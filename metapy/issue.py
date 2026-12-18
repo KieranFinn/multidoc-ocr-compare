@@ -1294,7 +1294,7 @@ def _doi_field(res, key, value, source="doi", *, only_empty=True):
     return True
 
 
-def _apply_doi_series(res, source, *, printed_source=None):
+def _apply_doi_series(res, source, *, printed_source=None, source_only=False):
     """DOI 段位规范化: 印刷证据优先, DOI 只补空缺; 不把篇序当期号。
 
     2026-12-03 修复: 原实现无条件覆盖 year/volume/issue, 使 DOI 注册年压过
@@ -1346,7 +1346,8 @@ def _apply_doi_series(res, source, *, printed_source=None):
         hit = True
         if prefix == "defsec":
             # 期刊注入是既有语义, 但已有印刷刊名时不得覆盖。
-            _doi_field(res, "journal", "국방과 보안", "doi")
+            if not source_only:
+                _doi_field(res, "journal", "국방과 보안", "doi")
             _doi_field(res, "year", year)
             _doi_field(res, "volume", third)
             _doi_field(res, "issue", fourth)
@@ -1452,7 +1453,7 @@ def _latin_biblio_overrides(res, source, lang):
             (r"(?i)\bVol\.?\s*(\d+)", 1, None),
             (r"(?i)\bVOLUME\s+(\d+)", 1, None),
             (r"(?i)\bv\.\s*(\d+)", 1, None),
-            (u"Т\\.\s*(\\d+)|ТОМ\\s*(\\d+)", 1, 2),
+            (u"Т\\.\\s*(\\d+)|ТОМ\\s*(\\d+)", 1, 2),
             (r"(?i)\bAno\s+(\d+)", 1, None),
             (r"[;,]\s*(\d+)\s*\((\d+(?:[-/]\d+)?)\)", 1, 2),
         ]
@@ -1595,7 +1596,7 @@ def _apply_latin_running_journal(res, pdata, pages, excluded):
                           "confidence": {"level": "mid", "source": "running_head_titlecase"}}
 
 
-def issue_doc(doc, out_root):
+def issue_doc(doc, out_root, *, source_only=False):
     """单篇: 来源行收集 → extract() → 页码推断兜底 → metadata.json 新字段 + audit.issue。"""
     doc_dir = os.path.join(out_root, doc)
     udir = os.path.join(doc_dir, "unified")
@@ -1764,8 +1765,8 @@ def issue_doc(doc, out_root):
     # _latin_jname + 下方单词型页脚规则覆盖。韩文文献行为不变。
     running_journal = None if _lang in ("ru", "pt", "fr", "en") \
         else _apply_running_journal(res, full_source, excluded)
-    publisher_series = _apply_doi_series(res, full_source, printed_source=source)
-    registry_journal = _apply_journal_registry(res, source)
+    publisher_series = _apply_doi_series(res, full_source, printed_source=source, source_only=source_only)
+    registry_journal = None if source_only else _apply_journal_registry(res, source)
     _latin_biblio_overrides(res, source, _lang)
     audit = res.pop("_audit")
     audit["channel_fallback"] = ch_filled

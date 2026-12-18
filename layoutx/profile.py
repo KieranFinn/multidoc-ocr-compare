@@ -18,8 +18,11 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPE = os.path.dirname(HERE)
-sys.path.insert(0, HERE)
-from fingerprint import configure as configure_fingerprint, title_candidate, clean, margin  # noqa: E402
+if __package__:
+    from .fingerprint import configure as configure_fingerprint, title_candidate, clean, margin
+else:
+    sys.path.insert(0, HERE)
+    from fingerprint import configure as configure_fingerprint, title_candidate, clean, margin
 
 ROOT = os.path.join(PIPE, "out")
 

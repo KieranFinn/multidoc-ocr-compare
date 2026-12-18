@@ -16,10 +16,14 @@ from layoutx.roman_names import _tail_surname_variants
 from layoutx.abstracts import (_is_korean_region_head, _quoted_korean_tail_abstract,
                                paired_tail_english_region)
 from metapy import front, langid
-from fingerprint import clean, is_abstract, is_keywords, listed_byline, load, margin, title_candidate
-import profile as layout_profile
-import signature
-import hybrid
+if __package__:
+    from .fingerprint import clean, is_abstract, is_keywords, listed_byline, load, margin, title_candidate
+    from . import profile as layout_profile, signature, hybrid
+else:
+    from fingerprint import clean, is_abstract, is_keywords, listed_byline, load, margin, title_candidate
+    import profile as layout_profile
+    import signature
+    import hybrid
 
 ROOT = os.path.join(PIPE, "out")
 NEW = layout_mirror(ROOT)
@@ -682,30 +686,67 @@ def restore_title_spaces(u, text):
     return out
 
 
+def _printed_token_slots(text, readings, support):
+    """Match OCR variants to the immutable printed order and commit disjoint spans once."""
+    pattern = re.compile(r"[가-힣一-鿿]{2,5}")
+    original = list(pattern.finditer(text))
+    if not original:
+        return text
+    offsets = [len(fold(text[:m.start()])) for m in original]
+    proposals = collections.defaultdict(dict)
+    for reading in readings:
+        for token in pattern.finditer(reading):
+            suggested = token[0]
+            if suggested in text:
+                continue
+            offset = len(fold(reading[:token.start()]))
+            options = []
+            for j, current in enumerate(original):
+                if abs(len(current[0]) - len(suggested)) > 1:
+                    continue
+                ratio = difflib.SequenceMatcher(None, current[0], suggested).ratio()
+                if ratio < .5:
+                    continue
+                options.append(((abs(offsets[j] - offset), -ratio), j))
+            options.sort()
+            if not options or (len(options) > 1 and options[0][0] == options[1][0]):
+                continue
+            (gap, _), j = options[0]
+            if gap > 2:
+                continue
+            votes = support(suggested)
+            if votes > support(original[j][0]):
+                proposals[j][suggested] = (votes, -gap)
+    replacements = {}
+    for j, choices in proposals.items():
+        score = max(choices.values())
+        best = [word for word, rank in choices.items() if rank == score]
+        if len(best) == 1:
+            replacements[j] = best[0]
+    out = text
+    for j in sorted(replacements, reverse=True):
+        m = original[j]
+        out = out[:m.start()] + replacements[j] + out[m.end():]
+    return out
+
+
 def korean_title_vote(doc, u, text):
-    """题名中的 OCR 异体字（카훗/카馬/카훈）按跨渠道票数择优，不动正常标点空格。"""
+    """Vote only within the same physical token. Never edit a previous mutation."""
     if not u or not text:
         return text
     agreeing_channels = {r["ch"] for r in u.get("readings") or ()
                          if r.get("ch") and fold(strip_title(r.get("text"))) == fold(text)}
     if len(agreeing_channels) >= 2:
         return text
-    out = text
-    for r in u.get("readings") or []:
-        t = strip_title(norm_spaces(r.get("text") or ""))
-        for token in set(re.findall(r"[가-힣一-鿿]{2,5}", t)):
-            if len(token) < 2 or token in out:
-                continue
-            current = re.findall(r"[가-힣一-鿿]{2,5}", out)
-            near = next((x for x in current if difflib.SequenceMatcher(None, x, token).ratio() >= .5
-                         and abs(len(x) - len(token)) <= 1), None)
-            if not near:
-                continue
-            votes = (text_channel_support(doc, token, fold), text_occurrences(doc, token, fold))
-            against = (text_channel_support(doc, near, fold), text_occurrences(doc, near, fold))
-            if votes > against:
-                out = out.replace(near, token, 1)
-    return out
+    variants = (strip_title(norm_spaces(r.get("text") or "")) for r in u.get("readings") or [])
+    memo = {}
+
+    def support(token):
+        if token not in memo:
+            memo[token] = (text_channel_support(doc, token, fold), text_occurrences(doc, token, fold))
+        return memo[token]
+
+    return _printed_token_slots(text, variants, support)
 
 
 def _hangul_tokens(text):
@@ -3632,7 +3673,8 @@ def recover_korean_title(ps, title, title_u, english_title, *, doc=None):
 
 def extract(fp, clusters, *, restore_keyword_byline=True, restore_keyword_bullet=True):
     key = tuple(fp["cluster_key"])
-    observed_cluster_id = next((c["cluster_id"] for c in clusters if tuple(c["key"]) == key), None)
+    observed_cluster_id = (clusters.get(key) if hasattr(clusters, "get") else
+                           next((c["cluster_id"] for c in clusters if tuple(c["key"]) == key), None))
     template = template_for_fingerprint(key)
     matched = template is not None
     if not matched:

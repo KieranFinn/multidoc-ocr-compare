@@ -293,7 +293,7 @@ def _recover_scalar_fields(doc, work_root, work_dir, baseline, fields, parser):
     save_audit(work_dir, audit)
 
 
-def _link_inputs(source, target):
+def _link_inputs(source, target, *, pages_only=False):
     """解析器只读这些输入；同盘硬链接，跨盘临时复制，退出工作区即清理。
 
     unified/ 与 merged/ 是必需层；根级 merged.json 保存三渠道逐块原文，
@@ -313,6 +313,8 @@ def _link_inputs(source, target):
             raise FileNotFoundError("缺少 layoutx 扩展输入: %s" % src)
         os.makedirs(dst, exist_ok=True)
         for filename in os.listdir(src):
+            if pages_only and not re.fullmatch(r"page_\d+\.json", filename):
+                continue
             s = os.path.join(src, filename)
             d = os.path.join(dst, filename)
             if not os.path.isfile(s):

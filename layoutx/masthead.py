@@ -851,19 +851,19 @@ def _correct_printed_journal(result, pdata, pages, meta):
                              "confidence": {"level": "high", "source": "layoutx_printed_masthead"}}
 
 
-def extract_masthead(doc, out_root):
+def extract_masthead(doc, out_root, *, source_only=False):
     doc_dir = os.path.join(out_root, doc)
     metadata_path = os.path.join(doc_dir, "metadata.json")
     with io.open(metadata_path, encoding="utf-8") as fh:
         meta = json.load(fh)
-    result, audit = analyze_masthead(doc_dir, meta)
+    result, audit = analyze_masthead(doc_dir, meta, source_only=source_only)
     meta.update(result)
     with io.open(metadata_path, "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=1)
     return result, audit
 
 
-def analyze_masthead(doc_dir, meta):
+def analyze_masthead(doc_dir, meta, *, source_only=False):
     """Extract bibliographic fields without updating the source metadata."""
     pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
     source, page_values, last_body = _source_regions(pdata, pages)
@@ -979,9 +979,9 @@ def analyze_masthead(doc_dir, meta):
         grammar._apply_latin_running_journal(result, pdata, pages, excluded)
     else:
         grammar._apply_running_journal(result, full_source, excluded)
-    grammar._apply_doi_series(result, full_source, printed_source=source)
+    grammar._apply_doi_series(result, full_source, printed_source=source, source_only=source_only)
     grammar._apply_nlm_vi(result, source)   # 2026-12-02 T05: 页眉 NLM 'YYYY;V(I):P-P' 补卷期
-    registry_journal = grammar._apply_journal_registry(result, source)
+    registry_journal = None if source_only else grammar._apply_journal_registry(result, source)
     grammar._latin_biblio_overrides(result, source, lang)
     _channel_issue_fields(doc_dir, result)
     _apply_channel_imprint(doc_dir, result, pages)

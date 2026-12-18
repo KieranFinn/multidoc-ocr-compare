@@ -6,7 +6,6 @@
 import os, re, io, json, html, hashlib
 from pathlib import Path
 import qc   # 公共判据(正文/机构三源)唯一实现处, 2026-11-17 收敛
-from odps.viewer_panel import replace_bytes, viewer_panel_markup
 from odps.typography import render_work_titles
 from pipeline_io import _cin, _fold_sym, _gdice, _iou
 
@@ -1138,6 +1137,18 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None):
             grp.append(("来源", _mf_row((f.get("confidence") or {}).get("level", "mid"),
                                     _source_uid(k, f),
                                     _mf_dot() + "<b>%s</b> %s" % (lab, esc(f["value"])))))
+            pagination = f.get("pagination") if k == "pages" else None
+            if pagination:
+                # The catalogued range can disagree with the folios and the file length.
+                observed = pagination.get("folios") or {}
+                where = "页眉" if observed.get("edge") == "head" else "页脚"
+                physical = "未识别到连续页码"
+                if observed.get("first") is not None and observed.get("last") is not None:
+                    physical = "实见%s %s–%s" % (where, observed["first"], observed["last"])
+                summary = "首页著录 %s（%s 页） · %s · PDF 共 %s 页" % (
+                    f["value"], pagination["printed_pages"], physical, pagination["file_pages"])
+                grp.append(("来源", _mf_row("mid", None,
+                                       _mf_dot() + "<b>页码核对</b> " + esc(summary))))
     # —— 关键词(韩/英双字段, 2026-11-09 用户拍板: 有双板的都提取) ——
     # 行带 evidence uid(audit.issue.keywords.source*): 点击=跳到原文关键词行所在块并橙框闪烁。
     kw_src = (((audit or {}).get("issue") or {}).get("keywords") or {})
@@ -1452,6 +1463,7 @@ def build_compare_viewer(out_fp, title, sizes, per_ch, src_dirs=None, unified_pa
         ubox.setdefault(gid, {"box": None})
         ubox[gid]["panes"] = g["panes"]
     v = v.replace("@@UBOX@@", json.dumps(ubox, ensure_ascii=False))
+    from odps.viewer_panel import replace_bytes, viewer_panel_markup
     v = v.replace("@@ODPS_PANEL@@", viewer_panel_markup(out_fp))
     v = v.replace("</head>", REFERENCE_STYLE + "</head>", 1)
     replace_bytes(Path(out_fp), v.encode("utf-8"))

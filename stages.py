@@ -241,6 +241,23 @@ def extract_layoutx_candidate(doc, out_root, dest):
 
     if os.path.normcase(os.path.realpath(dest)) == os.path.normcase(os.path.realpath(out_root)):
         raise ValueError("layoutx 输入与输出根目录重合")
+    # Route using the same body-language test as the workbench, in the current
+    # document's OCR directory. Do not consult the evaluation or document list.
+    import qc
+    root = os.path.dirname(os.path.abspath(out_root))
+    article = os.path.join(out_root, doc)
+    if os.path.basename(os.path.abspath(out_root)).lower() == "out" and (
+            qc._body_stats(doc, article, cache=False)[1] == "韩文"):
+        from localblocks.engine import extract_one
+        meta, decision, _, audit = extract_one(root, doc, workspace=True, include_input=True)
+        audit["source_only"] = {"inputs": ["pdf", "ocr"], "sha256": decision["source"],
+                                "version": decision["version"]}
+        audit["localblocks"] = decision
+        target = os.path.join(dest, doc)
+        lx_extended._write(target, meta)
+        lx_extended._replace_bytes(os.path.join(target, "metadata_audit.json"),
+                                   json.dumps(audit, ensure_ascii=False, indent=1, allow_nan=False).encode("utf-8"))
+        return audit["source_fingerprint"], meta
     lx.configure(out_root, dest)
     lxf.configure(out_root)
 

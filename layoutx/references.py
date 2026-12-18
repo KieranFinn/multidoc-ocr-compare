@@ -936,7 +936,7 @@ def _split_printed_citations(entries):
     return out,evidence
 
 
-def extract_references(doc, out_root, *, split_printed=True):
+def extract_references(doc, out_root, *, split_printed=True, reader=None):
     doc_dir = os.path.join(out_root, doc)
     pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
     ref_pages, head = reference_region(pdata, pages)
@@ -1009,10 +1009,16 @@ def extract_references(doc, out_root, *, split_printed=True):
     if split_printed:
         entries, separated = _split_printed_citations(entries)
     entries = _dedup_entries(entries)
+    if reader is not None:
+        entries = reader.numbered(entries, pdata, ref_pages)
     numbered = sum(e.get("num") is not None for e in entries)
     if numbered >= 3 and numbered >= .8 * len(entries):
         entries.sort(key=lambda e: (e.get("num") is None, e.get("num") or 0))
+    if reader is not None:
+        entries = reader.partition(entries, pdata, doc_dir)
     refs, audits = _field_entries(entries, style, doc_dir, pdata) if entries else ([], [])
+    if reader is not None:
+        reader.interpret(refs)
 
     meta = _read_meta(doc_dir)
     if not refs and not ref_pages:

@@ -47,7 +47,7 @@ def _dedup_key(page, sentence, citation_text, best):
     return page, norm(sentence), norm(citation_text)
 
 
-def extract_citations(doc, out_root):
+def extract_citations(doc, out_root, *, index_factory=None, numeric_groups=False):
     doc_dir = os.path.join(out_root, doc)
     meta_path = os.path.join(doc_dir, "metadata.json")
     with io.open(meta_path, encoding="utf-8") as fh:
@@ -61,6 +61,7 @@ def extract_citations(doc, out_root):
             json.dump(meta, fh, ensure_ascii=False, indent=1)
         return [], {"entry_count": 0, "region_pages": sorted(p + 1 for p in ref_pages)}
     ridx = grammar._RefIndex(refs)
+    resolver = index_factory(refs) if index_factory else None
     blocks, n_num, n_fn = body_blocks(pdata, pages, ref_pages,
                                       first_page_body_uids(pdata, ref_pages, head))
     numeric_on = n_num >= grammar.NUMERIC_CITE_MIN and n_num > n_fn
@@ -77,6 +78,8 @@ def extract_citations(doc, out_root):
                 for match in rx.finditer(sentence):
                     hits.append((match.start(), match.end(), kind, match))
             hits.extend(grammar._paren_hits(sentence))
+            if numeric_groups and numeric_on and resolver:
+                hits.extend(resolver.group_hits(sentence))
             hits.sort(key=lambda x: x[0])
             last_end = -1
             for start, end, kind, match in hits:
@@ -84,7 +87,7 @@ def extract_citations(doc, out_root):
                 if start < last_end:
                     continue
                 last_end = end
-                authors = year = best = None
+                authors = year = best = number = None
                 candidates = 0
                 if kind == "narrative":
                     name = match.group(1)
@@ -99,23 +102,34 @@ def extract_citations(doc, out_root):
                         if start < previous_end:
                             continue
                     authors = [name]
-                    best, candidates, matched_author, matched_year = ridx.link_ay(name, year, page + 1)
-                    confidence = "exact" if best and matched_author and matched_year and best in [
-                        r for r in ridx.rows if grammar._author_matches(name, r) and r["y4"] == year[:4]
-                    ] else ("partial" if best and (matched_author or matched_year) else "unlinked")
                 elif kind == "parenthetical":
-                    author_token, year = match
-                    authors = [author_token]
-                    best, candidates, matched_author, matched_year = ridx.link_ay(author_token, year, page + 1)
-                    confidence = "exact" if best and matched_author and matched_year and best["y4"] == year[:4] \
-                        and grammar._author_matches(author_token, best) else (
-                            "partial" if best and (matched_author or matched_year) else "unlinked")
+                    name, year = match
+                    authors = [name]
                 else:
-                    number = int(match.group(1))
-                    if ridx.max_num and number > ridx.max_num:
+                    number = match if isinstance(match, tuple) else int(match.group(1))
+                    if isinstance(number, int) and ridx.max_num and number > ridx.max_num:
                         continue
-                    best, candidates = ridx.link_num(number, page + 1)
-                    confidence = "exact" if best else "unlinked"
+                extra = {}
+                if resolver is not None:
+                    linked, pool, reason = resolver.resolve(
+                        kind, (authors or [""])[0], year, sentence[start:end], sentence[:start], number)
+                    candidates = len(pool)
+                    best = ridx.rows[linked[0]] if linked else None
+                    targets = [ridx.rows[i] for i in linked]
+                    confidence = "exact" if linked else ("partial" if pool else "unlinked")
+                    extra["link_basis"] = reason
+                    if pool and not linked:
+                        extra["candidate_refs"] = list(pool)
+                else:
+                    if kind == "numeric":
+                        best, candidates = ridx.link_num(number, page + 1)
+                        confidence = "exact" if best else "unlinked"
+                    else:
+                        best, candidates, matched_author, matched_year = ridx.link_ay(name, year, page + 1)
+                        confidence = ("exact" if best and matched_author and matched_year
+                                      and best["y4"] == year[:4] and grammar._author_matches(name, best)
+                                      else "partial" if best and (matched_author or matched_year) else "unlinked")
+                    targets = [best] if best else []
                 key = _dedup_key(page + 1, sentence, sentence[start:end], best)
                 if key in seen:
                     duplicates_removed += 1
@@ -125,9 +139,8 @@ def extract_citations(doc, out_root):
                               "sentence": sentence, "raw": sentence,
                               "citation_text": sentence[start:end], "offset": [start, end],
                               "authors": authors, "year": year,
-                              "linked_refs": ([{"index": best["index"], "num": best["num"],
-                                                "uid": best["uid"]}] if best else []),
-                              "n_candidates": candidates, "confidence": confidence})
+                              "linked_refs": [{k: row[k] for k in ("index", "num", "uid")} for row in targets],
+                              "n_candidates": candidates, "confidence": confidence, **extra})
     meta["citation_spans"] = spans
     with io.open(meta_path, "w", encoding="utf-8") as fh:
         json.dump(meta, fh, ensure_ascii=False, indent=1)
@@ -137,6 +150,9 @@ def extract_citations(doc, out_root):
                   "conf_dist": dict(collections.Counter(x["confidence"] for x in spans)),
                   "body_blocks": len(blocks), "excluded_ref_pages": sorted(p + 1 for p in ref_pages)}
     audit = load_audit(doc_dir)
+    if resolver is not None:
+        validation["link_basis"] = dict(collections.Counter(s["link_basis"] for s in spans))
+        validation["numeric_groups"] = bool(numeric_groups)
     audit["cspan"] = validation
     save_audit(doc_dir, audit)
     return spans, validation
