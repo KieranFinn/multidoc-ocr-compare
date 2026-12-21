@@ -27,6 +27,14 @@ python -m odps.odps_cmp "odps-export.csv" --ws KCI11_17 --sample 30
 
 The HTML report compares local extraction data with the ODPS workbook. Its filters cover workspace, field, difference status, and language. Use `--main-map` for an existing document-to-ART mapping and `--workspace NAME=PATH` to override a workspace path. The CSV command reads active workbench metadata from `out/`. Use the source document to adjudicate differences.
 
+## Corpus health check
+
+```powershell
+python corpus_health.py --out out --html corpus_health_report.html --csv corpus_health_summary.csv --json corpus_health.json
+```
+
+The read-only audit scans `out/<doc>/`, reuses the required-field check from `qc.qc_of`, and adds engineering warnings for replacement characters (U+FFFD), missing viewers, and image/merged page-count mismatches. It writes JSON, CSV, and a filterable HTML report. `--fail-on-bad` exits non-zero when any document fails quality control, which makes the command suitable for scheduled checks. Generated report files are ignored by Git.
+
 ## Repository layout
 
 - `layoutx/` and `metapy/` contain extraction, shared parsing rules, and viewer support.

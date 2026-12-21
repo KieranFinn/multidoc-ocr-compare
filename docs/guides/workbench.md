@@ -27,6 +27,14 @@ python -m odps.odps_cmp "odps-export.csv" --ws KCI11_17 --sample 30
 
 HTML 报告对比本地抽取镜像和 ODPS 工作簿，支持工作区、字段、差异状态和语种筛选。历史文件 ID 映射可用 `--main-map` 指定，工作区路径可用 `--workspace NAME=PATH` 覆盖。CSV 工具读取正式元数据。字段差异需要结合原文复核。
 
+## 全库健康巡检
+
+```powershell
+python corpus_health.py --out out --html corpus_health_report.html --csv corpus_health_summary.csv --json corpus_health.json
+```
+
+巡检只读扫描 `out/<doc>/`，复用 `qc.qc_of` 的必抽项判定，并补充替换字符（U+FFFD）、查看器缺失和页图/合并页数量不一致等工程告警。输出 JSON、CSV 和可筛选的 HTML；`--fail-on-bad` 可让存在质检不通过文档时以非零退出码结束，适合接入定时检查。报告属于生成产物，默认路径已加入 `.gitignore`。
+
 ## 目录
 
 - `layoutx/`、`metapy/` 保存抽取、共享解析规则和查看器后端。

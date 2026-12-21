@@ -87,3 +87,8 @@ layoutx/data/
 audit_run.json
 # 一次性扫描脚本: 量误杀面用, 跑完即弃
 _scan_guard.py
+
+# corpus_health.py 生成物(含文档内容, 随时重跑)
+corpus_health_report.html
+corpus_health_summary.csv
+corpus_health.json
