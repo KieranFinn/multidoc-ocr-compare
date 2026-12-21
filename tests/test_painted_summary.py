@@ -4,9 +4,9 @@ from types import SimpleNamespace
 from copy import deepcopy
 from layoutx import printed_geometry as geo
 from tests.test_dual_recovery import line
-import complete_title_seams as seams
-import complete_typelines as ts
-import print_choice as pc
+from printed import complete_title_seams as seams
+from printed import complete_typelines as ts
+from printed import print_choice as pc
 
 
 def gloss(a,b,after):

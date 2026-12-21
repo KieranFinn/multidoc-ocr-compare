@@ -3,11 +3,11 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
-import complete_references as cr
-from reference_pages import Flow, key
-import reference_leaf as leaf
-import reference_insets as insets
-import reference_witness as witness
+from printed import complete_references as cr
+from printed.reference_pages import Flow, key
+from printed import reference_leaf as leaf
+from printed import reference_insets as insets
+from printed import reference_witness as witness
 
 
 def line(s,y,x=52,size=10):

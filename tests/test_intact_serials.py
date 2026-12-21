@@ -1,8 +1,8 @@
 """Check order of article, venue and terminal locator from a second reading."""
 from unittest import TestCase
 from tests.test_intact_field_borders import printed
-import reference_intact_serials as serials
-import complete_references as cr
+from printed import reference_intact_serials as serials
+from printed import complete_references as cr
 
 
 def reversal(votes=3):

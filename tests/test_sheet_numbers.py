@@ -2,8 +2,8 @@
 import unittest
 from types import SimpleNamespace as NS
 from tests.test_dual_recovery import line
-import complete_sheet_numbers as sh
-import print_choice as pc
+from printed import complete_sheet_numbers as sh
+from printed import print_choice as pc
 
 
 class Paper:

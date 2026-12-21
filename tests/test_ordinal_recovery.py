@@ -2,12 +2,12 @@
 import unittest
 from copy import deepcopy
 
-import complete_references as cr
-import reference_sequence as seq
-import reference_columns as columns
-import reference_composite as composite
-import reference_numbered_bands as bands
-from reference_pages import Flow
+from printed import complete_references as cr
+from printed import reference_sequence as seq
+from printed import reference_columns as columns
+from printed import reference_composite as composite
+from printed import reference_numbered_bands as bands
+from printed.reference_pages import Flow
 from tests.test_printed_witnesses import line, page, trace
 
 

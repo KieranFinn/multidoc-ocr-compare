@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 
 from tests.test_dual_recovery import line
-import complete_appointment_rows as jobs
+from printed import complete_appointment_rows as jobs
 
 
 def article(rows):

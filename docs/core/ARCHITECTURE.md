@@ -32,6 +32,14 @@ PDF
 - `viewer_compare.html` 是唯一展示产物，提供原文、三渠道和实体对照；其余文件均为其证据或重跑依赖。
 - ODPS 报告由 `odps/build_report.py` 和 `odps/report.html` 生成；内嵌数据压缩，文档编号可链接到对应查看器。
 
+## 代码结构
+
+- 根目录只保留入口与共享基础模块（18 个 `.py`）：`stages.py` 调度阶段，`pipeline.py` 负责取数与归并，`gui.py` / `webapp.py` 为工作台，`corpus_health.py` 为全库巡检，其余为归档、查看器、归一化、并发与 IO 等公共能力。
+- `printed/`：印刷流程规则模块（98 个），按前缀分为 `complete_*`（字段补全）、`reference_*`（参考文献规则）、`dual_*` / `physical_*` / `print_*`（离线择优与二次证据）。其中 `complete_*` 由 `localblocks/providers.py` 通过 `importlib` 和 `NAMES` 清单动态加载，不能仅凭静态 import 判断为未使用；新增或改名提供者时必须同步该清单。
+- `localblocks/`：本地块级抽取流水线，包含 `engine.py`、`providers.py` 与块、段落、引文、书目等模块。
+- `layoutx/`：版面画像、几何与印刷边界等 `layoutx_live` 候选能力；`metapy/`：元数据解析与期刊注册；`odps/`：报告生成；`web/`：前端静态资源；`tests/`：单元测试。
+- `out/`、`archive/`、`uploads/`、`inbox/` 为运行数据目录，不随版本控制；历史记录与已退役实现仍保留在 `docs/history/`。
+
 ## 验证入口
 
 ```bash

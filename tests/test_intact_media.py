@@ -3,8 +3,8 @@ from unittest import TestCase
 from tests.test_intact_field_borders import printed
 from tests.test_printed_witnesses import page,line
 from tests.test_book_boundaries import physical
-import reference_intact_media as media
-import complete_references as cr
+from printed import reference_intact_media as media
+from printed import complete_references as cr
 
 
 def online(votes=3,volume=None):

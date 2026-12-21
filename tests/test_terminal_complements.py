@@ -2,11 +2,11 @@
 from copy import deepcopy
 from unittest import TestCase
 from tests.test_printed_witnesses import line,page
-from reference_pages import Flow
-import reference_end_imprints as grammar
-import reference_terminal_repairs as repairs
-import reference_terminal_gaps as gaps
-import complete_references as refs
+from printed.reference_pages import Flow
+from printed import reference_end_imprints as grammar
+from printed import reference_terminal_repairs as repairs
+from printed import reference_terminal_gaps as gaps
+from printed import complete_references as refs
 
 def row(i,raw,**fields):
     return dict(uid="local"+str(i),style="authoryear",num=None,raw=raw,page=1,

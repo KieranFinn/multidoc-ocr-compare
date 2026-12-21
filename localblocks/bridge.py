@@ -20,8 +20,8 @@ def fields(meta):
 
 
 def existing(meta, pdf, source, page, pages, disabled=()):
-    import physical_alternatives as pa
-    import print_choice as pc
+    from printed import physical_alternatives as pa
+    from printed import print_choice as pc
 
     from . import providers as recovery
 

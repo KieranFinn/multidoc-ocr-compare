@@ -2,9 +2,9 @@
 import unittest
 from copy import deepcopy
 from tests.test_printed_witnesses import line,page
-from reference_pages import Flow
-import reference_profiles as pr
-import complete_references as refs
+from printed.reference_pages import Flow
+from printed import reference_profiles as pr
+from printed import complete_references as refs
 
 
 def list_after_body(heading='References',channels=2,ordinals=(1,2,3,4)):

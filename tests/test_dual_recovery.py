@@ -4,12 +4,12 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 from layoutx import printed_geometry as geo, printed_title_bands as tb
-import dual_recovery as dual
-import print_choice as pc
-import complete_terms
-import complete_references as citations
-import complete_runs
-from reference_pages import Flow, key
+from printed import dual_recovery as dual
+from printed import print_choice as pc
+from printed import complete_terms
+from printed import complete_references as citations
+from printed import complete_runs
+from printed.reference_pages import Flow, key
 
 
 def line(text,n,size=16,x=80,w=320,font="F"):
@@ -191,7 +191,7 @@ class CitationTests(unittest.TestCase):
 
 class AdjoiningRuns(unittest.TestCase):
     def test_only_two_supported_syllables_replace_a_collapsed_character(self):
-        from complete_endings import _syllable
+        from printed.complete_endings import _syllable
         original="이 연구는 지역 주민의 의견을 하나씩 모아 정리하여 살펴볼로써 기존 제안의 한계를 파악했다."
         printed=original.replace("볼로써","봄으로써")
         trailer=" 주민 의견의 차이를 지역별로 검토하는 과정에서 중복되는 응답을 정리했다."*4
@@ -215,7 +215,7 @@ class AdjoiningRuns(unittest.TestCase):
                          geo.Span(after,10,"F",(169,n-10,390,n),n,0)])
 
     def test_numbered_parent_is_reused_with_two_independent_signatures(self):
-        from complete_panels import _medical
+        from printed.complete_panels import _medical
         meta=dict(authors=[{"name":"홍진"},{"name":"이봄","affiliation":"소아과학교실"}])
         prior=["가상대학교 의과대학 응급의학교실","소아과학교실"]
         n=self.marked("가상대학교의과대학응급의학교실, ","소아과학교실",154)
@@ -236,7 +236,7 @@ class AdjoiningRuns(unittest.TestCase):
         self.assertFalse(choices(self.marked(en,text,188)))
 
     def test_unrelated_publisher_cannot_extend_an_italic_title(self):
-        import reference_clauses as clauses
+        from printed import reference_clauses as clauses
         base="West, T. (2022). *Clouds and* Rain. Example University Press."
         item=dict(row(base),title="Clouds and",source="Rain")
         outcome=clauses.recover(item)
@@ -245,7 +245,7 @@ class AdjoiningRuns(unittest.TestCase):
         self.assertFalse(clauses.recover(dict(item,raw=base.replace("Rain.","Vol. 2."))))
 
     def test_two_halves_of_nested_headline_are_not_separate_fields(self):
-        import reference_clauses as clauses
+        from printed import reference_clauses as clauses
         text='West, T. (2022). "A local forecast, "Heavy rain" in the valley". Evening Journal, April 21st. https://example.org/a'
         item=dict(row(text),title="A local forecast")
         value=clauses.recover(item)
@@ -254,7 +254,7 @@ class AdjoiningRuns(unittest.TestCase):
         self.assertFalse(clauses.recover(dict(item,raw=text.replace('rain"','rain'))))
 
     def test_reparse_rejects_another_volume_or_pages(self):
-        from reference_reprint import _unit
+        from printed.reference_reprint import _unit
         text="West, T. (2022). 지역건강의 실태와 교육 참여의 관계를 살펴보는 연구. 교육학연구, 8(2), 43-61."
         fields=dict(title="지역건강의 실태와 교육 참가의 관계를 살펴보는 연구",source="교육학연구",
                     volume="8",issue="2",pages="43-61")
@@ -265,7 +265,7 @@ class AdjoiningRuns(unittest.TestCase):
 
 
     def test_title_number_and_katakana_long_vowel_in_journal(self):
-        import reference_frames as frames
+        from printed import reference_frames as frames
         text="西田花(2019), 音の分析(2), 年代別の分析方法と実例, 試験センター紀要 8, 12-31."
         item=dict(row(text),year="2019",authors_raw="西田花",title="音の分析(2)",
                   source="年代別の分析方法と実例",pages="12-31",volume=None)
@@ -277,7 +277,7 @@ class AdjoiningRuns(unittest.TestCase):
         self.assertFalse(frames.recover(dict(item,raw=text.replace("(2)",""))))
 
     def test_report_period_requires_delimited_source_and_possible_years(self):
-        import reference_frames as frames
+        from printed import reference_frames as frames
         text="West, T. (2022). 현장조사, 2014~2018. 정책연구6, 5-20."
         item=dict(row(text),title="현장조사",source="2014~2018",pages="5-20",volume="6")
         self.assertEqual(frames.recover(item)[1]["title"],"현장조사, 2014~2018")
@@ -289,7 +289,7 @@ class AdjoiningRuns(unittest.TestCase):
 
 class RereadBoundaryTests(unittest.TestCase):
     def test_numbered_locator_does_not_override_a_real_title(self):
-        import reference_roles as rr
+        from printed import reference_roles as rr
         text="West, T. (2022). A survey of wind and snow. *Journal of Climate, 8*(2), 43-61."
         damaged=dict(row(text),grammar="italic",title="Journal of Climate, 8",pages="43-61")
         v=rr.recover(damaged)
@@ -300,7 +300,7 @@ class RereadBoundaryTests(unittest.TestCase):
         self.assertFalse(rr.recover(dict(damaged,raw=text.replace("*",""))))
 
     def test_paired_quotes_do_not_absorb_next_author(self):
-        import reference_roles as rr
+        from printed import reference_roles as rr
         raw="김보람(2022), 「도시의 강수 분포 및 하천 수량 연구」, 『기후연구』, 7(3): 21-38."
         damaged=dict(row(raw),title="기후연구",authors_raw="김보람",grammar="quoted",source="『기후연구』")
         result=rr.recover(damaged)
@@ -310,7 +310,7 @@ class RereadBoundaryTests(unittest.TestCase):
         self.assertFalse(rr.recover(dict(damaged,authors_raw="최다정")))
 
     def test_inner_run_needs_hanging_indent_and_a_second_reading(self):
-        from reference_interruptions import from_rows
+        from printed.reference_interruptions import from_rows
         first="West, T. (2022). A survey of the differences between"
         second="wind and rain. London: Weather Press."
         item=dict(row(first+" . London: Weather Press."),title="A survey of the differences between",
@@ -324,7 +324,7 @@ class RereadBoundaryTests(unittest.TestCase):
         self.assertFalse(propose(99))
 
     def test_separate_qualification_keeps_the_printed_words(self):
-        from reference_interruptions import _split_note
+        from printed.reference_interruptions import _split_note
         base="Children in rural classrooms"
         self.assertEqual(_split_note(base+" (2nd ed.)"),(base,"(2nd ed.)"))
         self.assertEqual(_split_note(base+" (study 2)"),(base+" (study 2)",""))
@@ -332,7 +332,7 @@ class RereadBoundaryTests(unittest.TestCase):
                          (base,"[Unpublished master's thesis]"))
 
     def test_partial_journal_with_a_running_head(self):
-        from reference_edges import _accepted
+        from printed.reference_edges import _accepted
         stem="City schools and the introduction of new"
         end="policies. Journal of Education, 9(1), 3-17."
         old=dict(row("West, T. (2022). "+stem),title=stem,source=None)
@@ -342,7 +342,7 @@ class RereadBoundaryTests(unittest.TestCase):
         self.assertFalse(_accepted(dict(old,issue="2"),stem,stem+" "+end,end,"page"))
 
     def test_line_spelling_requires_two_appearances_and_no_conflicting_print(self):
-        from reference_edges import _spacing
+        from printed.reference_edges import _spacing
         a="도시 설계 전";b="략"
         gap=dict(first=[dict(text=a)],tail=[dict(text=b)])
         title=a+" "+b
@@ -354,7 +354,7 @@ class RereadBoundaryTests(unittest.TestCase):
         self.assertEqual(read("전략 등의 계획, 전략과 방향")[0],"도시 설계 전략")
 
     def test_continued_keyword_requires_a_close_and_corroborating_readings(self):
-        import complete_term_bands as cb
+        from printed import complete_term_bands as cb
         terms=["Winter","Wind"]
         b1=line("【Key Words: Winter, Wind, Rain in",150,10)
         b2=line("the City】",165,10,x=123)
@@ -368,7 +368,7 @@ class RereadBoundaryTests(unittest.TestCase):
         self.assertFalse(extract(b2))
 
     def test_footnote_after_keyword_page_turn_blocks_the_next_article(self):
-        import complete_term_bands as cb
+        from printed import complete_term_bands as cb
         a=line("Keywords: Maps, Rain in",702,10)
         b=line("the Alps, Report on",718,10)
         end=line("Weather, Rivers",80,10)
@@ -401,7 +401,7 @@ class RereadBoundaryTests(unittest.TestCase):
 
 class EmploymentBoundaryTests(unittest.TestCase):
     def setUp(self):
-        import complete_credits
+        from printed import complete_credits
         self.cc=complete_credits
         self.art=SimpleNamespace(pdf=[SimpleNamespace(rect=SimpleNamespace(height=800))],
                     occurrence=lambda n,t:{"one":True,"two":True},count=5)
@@ -501,7 +501,7 @@ class EmploymentBoundaryTests(unittest.TestCase):
 
 class SignedHeadingTests(unittest.TestCase):
     def test_nested_books_have_to_balance(self):
-        import reference_brackets as rb
+        from printed import reference_brackets as rb
         alt="농업 연구 『강과 바람』, 『겨울 산』과 교육"
         printed=alt.replace("『","\uf000").replace("』","\uf000")
         self.assertEqual(rb._private_books(printed,alt),alt)
@@ -509,13 +509,13 @@ class SignedHeadingTests(unittest.TestCase):
         self.assertFalse(rb._private_books(printed,alt.replace("강과 바람』","강과 바람")))
 
     def test_folding_does_not_discard_a_real_space(self):
-        import reference_brackets as rb
+        from printed import reference_brackets as rb
         lines=[dict(text="겨울 산의 개"),dict(text="발 현장")]
         self.assertEqual(rb._folds(lines,"겨울 산의 개 발 현장","겨울 산의 개발 현장"),"겨울 산의 개발 현장")
         self.assertEqual(rb._folds(lines,"겨울 산의 개 발 현장","겨울 산의 개 발 현장"),"겨울 산의 개 발 현장")
 
     def test_second_reading_has_to_print_the_same_credit_and_issue(self):
-        import reference_brackets as rb
+        from printed import reference_brackets as rb
         correct="박하늘, 「시집 『구름』과 저녁 바람의 풍경」, 『산지연구』 제18호, 산지연구회, 2022."
         typo=correct.replace("구름","구릉")
         old=dict(row(typo),authors_raw="박하늘",title="시집 『구릉")
@@ -532,7 +532,7 @@ class SignedHeadingTests(unittest.TestCase):
         self.assertFalse(match(correct.replace("구름』","구름")))
 
     def test_competing_entries_must_be_rejected(self):
-        import reference_brackets as rb
+        from printed import reference_brackets as rb
         sample="김바다. 2022. “한반도 도시, 경제와 통신.” 『도시연구』제18집, 120-135."
         old=sample.replace("통신","통심")
         item=flow([[line(sample,y,10).record()for y in (125,225)]])
@@ -544,7 +544,7 @@ class SignedHeadingTests(unittest.TestCase):
 
 
     def test_translator_does_not_become_part_of_book_title(self):
-        import reference_brackets as rb
+        from printed import reference_brackets as rb
         first="박하늘. (2022). 지리학: 해변의 산"
         a="림조사와 바닷가의 변화. (김";b="바다 역). 인천: 가람출판사."
         r=dict(row(first),title="지리학: 해변의 산",authors_raw="박하늘",source=None)
@@ -564,7 +564,7 @@ class SignedHeadingTests(unittest.TestCase):
 
 class FaceTests(unittest.TestCase):
     def setup_book(self,title,pub,old,credit="West, T. (2022).",joined=True):
-        import reference_style as st
+        from printed import reference_style as st
         raw=" ".join((credit,title,pub)).strip()
         record=dict(row(raw),title=old,source=None)
         item=flow([[line(raw,144,10).record()]])
@@ -575,7 +575,7 @@ class FaceTests(unittest.TestCase):
         return item,record,spans
 
     def test_italic_comma_continuation_requires_signed_page_and_ocr(self):
-        import reference_style as st
+        from printed import reference_style as st
         title="Rain in the valley, snow in the mountains"
         flow0,r,spans=self.setup_book(title,". Meadow Press.","Rain in the valley")
         out=st.read_italic(flow0,r)
@@ -588,7 +588,7 @@ class FaceTests(unittest.TestCase):
         self.assertFalse(st.read_italic(flow0,r))
 
     def test_city_set_in_italics_and_printed_date(self):
-        import reference_style as st
+        from printed import reference_style as st
         for t,p in [("Rivers of the north. Portville",", Ocean: Bay Press."),
                     ("Rivers of the north, Portville",": Bay Press.")]:
             item,r,_=self.setup_book(t,p,"Rivers of the north")
@@ -598,7 +598,7 @@ class FaceTests(unittest.TestCase):
         self.assertEqual(st.read_italic(item,r)[0],st.NAMES[1])
 
     def test_imprint_and_edition_ownership(self):
-        import reference_style as st
+        from printed import reference_style as st
         for source,k in [("Hill Press.",3),("(3rd ed.). Hill Press.",4)]:
             t="The illustrated winter garden."
             item,r,sp=self.setup_book(t,source,t+" "+source)
@@ -609,7 +609,7 @@ class FaceTests(unittest.TestCase):
             self.assertFalse(st.read_italic(item,dict(r,pages="82-96")))
 
     def test_no_imprint_and_journal_require_different_boundaries(self):
-        import reference_style as st
+        from printed import reference_style as st
         item,r,_=self.setup_book("Forecasts for rain, fog, and sleet","","Forecasts for rain")
         self.assertEqual(st.read_italic(item,r)[0],st.NAMES[2])
         q,r,_=self.setup_book("Journal of Rivers, 18","(2), 13-29.","Journal of Rivers",
@@ -623,7 +623,7 @@ class FaceTests(unittest.TestCase):
 
 class ReopenedAbstract(unittest.TestCase):
     def test_contact_and_keywords_must_be_independently_identifiable(self):
-        import complete_foreign as cf
+        from printed import complete_foreign as cf
         from unittest.mock import patch
         pg=SimpleNamespace(rect=SimpleNamespace(width=500),get_text=lambda:"Corresponding author West Tokyo lab.contact@publisher.com")
         paper=SimpleNamespace(pdf=[pg,pg],count=2,units=lambda n:[],occurrence=lambda n,s:{"a":[1],"b":[1]})
@@ -649,7 +649,7 @@ class ReopenedAbstract(unittest.TestCase):
         self.assertFalse(call("Key words: Water",1))
 
     def test_two_columns_turn_above_left_contact(self):
-        import complete_foreign as cf
+        from printed import complete_foreign as cf
         from unittest.mock import patch
         paper=SimpleNamespace(pdf=[SimpleNamespace(rect=SimpleNamespace(width=500))],
             occurrence=lambda n,s:{"a":["first"],"b":["first"]})
@@ -679,7 +679,7 @@ class ReopenedAbstract(unittest.TestCase):
 
 class AbstractGlyphs(unittest.TestCase):
     def test_compatibility_letters_need_graphic_evidence(self):
-        import complete_glyphs as cg
+        from printed import complete_glyphs as cg
         ha=[[25,9,42,13,72],[14,20,58,23,116],[20,29,52,51,255],[29,59,41,70,69]]
         self.assertTrue(cg._shape("\uf537",ha))
         self.assertFalse(cg._shape("\uf537",ha[:-1]))
@@ -690,7 +690,7 @@ class AbstractGlyphs(unittest.TestCase):
         self.assertFalse(cg._shape("\ue99a",ha))
 
     def test_book_bracket_cannot_be_inferred_from_number_alone(self):
-        import complete_glyphs as cg
+        from printed import complete_glyphs as cg
         part=SimpleNamespace(page=1)
         old=r"See $ {^{\P}AB 1234-1:2020} $ and $ {^{\P}AB 1234-2:2021} $."
         b="See 『AB1234-1:2020』 and 『AB1234-2:2021』."
@@ -704,7 +704,7 @@ class AbstractGlyphs(unittest.TestCase):
         self.assertFalse(parse(readings,b.replace("』","")))
 
     def test_letter_ownership_does_not_allow_a_displaced_character(self):
-        import complete_glyphs as cg
+        from printed import complete_glyphs as cg
         left="이 연구는 강과 산의 환경 변화와 계절성에 주목하며 " * 6
         right="기록된 기상 자료와 환경을 분석하여 변화를 살펴보았다. " * 5
         core="기존의 기록에서 가을비의 이름을 다르게 표기하였다."
@@ -727,7 +727,7 @@ class ClosedPanels(unittest.TestCase):
 
     def test_boxed_terms_require_same_order_and_closing_mark(self):
         from unittest.mock import patch
-        import complete_pair_marks as marks
+        from printed import complete_pair_marks as marks
         source=self.panel()
         a=line("【Key words: Harvest, River (East, West),",500,9)
         b=line("Clay, Lakes】",513,9,110)
@@ -745,7 +745,7 @@ class ClosedPanels(unittest.TestCase):
         self.assertFalse(read(a,b,values))
 
     def test_paired_book_in_terms_requires_both_ends_and_ocr(self):
-        import complete_pair_marks as marks
+        from printed import complete_pair_marks as marks
         from unittest.mock import patch
         source=self.panel()
         y="The Salt Wind"
@@ -763,7 +763,7 @@ class ClosedPanels(unittest.TestCase):
         self.assertFalse(run([other,label],"『The Salt』"*2))
 
     def test_raised_markers_must_be_superscripts(self):
-        import complete_registers as reg
+        from printed import complete_registers as reg
         def row(size,dy):
             spans=[geo.Span("Jane North",11,"F",(5,89,52,101),100,0),
                    geo.Span("1,2",size,"F",(52,100-dy-size,65,101-dy),100-dy,0)]
@@ -773,7 +773,7 @@ class ClosedPanels(unittest.TestCase):
         self.assertEqual(reg._raised([row(11,4)]),[])
 
     def test_merged_institution_never_becomes_two_incomplete_names(self):
-        import complete_registers as reg
+        from printed import complete_registers as reg
         address=("1Division of Ecology, West University, City; Departments of 2Zoology and "
                  "3Botany, North Institute, City, Country")
         numbers=list("123")
@@ -785,7 +785,7 @@ class ClosedPanels(unittest.TestCase):
         self.assertFalse(reg._blocks(address.replace("North Institute, City, Country","North"),numbers))
 
     def test_name_and_role_have_independent_boundaries(self):
-        import complete_registers as reg
+        from printed import complete_registers as reg
         case=reg._SIGN.fullmatch("임가람**(바다대학교 지리(연계)학과, 조교수)")
         self.assertEqual(case[1],"임가람")
         self.assertEqual(case[3],"바다대학교 지리(연계)학과")
@@ -813,7 +813,7 @@ class PrintedEndTests(unittest.TestCase):
         return [line(s,first_y+17*i,10,x=88 if i else 70).record() for i,s in enumerate(lines)]
 
     def test_date_belongs_to_quoted_title(self):
-        from reference_outer import recover
+        from printed.reference_outer import recover
         note="나가람. 2022. “강과 도시(1995~2007)의 역사 연구.” 『도시연구』 제15권 2호, 38-51."
         r=dict(row(note),title="~2007)의 역사 연구.”",source="『도시연구』",year="1995",
                authors_raw="나가람",pages="38-51",issue="15")
@@ -827,7 +827,7 @@ class PrintedEndTests(unittest.TestCase):
         self.assertFalse(recover(self.paper([self.group(note)],0),r))
 
     def test_outer_pair_not_first_inner_pair(self):
-        from reference_outer import recover
+        from printed.reference_outer import recover
         note="張三. 2022. 『古籍「山海」傳本考釋』. 南京: 古書出版社."
         r=dict(row(note),authors_raw="張三",title="古籍「山海",source="傳本考釋』. 南京: 古書出版社")
         hit=recover(self.paper([self.group(note)]),r)
@@ -846,7 +846,7 @@ class PrintedEndTests(unittest.TestCase):
         self.assertEqual("chapter_or_book",ev[0]["reason"])
 
     def test_geometry_for_printed_glyph_requires_all_rows(self):
-        from reference_register import _linegroup,_replace_inside
+        from printed.reference_register import _linegroup,_replace_inside
         band=self.group("West, T. 2022. Winds and ice.","Journal of Winds, 12(5), 4-16.")
         self.assertTrue(_linegroup(band))
         self.assertFalse(_linegroup(band+[line("North, F.",169,10,x=70).record()]))
@@ -855,7 +855,7 @@ class PrintedEndTests(unittest.TestCase):
         self.assertFalse(_replace_inside("Plate 328","plate348"))
 
     def test_hanging_quoted_paper_after_ocr_closed_early(self):
-        from reference_galleys import revisit
+        from printed.reference_galleys import revisit
         a="나가람. 2022. “강과 하구의 지역 특성"
         b="변화와 대응 연구.” 하늘대학교 석사학위 논문."
         r=dict(row(a+"”. "+b),title="강과 하구의 지역 특성",authors_raw="나가람",
@@ -866,14 +866,14 @@ class PrintedEndTests(unittest.TestCase):
         self.assertFalse(revisit(self.paper([shifted]),r))
 
     def test_credit_requires_equal_count(self):
-        from reference_galleys import _credit
+        from printed.reference_galleys import _credit
         people=["이가람","박해진"]
         self.assertEqual(_credit("이가람·박해준","이가람·박해진",people,{})["authors"],["이가람","박해준"])
         self.assertFalse(_credit("김가람·박해준","이가람·박해진",people,{}))
         self.assertFalse(_credit("이가람","이가람·박해진",people,{}))
 
     def test_retrieval_date_not_url_or_title(self):
-        from reference_locator import separate
+        from printed.reference_locator import separate
         a="West, T. (2022). Coastal wind patterns. https://example.org/win"
         b="ds (검색일: 2023/02/12)."
         txt=a+" "+b
@@ -889,7 +889,7 @@ class PrintedEndTests(unittest.TestCase):
         self.assertFalse(separate(page,dict(r,raw=txt.replace("example.org","different.org"))))
 
     def test_link_has_one_printed_host_and_no_invented_repair(self):
-        from reference_locator import _locator
+        from printed.reference_locator import _locator
         self.assertEqual(_locator("https://example.org/ice-r ain")[0],"https://example.org/ice-rain")
         self.assertEqual(_locator("https://example.org/ice (Zugriff am 20.03.2019).")[0],"https://example.org/ice")
         self.assertFalse(_locator("https://example.org/ https://example.net/"))
@@ -897,7 +897,7 @@ class PrintedEndTests(unittest.TestCase):
         self.assertFalse(_locator("https://example.org/ice (2015"))
 
     def test_locator_at_top_needs_indent_and_following_byline(self):
-        from reference_endmatter import append_range
+        from printed.reference_endmatter import append_range
         a="West, T. (2022). Coastal wind patterns."
         b="Journal of Climate, 8(2),"
         h=self.group(a,b,first_y=522)
@@ -915,7 +915,7 @@ class PrintedEndTests(unittest.TestCase):
         self.assertFalse(append_range(self.paper([self.group(a,b),[top,next_row]]),r))
 
     def test_same_word_only_at_actual_wrap(self):
-        from reference_wordbreaks import joins
+        from printed.reference_wordbreaks import joins
         a="Exposure to wind at different elev"
         b="ations and sites."
         paper=self.paper([self.group(a,b)])
@@ -933,7 +933,7 @@ class PrintedEndTests(unittest.TestCase):
         self.assertFalse(joins(paper,proof,a+" "+b)[1])
 
     def test_running_header_before_continuation(self):
-        from reference_turns import _aligned
+        from printed.reference_turns import _aligned
         a=line("Cold mountain regions.",100,10,x=73).record()
         b=line("Spring, 26(2), 22–49.",117,10,x=73).record()
         self.assertTrue(_aligned([a,b],10))

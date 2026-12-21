@@ -336,8 +336,8 @@ def separate(entries,pdata,flow=None,disabled=()):
 class Reader:
     """An article-local pass shared by the OCR splitter and the print field reader."""
     def __init__(self, pdf, page, disabled):
-        from print_choice import Article
-        from reference_pages import build
+        from printed.print_choice import Article
+        from printed.reference_pages import build
         self.flow = build(Article(pdf, lambda n: page(n)["unified"],
                                   page_size=lambda n: (page(n)["w"], page(n)["h"])))
         self.disabled = frozenset(disabled)
@@ -404,7 +404,7 @@ class Reader:
             audit[imprint.FEATURE] = dict(enabled=imprint.FEATURE not in self.disabled, events=[])
             self._dates(rows,audit)
             return
-        import complete_references as printed
+        from printed import complete_references as printed
         _, proposals, trace = printed.choose(rows, self.flow)
         selected, denied = imprint.select(rows, proposals, trace)
         out = printed.apply(rows, selected)
@@ -446,7 +446,7 @@ def number_run(entries,pdata,ref_pages,flow,events):
     against their own print lines before accepting a continuous entry.
     """
     from layoutx.references import is_valid_reference
-    from reference_pages import key as folded,plain
+    from printed.reference_pages import key as folded,plain
     starts=[(e,int(m[1]))for e in entries if (m:=SQUARE.match(e["text"]))]
     known={n for e,n in starts}
     if len(known)<3 or sum(n+1 in known for n in known)<2:return entries

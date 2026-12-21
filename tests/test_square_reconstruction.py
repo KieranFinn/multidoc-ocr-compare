@@ -2,11 +2,11 @@
 from copy import deepcopy
 import unittest
 
-import complete_references as cr
-import reference_square_fields as printed
-import reference_square_sequence as sq
-import reference_strips as geom
-from reference_pages import Flow
+from printed import complete_references as cr
+from printed import reference_square_fields as printed
+from printed import reference_square_sequence as sq
+from printed import reference_strips as geom
+from printed.reference_pages import Flow
 from tests.test_printed_witnesses import line,page
 
 

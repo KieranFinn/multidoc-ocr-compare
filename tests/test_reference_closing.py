@@ -1,11 +1,11 @@
 """Independent year-final headings and print evidence at the right margin."""
 import unittest
 from copy import deepcopy
-import reference_end_imprints as grammar
-import reference_closing as closing
-import reference_terminal_rows as rows
-import complete_references as refs
-from reference_pages import Flow
+from printed import reference_end_imprints as grammar
+from printed import reference_closing as closing
+from printed import reference_terminal_rows as rows
+from printed import complete_references as refs
+from printed.reference_pages import Flow
 from tests.test_printed_witnesses import page,line
 
 def layout(channels=2):

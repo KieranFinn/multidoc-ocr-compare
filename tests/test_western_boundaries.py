@@ -2,7 +2,7 @@
 from unittest import TestCase
 from copy import deepcopy
 from tests.test_printed_witnesses import line,page,trace
-import reference_western_books as w
+from printed import reference_western_books as w
 
 def passage(indent=72,channels=2,gap=17):
     left=page([line("Bibliography",473,150,12),

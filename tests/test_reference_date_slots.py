@@ -2,11 +2,11 @@
 import unittest
 from copy import deepcopy
 from tests.test_printed_witnesses import line,page
-import complete_references as refs
-import reference_date_rows as bands
-import reference_date_slots as slots
-import reference_publications as work
-from reference_pages import Flow,key
+from printed import complete_references as refs
+from printed import reference_date_rows as bands
+from printed import reference_date_slots as slots
+from printed import reference_publications as work
+from printed.reference_pages import Flow,key
 
 
 def list_page(heading='References',channels=2,offset=72):

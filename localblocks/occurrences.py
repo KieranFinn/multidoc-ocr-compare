@@ -7,7 +7,7 @@ from collections import defaultdict
 from difflib import SequenceMatcher
 import re
 
-from reference_pages import key, plain
+from printed.reference_pages import key, plain
 
 
 def _same_reading(candidate, printed):
@@ -22,8 +22,8 @@ def _same_reading(candidate, printed):
 
 def resolve(entries, flow, label, log):
     """Assign each confirmed interval to a single row *before* field parsing."""
-    from reference_strips import labels
-    from reference_square_fields import _packet
+    from printed.reference_strips import labels
+    from printed.reference_square_fields import _packet
     groups = defaultdict(list)
     for i, e in enumerate(entries):
         hit = label.match(e["text"])

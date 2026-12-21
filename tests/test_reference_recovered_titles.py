@@ -1,14 +1,14 @@
 """Unfilled captions, embedded quotes and dates from overlapping lines."""
 from unittest import TestCase
 from copy import deepcopy
-import reference_blank_slots as blank
-import reference_blank_labels as short
-import reference_blank_imprints as eng
-import reference_terminal_overflow as overflow
-from reference_pages import Flow
+from printed import reference_blank_slots as blank
+from printed import reference_blank_labels as short
+from printed import reference_blank_imprints as eng
+from printed import reference_terminal_overflow as overflow
+from printed.reference_pages import Flow
 from tests.test_printed_witnesses import line,page
 from tests.test_terminal_complements import row
-import complete_references as refs
+from printed import complete_references as refs
 
 def band(raw):
     return dict(full_text=raw,page=1,at=1,column=0,ocr={"a":["local1"],"b":["local1"],"c":["local1"]},

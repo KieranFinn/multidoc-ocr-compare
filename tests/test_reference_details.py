@@ -1,7 +1,7 @@
 """Numbered references with independent title and locator evidence."""
 from copy import deepcopy
 import unittest
-import reference_details as detail
+from printed import reference_details as detail
 
 def example():
     title="Regional rainfall totals, a seasonal comparison"

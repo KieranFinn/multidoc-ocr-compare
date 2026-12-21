@@ -3,9 +3,9 @@ from unittest import TestCase
 from copy import deepcopy
 from tests.test_printed_witnesses import line,page
 from tests.test_book_boundaries import physical
-from reference_pages import key
-import reference_line_runs as multi
-import complete_references as cr
+from printed.reference_pages import key
+from printed import reference_line_runs as multi
+from printed import complete_references as cr
 
 def example(a,b,raw,channels=3,left=52,gap=16,**fields):
     material=page([line(a,192),line(b,192+gap,left)],channels)

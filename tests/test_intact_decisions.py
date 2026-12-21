@@ -1,8 +1,8 @@
 """Independent examples of calendar, caption and periodical boundaries."""
 from unittest import TestCase
 from tests.test_intact_field_borders import printed
-import reference_intact_decisions as reading
-import complete_references as cr
+from printed import reference_intact_decisions as reading
+from printed import complete_references as cr
 
 def sample(votes=3,title="섬의 역사와 보존 방안",suffix="28(1), 12-20"):
     return printed(["김호수 (2019). "+title+".","<지역 연구>, "+suffix+"."],votes,

@@ -2,8 +2,8 @@
 from copy import deepcopy
 import unittest
 from tests.test_dual_recovery import line
-import complete_summary_rows as s
-import print_readings as pr
+from printed import complete_summary_rows as s
+from printed import print_readings as pr
 
 
 class IndependentSummary(unittest.TestCase):

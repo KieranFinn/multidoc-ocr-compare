@@ -4,8 +4,8 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 from tests.test_dual_recovery import line
-import complete_honorifics as ho
-import print_choice as pc
+from printed import complete_honorifics as ho
+from printed import print_choice as pc
 
 
 class Honorifics(unittest.TestCase):

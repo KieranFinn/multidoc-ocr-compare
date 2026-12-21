@@ -2,9 +2,9 @@
 from unittest import TestCase
 from tests.test_printed_witnesses import line,page
 from tests.test_book_boundaries import physical
-from reference_pages import key
-import reference_intact_titles as band
-import complete_references as cr
+from printed.reference_pages import key
+from printed import reference_intact_titles as band
+from printed import complete_references as cr
 
 def printed(text,votes=3,**fields):
     if isinstance(text,str):text=[text]

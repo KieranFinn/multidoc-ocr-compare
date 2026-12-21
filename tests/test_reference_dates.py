@@ -3,9 +3,9 @@ from copy import deepcopy
 import unittest
 
 from tests.test_printed_witnesses import line, page, trace
-import reference_dates as dates
-import complete_references as references
-from reference_pages import key
+from printed import reference_dates as dates
+from printed import complete_references as references
+from printed.reference_pages import key
 
 
 def example(channels=2,indent=71):

@@ -4,8 +4,8 @@ import unittest
 from tests.test_dual_recovery import line
 from copy import deepcopy
 
-import complete_institution_rows as rows
-import complete_credit_boundaries as credits
+from printed import complete_institution_rows as rows
+from printed import complete_credit_boundaries as credits
 
 
 class InstitutionRows(unittest.TestCase):
@@ -106,7 +106,7 @@ class JobBoundaries(unittest.TestCase):
 
 
     def test_post_on_repeat_read(self):
-        from complete_orgs import _ko_line
+        from printed.complete_orgs import _ko_line
         self.assertEqual(_ko_line("산업협회 대리, hello@example.test"),["산업협회"])
         self.assertEqual(_ko_line("산업협회 대리점, hello@example.test"),["산업협회 대리점"])
 

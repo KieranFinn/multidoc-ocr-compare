@@ -4,11 +4,11 @@ from collections import defaultdict
 from copy import deepcopy
 from tests.test_printed_witnesses import line,page
 from tests.test_terminal_complements import row
-from reference_pages import Flow,key
-import reference_inline_books as books
-import reference_blank_cross as turn
-import reference_folio_slots as folio
-import reference_split_edition as split
+from printed.reference_pages import Flow,key
+from printed import reference_inline_books as books
+from printed import reference_blank_cross as turn
+from printed import reference_folio_slots as folio
+from printed import reference_split_edition as split
 
 def physical(pages):
     def read(n):

@@ -2,9 +2,9 @@
 import unittest
 from copy import deepcopy
 from tests.test_printed_witnesses import page,line
-from reference_pages import Flow,key
-import reference_partition as part
-import complete_references as refs
+from printed.reference_pages import Flow,key
+from printed import reference_partition as part
+from printed import complete_references as refs
 
 
 def article(raw,author,title,source):
@@ -25,7 +25,7 @@ def print_page(votes=2):
 
 
 def restore(old,text):
-    from reference_date_rows import _lead
+    from printed.reference_date_rows import _lead
     w=_lead(text)
     if not w:return
     proof=dict(page=1,byline=w["who"].strip(" ,."),year=w["when"]or w["year"],

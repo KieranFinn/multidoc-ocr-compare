@@ -3,8 +3,8 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest import TestCase
 
-import complete_hierarchies as addr
-import complete_roster_rows as foot
+from printed import complete_hierarchies as addr
+from printed import complete_roster_rows as foot
 from tests.test_dual_recovery import line
 
 

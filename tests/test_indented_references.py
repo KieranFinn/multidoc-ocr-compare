@@ -6,11 +6,11 @@ import unittest
 
 from tests.test_printed_witnesses import line, page, trace
 from tests.test_dual_recovery import line as printed
-import complete_references as cr
-import reference_resets as turn
-import reference_continued as signed
-import reference_works as works
-import print_parallel_panels as panels
+from printed import complete_references as cr
+from printed import reference_resets as turn
+from printed import reference_continued as signed
+from printed import reference_works as works
+from printed import print_parallel_panels as panels
 
 
 def sample(header,tail,by="West, T",raw=None,offset=73,next_no=17,channels=2):

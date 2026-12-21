@@ -1,8 +1,8 @@
 import unittest
 from copy import deepcopy
 
-import dual_selection as ds
-import physical_citations as refs
+from printed import dual_selection as ds
+from printed import physical_citations as refs
 from layoutx import printed_term_flow as terms
 from layoutx import printed_byline_flow as roster
 from layoutx import printed_native_flow as native
