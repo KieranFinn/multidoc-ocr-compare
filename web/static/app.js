@@ -55,7 +55,7 @@ var STATUS = {
 };
 var PIPELINE = [
     ['render', '页图准备'], ['acquire', '渠道解析'], ['adapt', '结果适配'],
-    ['unify', '合并归一化'], ['metadata', '元数据提取'], ['entities', '实体抽取'], ['publish', '结果发布']
+    ['unify', '合并归一化'], ['entities', '实体抽取'], ['metadata', '元数据提取与复核'], ['publish', '结果发布']
 ];
 function statusOf(map, key) { return STATUS[(map || {})[key]] || STATUS.waiting; }
 
@@ -77,6 +77,9 @@ function friendlyIssues(j) {
     if (channels.ner_lite === 'error') {
         var auth = warnings.filter(function (w) { return /401|Authorization/i.test(w) }).length;
         issues.push(['实体抽取未完成', auth ? 'API 授权失败，影响 ' + auth + ' 个批次。请检查 LLM 密钥；其他解析产物不受影响。' : '实体抽取调用失败，可检查服务配置后重新运行。']);
+    }
+    if (warnings.some(function (w) { return w.includes('字段复核未完成') })) {
+        issues.push(['字段复核未完成', '未通过复核的字段已保留原读数。请在元数据审计中查看具体原因。']);
     }
     if (channels.metadata === 'error') issues.push(['元数据提取异常', '部分元数据可能缺失，请打开结果总览核对字段完整性。']);
     Object.keys(CHANNELS).forEach(function (key) {
@@ -191,7 +194,7 @@ var SCHEMA = [
     {
         sec: 'dots_api', label: 'dots.ocr 云端 API（小红书实例）', fields: [
             { k: 'base', label: '实例地址', ph: 'https://dotsocr.xiaohongshu.com' },
-            { k: 'model', label: '模型', sel: ['dots.mocr', 'dots.mocr-svg'] },
+            { k: 'model', label: '模型', sel: ['auto', 'dots.ocr2', 'dots.mocr', 'dots.mocr-svg'] },
             { k: 'prompt', label: 'Prompt 键', ph: 'prompt_layout_all_en' },
             { k: 'timeout', label: '超时（秒）', num: 1 }
         ]

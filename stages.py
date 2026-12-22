@@ -2,7 +2,7 @@
 """stages.py — 按阶段独立重跑(工作台二级菜单的执行端)。
 
 工作台和命令行共用阶段注册表。执行器按固定顺序检查输入并运行所选阶段。
-元数据链为跨页拼接（m3）和 layoutx 发布（layoutx_live）。
+合跑时先跨页拼接（m3），再独立抽取实体（ner），最后由 layoutx_live 完成字段复核与发布。
 
 用法:
   python stages.py list                        # 阶段表 + 当前文档可用性
@@ -148,7 +148,7 @@ def _st_merge(ctx):
 def _st_unify(ctx):
     import unify
     st = unify.unify_doc(ctx["doc"], ctx["out_root"])
-    if st:
+    if st and st.get("pages", 1):
         metrics = st["metrics"]
         low_coverage = metrics["coverage"] < unify.COVERAGE_TARGET
         high_orphan_rate = metrics["orphan_rate"] > unify.ORPHAN_RATE_TARGET
@@ -168,7 +168,7 @@ def _st_unify(ctx):
         return "映射覆盖率 %.2f%%%s · 一对一 %.2f%% · 未对齐 %d 组（%.2f%%%s）" % (
             metrics["coverage"] * 100, coverage_target, metrics["one_to_one"] * 100,
             len(st["orphans"]), metrics["orphan_rate"] * 100, orphan_target)
-    return "unify 无返回"
+    raise RuntimeError("本轮没有生成可用的归一化层")
 
 
 def _st_m3(ctx):
@@ -178,10 +178,19 @@ def _st_m3(ctx):
     return "m3 完成"
 
 
+def _job_llm(ctx):
+    """Use one channel snapshot for the two prompts. Never put it in log_details."""
+    if ctx.get("review_llm") is None:
+        import pipeline
+        # 加载失败时也锁定空配置。后续元数据仍可在本地抽取并判分。
+        ctx["review_llm"] = {}
+        ctx["review_llm"] = pipeline.load_cfg().get("llm") or {}
+    return ctx["review_llm"]
+
+
 def _st_ner(ctx):
     import ner_lite
-    import pipeline
-    cfg = (pipeline.load_cfg().get("llm") or {})
+    cfg = _job_llm(ctx)
     if not ner_lite.has_configured_channel(cfg):
         raise RuntimeError("NER 未配置可用渠道或凭证")
     model = ner_lite.make_model(cfg)
@@ -189,10 +198,15 @@ def _st_ner(ctx):
                                 out_root=ctx["out_root"])
     ner_root = workspaces.entity_output(ctx["out_root"])
     ner_lite.write_outputs(ctx["doc"], product, audit, dst=ner_root)
-    import final_output
-    final_output.sync_metadata(ctx["doc"], ctx["out_root"])
+    # 组合运行时，等待本轮元数据发布。不能提前改写上一版或污染首次发布的备份。
+    if ACTIVE_METADATA_ID not in ctx.get("requested_stages", ()):
+        import final_output
+        final_output.sync_metadata(ctx["doc"], ctx["out_root"])
     c = audit["counts"]
-    ctx["ner_counts"] = c
+    if c["errors_network"]:
+        raise RuntimeError("实体抽取有 %d 批网络错误，已保留可用实体" % c["errors_network"])
+    if c.get("dropped_parse_fail") and not product["records"]:
+        raise RuntimeError("实体回复无法解析，未获得有效实体")
     return "提名 %d 准入 %d 记录 %d (丢弃 anchor_miss %d)" % (
         c["nominations"], c["admitted"], c["records"], c["dropped_anchor_miss"])
 
@@ -211,16 +225,17 @@ STAGES = [
     ("acquire", "① 取数", "渠道获取",     "API/缓存/inbox 取三渠道原始产物",  (), True),
     ("merge",   "② 归一", "渠道适配与合并", "raw/ → merged/ + merged.json", ("pages", "raw"), False),
     ("unify",   "② 归一", "归一化层",     "merged/ → unified/",            ("merged",), False),
-    ("m3",      "③ 元数据", "跨页拼接",   "unified 跨页块拼接(会写回)",      ("unified",), False),
-    ("layoutx_live", "③ 元数据", "layoutx 元数据", "抽取并发布到工作台", ("unified", "merged"), False),
-    ("ner",     "④ 实体/呈现", "实体抽取", "metadata.json entities(需 LLM key)", ("unified",), False),
-    ("viewer",  "④ 实体/呈现", "对照查看器", "viewer_compare.html 重建",     ("merged",), False),
+    ("m3",      "③ 提取", "跨页拼接", "unified 跨页块拼接(会写回)", ("unified",), False),
+    ("ner",     "③ 提取", "实体抽取", "先从正文单独提取实体，需配置大模型", ("unified",), False),
+    ("layoutx_live", "③ 提取", "layoutx 元数据", "韩文字段二分类，合跑时用同一模型复核疑点", ("unified", "merged"), False),
+    ("viewer",  "④ 呈现", "对照查看器", "viewer_compare.html 重建",     ("merged",), False),
 ]
 
 BY_ID = {s[0]: s for s in STAGES}
 ACTIVE_METADATA_ID = "layoutx_live"
 ORDER = [s[0] for s in STAGES]
-META_IDS = ("m3", ACTIVE_METADATA_ID)
+POST_IDS = tuple(s for s in ORDER if s in ("m3", "ner", ACTIVE_METADATA_ID))
+META_IDS = tuple(s for s in POST_IDS if s != "ner")
 # 收敛链: 只重跑“会改 metadata/查看器”的后段。取数(render/acquire)、渠道适配与合并、
 # LLM实体(ner)都不是规则收敛的必要输入; 默认快速重跑走这条, 需要补渠道时再显式勾选全链。
 LEAN_IDS = list(META_IDS) + ["viewer"]
@@ -232,7 +247,7 @@ def _stage_missing(sid, dd, have, pdf=None):
         miss.append("uploads/%s.pdf" % os.path.basename(dd))
     return miss
 
-def extract_layoutx_candidate(doc, out_root, dest):
+def extract_layoutx_candidate(doc, out_root, dest, *, field_review=None, review_llm=None):
     """Compute the workbench candidate from current OCR without activating it."""
     import layoutx.compare  # Sets the direct-script imports used by layoutx.extract.
     import layoutx.extract as lx
@@ -250,7 +265,16 @@ def extract_layoutx_candidate(doc, out_root, dest):
             and os.path.isfile(os.path.join(root, "uploads", doc + ".pdf"))
             and qc._body_stats(doc, article, cache=False)[1] == "韩文"):
         from localblocks.engine import extract_one
-        meta, decision, _, audit = extract_one(root, doc, workspace=True, include_input=True)
+        # Direct comparisons stay offline. The publishing stage supplies the job's explicit LLM choice.
+        capture = None
+        if field_review is not None:
+            from localblocks.fieldgate.review import Review
+            capture = Review(enabled=field_review, llm=review_llm)
+        meta, decision, _, audit = extract_one(
+            root, doc, workspace=True, include_input=True,
+            on_evidence=capture.capture if capture is not None else None)
+        if capture is not None:
+            meta = capture.finish(meta, audit)
         audit["source_only"] = {"inputs": ["pdf", "ocr"], "sha256": decision["source"],
                                 "version": decision["version"]}
         audit["localblocks"] = decision
@@ -282,12 +306,29 @@ def _st_layoutx(ctx):
     out_root = os.path.abspath(ctx["out_root"])
     ws_root = os.path.dirname(out_root)
     dest = workspaces.layout_mirror(out_root)
-    _, meta = extract_layoutx_candidate(doc, out_root, dest)
+    online = "ner" in ctx.get("requested_stages", ()) or ctx.get("review_llm") is not None
+    _, meta = extract_layoutx_candidate(doc, out_root, dest, field_review=online,
+                                       review_llm=_job_llm(ctx) if online else None)
     audit = lx_extended.load_audit(os.path.join(dest, doc))
     guard = audit.get("ref_yield_guard") or {}
     if guard.get("state") in ("RED", "AMBER"):
         ctx["warn"] = "ref_yield_guard=%s: %s" % (guard["state"], guard.get("reason") or "")
 
+    review = audit.get("fieldgate")
+    if review:
+        info = {k: review.get(k, []) for k in ("requested", "sent", "changed")}
+        info["status"] = review["status"]
+        info["rejected"] = [f for f, v in review.get("log", {}).items()
+                            if v["status"] in ("rejected", "partial", "no_response", "defer")
+                            or v.get("relation_error")]
+        ctx.setdefault("log_details", {})["fieldgate"] = info
+        ctx["log"]("字段复核 %s · 待审 %d · 送审 %d · 修改 %d" %
+                   (info["status"], len(info["requested"]), len(info["sent"]), len(info["changed"])))
+        if info["status"] not in ("received", "not_required", "local_only") or (
+                info["status"] == "received" and info["rejected"]):
+            failure = ", ".join(info["rejected"]) or info["status"]
+            notice = "字段复核未完成，保留未通过项原值（%s）" % failure
+            ctx["warn"] = " · ".join(filter(None, (ctx.get("warn"), notice)))
     lx_extended.publish_active(doc, out_root, dest, meta)
     import final_output
     final_output.sync_metadata(doc, out_root)
@@ -314,18 +355,14 @@ RUNNERS = {
     ACTIVE_METADATA_ID: _st_layoutx,
 }
 
-# 第二种抽取方式（工作台独立按钮专用）：刻意不进 ORDER，因此不进 DEFAULT_IDS
-# / PRESETS / 阶段菜单；"一键重跑"调用发布入口，独立入口继续提供对照。
 PRESETS = [
     ("全链", list(ORDER)),
     ("收敛链(元数据+呈现,不取数/不跑NER)", list(LEAN_IDS)),
-    ("只后链(元数据+实体)", list(META_IDS) + ["ner"]),
+    ("只后链(实体→元数据)", list(POST_IDS)),
     ("只重建对照证据", ["viewer"]),
     ("只归一化及以下", ["merge", "unify"]),
 ]
-# 菜单默认勾选: 全选。因为「一键重跑」主区的动作 = 执行当前勾选(= 菜单里的"执行选中阶段"),
-# 默认若不勾全, 这个键就不再是"一键重跑"了。想少跑/不烧 LLM 有两条路:
-# 「快速重跑(跳NER)」独立键, 或在箭头菜单里取消勾选后回来点主区。
+# CLI 的全链包含实体。桌面勾选由 GUI 自行初始化。
 DEFAULT_IDS = list(ORDER)
 
 
@@ -388,12 +425,12 @@ def plan(ids, doc, out_root=None):
     return ok, errs
 
 
-def run(doc, ids, pdf=None, out_root=None, log=print):
+def run(doc, ids, pdf=None, out_root=None, log=print, *, review_llm=None):
     """按序执行所选阶段。返回 {"doc","results","ok"}。
 
     results[stage] = {"ok":bool, "skipped":bool, "msg":str, "elapsed":int}
     每段执行前重新检查依赖，因此本阶段新生成的产物可供下一段立即使用。
-    任一阶段缺依赖或失败即停(skipped 标余下)——链式阶段在下游跑等于用坏输入产出坏产物。
+    依赖缺失或上游失败即停。实体不是字段抽取的输入，合跑时实体失败仍继续复核和发布。
     """
     out_root = out_root or OUT
     dd = doc_dir_of(doc, out_root)
@@ -412,7 +449,7 @@ def run(doc, ids, pdf=None, out_root=None, log=print):
     pdf = pdf or _find_pdf(doc, out_root)
     ctx = {"doc": doc, "doc_dir": dd, "out_root": out_root, "pdf": pdf,
            "log": log, "sizes": _sizes(dd) if ARTIFACTS["pages"](dd) else [],
-           "requested_stages": todo}
+           "requested_stages": todo, "review_llm": review_llm}
     for pos, sid in enumerate(todo):
         have = {k: bool(f(dd)) for k, f in ARTIFACTS.items()}
         miss = _stage_missing(sid, dd, have, pdf)
@@ -442,10 +479,14 @@ def run(doc, ids, pdf=None, out_root=None, log=print):
             el = int(time.time() - t0)
             results[sid] = {"ok": False, "skipped": False, "msg": str(e)[:200], "elapsed": el}
             log("[阶段] %s 失败 %ds: %s" % (sid, el, str(e)[:160]))
+            if sid == "ner" and ACTIVE_METADATA_ID in todo:
+                continue
             for rest in todo[pos + 1:]:
                 results[rest] = {"ok": False, "skipped": True, "elapsed": 0,
                                  "msg": "上游 %s 失败" % sid}
             return {"doc": doc, "results": results, "ok": False, "error": str(e)[:200]}
+    if "ner" in results and not results["ner"]["ok"]:
+        return {"doc": doc, "results": results, "ok": False, "error": results["ner"]["msg"]}
     return {"doc": doc, "results": results, "ok": True}
 
 

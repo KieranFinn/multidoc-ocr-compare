@@ -32,11 +32,11 @@ PIPELINE_STAGES = (
     ("acquire", "渠道解析"),
     ("adapt", "结果适配"),
     ("unify", "合并归一化"),
-    ("metadata", "元数据提取"),
     ("entities", "实体抽取"),
+    ("metadata", "元数据提取与复核"),
     ("publish", "结果发布"),
 )
-CHANNEL_KEYS = ("mineru", "dots", "paddle", "metadata", "ner_lite")
+CHANNEL_KEYS = ("mineru", "dots", "paddle", "ner_lite", "metadata")
 
 
 def _load_cfg():
@@ -216,7 +216,7 @@ def _settle_stages(j, ok):
     elif all(channels[ch] == "done" for ch in ("mineru", "dots", "paddle")):
         # 单渠道的瞬时失败行会把 acquire 粘成 error, 三渠道最终齐全时复位
         j["stages"]["acquire"] = "done"
-    for key, channel in (("metadata", "metadata"), ("entities", "ner_lite")):
+    for key, channel in (("entities", "ner_lite"), ("metadata", "metadata")):
         if channels[channel] == "error":
             _set_stage(j, key, "error")
         elif channels[channel] == "done":
@@ -297,12 +297,12 @@ def run_pipeline(job, pdf_path):
                 j["stage"] = "发布结果"
                 _set_stage(j, "publish", "done")
             elif "⑥ 元数据" in line:
-                j["stage"] = "提取元数据"
+                j["stage"] = "提取与复核元数据"
                 _set_stage(j, "unify", "done")
                 if "失败" in line:
                     j["channels"]["metadata"] = "error"
                     _set_stage(j, "metadata", "error")
-                elif "完成" in line and j["channels"]["metadata"] != "error":
+                elif "完成" in line and "警告" not in line and j["channels"]["metadata"] != "error":
                     j["channels"]["metadata"] = "done"
                     _set_stage(j, "metadata", "done")
                 elif j["channels"]["metadata"] != "error":
@@ -313,7 +313,10 @@ def run_pipeline(job, pdf_path):
                 if "网络错误" in line or "失败" in line:
                     j["channels"]["ner_lite"] = "error"
                     _set_stage(j, "entities", "error")
-                elif ("提名" in line or "跳过" in line) and j["channels"]["ner_lite"] != "error":
+                elif "跳过" in line and j["channels"]["ner_lite"] != "error":
+                    j["channels"]["ner_lite"] = "skipped"
+                    _set_stage(j, "entities", "skipped")
+                elif "提名" in line and j["channels"]["ner_lite"] != "error":
                     j["channels"]["ner_lite"] = "done"
                     _set_stage(j, "entities", "done")
                 elif j["channels"]["ner_lite"] != "error":
@@ -336,7 +339,7 @@ def run_pipeline(job, pdf_path):
             if "JSON 损坏" in line:
                 j["channels"]["dots"] = "warning"
                 j["channel_err"]["dots"] = line[:160]
-            if any(x in line for x in ("失败", "网络错误", "JSON 损坏", "页数不匹配", "疑似上游漏页")):
+            if any(x in line for x in ("失败", "网络错误", "JSON 损坏", "页数不匹配", "疑似上游漏页", "字段复核未完成")):
                 if line not in j["warnings"]:
                     j["warnings"].append(line)
         print("  [解析] %s" % line)  # 同步打到控制台, 黑窗口可见
@@ -360,12 +363,13 @@ def run_pipeline(job, pdf_path):
                 t0 = time.time()
                 pipeline.main(argv)
                 final_json = os.path.join(OUT, doc, "metadata.json")
-                ok = os.path.exists(final_json) and os.path.getmtime(final_json) >= t0 - 2
+                ok = (JOBS[job]["channels"]["metadata"] != "error" and os.path.exists(final_json)
+                      and os.path.getmtime(final_json) >= t0 - 2)
                 fails = []
                 if ok:
                     try:
-                        fails = (json.load(io.open(os.path.join(OUT, doc, "metadata.json"),
-                                                   encoding="utf-8")).get("chain_failures")) or []
+                        with io.open(final_json, encoding="utf-8") as fh:
+                            fails = json.load(fh).get("chain_failures") or []
                     except Exception:
                         fails = []
                 with JOB_LOCK:

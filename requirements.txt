@@ -1,2 +1,3 @@
 pypdfium2>=4.20   # PDF 页面渲染(150dpi)
 Pillow>=9.0       # 页图尺寸/合成 demo
+PyMuPDF>=1.24.14  # 韩文 localblocks 读取原刊文字和版面（import fitz）

@@ -57,10 +57,10 @@
  },
  "dots_api": {
   "base": "https://dotsocr.xiaohongshu.com",
-  "model": "dots.mocr",
+  "model": "auto",
   "prompt": "prompt_layout_all_en",
   "timeout": 1800,
-  "_note": "dots.ocr 云端 Gradio5 实例(小红书): /config拉组件态 -> /upload -> fn1预热 -> fn0解析prompt文本 -> fn6推理 -> 同会话下载结果zip。产物 page_N.json 按页 jpg 尺寸归一化(免标定)。prompt 可换 prompt_ocr/prompt_general 等; 站点失效时 enabled:false 或改 base。"
+  "_note": "auto 使用实例公布的 OCR 模型。上传前核对接口、模型和提示词。结果按每页图像的尺寸归一化。"
  },
  "llm": {
   "enabled": false,

@@ -1,0 +1,23 @@
+{
+  "version": "5.5.0",
+  "api_prefix": "/gradio_api",
+  "protocol": "sse_v3",
+  "max_file_size": 104857600,
+  "show_error": false,
+  "components": [
+    {"id": 1, "type": "state", "props": {"value": {"processing_results": {}}}},
+    {"id": 6, "type": "file", "props": {}},
+    {"id": 7, "type": "dropdown", "props": {"value": "dots.ocr2", "choices": [["dots.ocr2 Preview", "dots.ocr2"]]}},
+    {"id": 8, "type": "dropdown", "props": {"value": ""}},
+    {"id": 10, "type": "dropdown", "props": {"value": "prompt_layout_all_en", "choices": [["prompt_layout_all_en", "prompt_layout_all_en"], ["prompt_cross_page", "prompt_cross_page"]]}},
+    {"id": 11, "type": "textbox", "props": {"value": "fixture: layout"}},
+    {"id": 16, "type": "checkbox", "props": {"value": true}},
+    {"id": 18, "type": "number", "props": {"value": 65536}},
+    {"id": 19, "type": "number", "props": {"value": 16777216}}
+  ],
+  "dependencies": [
+    {"id": 0, "inputs": [10, 1, 8], "outputs": [11, 1, 7], "queue": false, "api_name": "update_prompt_and_interactive"},
+    {"id": 1, "inputs": [6, 10, 8, 11], "outputs": [28, 35, 1, 11, 8, 32, 50, 42, 44, 47, 52, 34, 36], "queue": false, "api_name": "preview_with_prompt"},
+    {"id": 7, "inputs": [1, 8, 6, 10, 7, 18, 19, 16, 11], "outputs": [28, 32, 50, 42, 44, 52, 35, 47, 1, 13, 6, 8, 10, 14, 39, 31, 40, 11, 34, 36], "queue": true, "api_name": "_run_inference_and_unlock"}
+  ]
+}

@@ -360,7 +360,8 @@ def _parse_page_json(raw):
         return _salvage_blocks(inner), True
 
 def _load_page_json(fp):
-    return _parse_page_json(io.open(fp, encoding="utf-8").read())[0]
+    with io.open(fp, encoding="utf-8") as stream:
+        return _parse_page_json(stream.read())[0]
 
 def adapt_page_jsons(path, sizes, cfg_key):
     """page_N.json 风格块输出(dots.ocr / PaddleOCR-VL): bbox 在像素空间(标定) 或已归一化(0-1, 免标定)"""
@@ -652,9 +653,7 @@ def fetch_paddle_api(pdf_path, out_dir):
     return out_dir
 
 def fetch_dots_api(pdf_path, out_dir):
-    """dots.ocr 云端实例(小红书 Gradio5): /config 拉组件态 -> /upload -> fn1 预热 -> fn0 解析prompt -> fn6 推理 -> 同会话下载结果 zip。
-    产物: page_N.json(按 zip 内该页 jpg 尺寸归一化, 免标定) + page_N.md/jpg(api_result.zip 仅 keep_api_zip=true 时保留)。
-    需 channels.json 配置 "dots_api": {"base","model","prompt",...}。返回产物目录或 None。"""
+    """按实例公布的接口获取 dots 页面包，按每页图像尺寸归一化坐标。"""
     try:
         cfg = load_cfg()
     except Exception:
@@ -662,143 +661,82 @@ def fetch_dots_api(pdf_path, out_dir):
     meta = cfg.get("dots_api") or {}
     if not meta.get("enabled", True):
         return None
-    import ssl, time as _t, http.cookiejar, urllib.request
-    ctx = ssl._create_unverified_context()  # 与 paddle_api 同款: 证书链不完整, 浏览器宽松可通过
-    cj = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj), urllib.request.HTTPSHandler(context=ctx))
-    base = meta.get("base", "https://dotsocr.xiaohongshu.com").rstrip("/")
-    max_wait = int(meta.get("timeout", 1800))
-
-    def http_raw(url, data=None, headers=None, timeout=max_wait):
-        req = urllib.request.Request(base + url, data=data, headers=headers or {})
-        with opener.open(req, timeout=timeout) as r:
-            return r.read()
-
-    def http(url, data=None, headers=None, timeout=max_wait):
-        return json.loads(http_raw(url, data, headers, timeout).decode())
-
-    # /config 同时是上传会话的 bootstrap(自定义 JS 会先请求它拿 cookie) 和组件初始态来源
-    gcfg = _net_retry("dots /config", lambda: http("/config"), tries=5, pause=3.0)
-    comps = {c["id"]: c for c in gcfg.get("components", [])}
-    state0 = comps.get(1, {}).get("props", {}).get("value")  # gr.State 按对象传, 传字符串会被服务端当异常
-    prompt_text0 = comps.get(11, {}).get("props", {}).get("value") or ""
-    prompt_key = meta.get("prompt") or comps.get(10, {}).get("props", {}).get("value") or "prompt_layout_all_en"
-    model = meta.get("model") or comps.get(7, {}).get("props", {}).get("value") or "dots.mocr"
-    min_px = int(meta.get("min_pixels", comps.get(18, {}).get("props", {}).get("value") or 3136))
-    max_px = int(meta.get("max_pixels", comps.get(19, {}).get("props", {}).get("value") or 11289600))
-    fitz = bool(comps.get(16, {}).get("props", {}).get("value", True))
-    if state0 is None:
-        raise RuntimeError("dots /config 缺少 state 组件")
-
-    # 1) 上传( multipart 字段名 files )
-    boundary, body, body_len = _multipart_file(
-        pdf_path, [], file_field="files", boundary="----kcidots%d" % int(_t.time() * 1000))
-    try:
-        def upload():
-            body.seek(0)
-            return http("/gradio_api/upload", body,
-                        {"Content-Type": "multipart/form-data; boundary=" + boundary,
-                         "Content-Length": str(body_len)})
-        upath = _net_retry("dots 上传", upload, tries=3, pause=3.0)[0]
-    finally:
-        body.close()
-    fv = {"path": upath, "orig_name": os.path.basename(pdf_path), "meta": {"_type": "gradio.FileData"}}  # 官方 client 的序列化形态
-    log("   dots 已上传: %s" % upath)
-
-    sess = "kci%d" % int(_t.time())
-    deps = gcfg.get("dependencies", [])
-    IDX = {d.get("api_name"): i for i, d in enumerate(deps)}
-
-    def call(api_name, data):
-        """queue/join -> SSE /queue/data, 返回 output.data; 失败抛异常(show_error=false 的实例 error 恒 null)"""
-        fn_index = IDX.get(api_name)
-        if fn_index is None:
-            raise RuntimeError("dots /config 缺少依赖 %s" % api_name)
-        _net_retry("dots queue/join", lambda: http("/gradio_api/queue/join", json.dumps({"fn_index": fn_index, "data": data, "session_hash": sess}).encode(),
-             {"Content-Type": "application/json"}, timeout=60), tries=5, pause=3.0)
-        st = _t.time()
-        last_ping = 0.0
-        while True:
-            if _t.time() - st > max_wait:
-                raise RuntimeError("dots %s 轮询超时" % api_name)
-            try:
-                resp = opener.open(urllib.request.Request(base + "/gradio_api/queue/data?session_hash=%s" % sess),
-                                   timeout=max_wait)
-                while True:
-                    ln = resp.readline()  # SSE 逐行读; 心跳/评论行也会返回, 用于驱动等待日志
-                    if not ln:
-                        break  # 流结束仍未拿到 completed -> 外层重连
-                    if _t.time() - last_ping > 30:
-                        last_ping = _t.time()
-                        log("   dots %s 等待中... 已 %.0fs" % (api_name, _t.time() - st))
-                    if not ln.startswith(b"data:"):
-                        continue
-                    try:
-                        e = json.loads(ln[5:].strip().decode("utf-8", "replace"))
-                    except ValueError:
-                        continue
-                    if e.get("msg") == "process_completed":
-                        if not e.get("success"):
-                            raise RuntimeError("dots %s 执行失败" % api_name)
-                        return (e.get("output") or {}).get("data") or []
-            except RuntimeError:
-                raise
-            except Exception:
-                _t.sleep(3); continue  # 偶发断流重连(服务端按 session_hash 续传)
-
-    # 2) fn1 预热(装载 pdf 到会话) 3) fn0 按所选 prompt 取模型提示词文本
-    st1 = call("load_file_for_preview", [fv, state0])
-    state_mid = st1[2] if len(st1) > 2 else None
-    d0 = call("update_prompt_and_interactive", [prompt_key, state_mid if state_mid is not None else state0])
-    prompt_text = (d0[0] if d0 and isinstance(d0[0], str) else None) or prompt_text0
-    log("   dots 预热完成, 推理中(model=%s, prompt=%s)..." % (model, prompt_key))
-
-    # 4) fn6 推理
-    out6 = call("_run_inference_and_unlock", [state_mid, None, fv, prompt_key, model, min_px, max_px, fitz, prompt_text])
-    zip_url = None
-    for o in out6:
-        v = o.get("value") if isinstance(o, dict) else None
-        if isinstance(v, dict) and str(v.get("path", "")).endswith(".zip"):
-            zip_url = v.get("url") or ("/gradio_api/file=" + v["path"]); break
-    if not zip_url:
-        raise RuntimeError("dots 输出里没有结果 zip")
-    raw = _net_retry("dots 结果下载", lambda: opener.open(urllib.request.Request(zip_url if zip_url.startswith("http") else base + zip_url),
-                      timeout=300).read())  # 同会话 cookie 才能下载
-    os.makedirs(out_dir, exist_ok=True)
-    if cfg.get("keep_api_zip"):  # 默认 false 不落盘: 适配器只读解压产物, zip 无读取方(2026-10-30 全量清理验证)
-        io.open(os.path.join(out_dir, "api_result.zip"), "wb").write(raw)
-
-    # 5) 解压 + 按页归一化(bbox / 该页 jpg 实际尺寸, 同 paddle 方案免标定)
+    from dots_gradio import fetch_zip
+    raw = fetch_zip(pdf_path, meta, _multipart_file, _net_retry, log)
     import zipfile
+    from pathlib import Path
     from PIL import Image
-    CAT = {"List-item": "Text", "Title": "Section-header", "Figure": "Picture", "Image": "Picture"}
-    names = {}
-    zf = zipfile.ZipFile(io.BytesIO(raw))
-    for n in zf.namelist():
-        m = re.match(r".*page_(\d+)\.(json|jpg|md)$", os.path.basename(n))
-        if m:
-            names.setdefault(int(m.group(1)), {})[m.group(2)] = n
-    if not names:
-        raise RuntimeError("dots zip 里没有 page_*.json")
-    for pi in sorted(names):
-        ent = names[pi]
-        if "json" not in ent or "jpg" not in ent:
-            continue
-        raw_txt = zf.read(ent["json"]).decode("utf-8")
-        blocks, salvaged = _parse_page_json(raw_txt)
-        if salvaged:
-            log("   dots 第%d页 JSON 损坏(上游导出bug), 正则抢救 %d 块; 内容仍可能不全, 可删 raw\\dots_api 重跑碰运气" % (pi + 1, len(blocks)))
-        elif not blocks and raw_txt.strip() not in ("", "[]"):
-            log("   dots 第%d页解析出 0 块(原始 %d 字节), 疑似上游漏页" % (pi + 1, len(raw_txt)))
-        W, H = Image.open(io.BytesIO(zf.read(ent["jpg"]))).size
-        nb = [{"category": CAT.get(b.get("category"), b.get("category", "Text")),
-               "bbox": [round(b["bbox"][0]/W, 4), round(b["bbox"][1]/H, 4),
-                        round(b["bbox"][2]/W, 4), round(b["bbox"][3]/H, 4)],
-               "text": flatten_content(b.get("text"))} for b in blocks if isinstance(b, dict) and b.get("bbox")]
-        io.open(os.path.join(out_dir, "page_%d.json" % pi), "w", encoding="utf-8").write(json.dumps(nb, ensure_ascii=False))
-        if "md" in ent:
-            io.open(os.path.join(out_dir, "page_%d.md" % pi), "wb").write(zf.read(ent["md"]))
-        io.open(os.path.join(out_dir, "page_%d.jpg" % pi), "wb").write(zf.read(ent["jpg"]))
+
+    dest = Path(out_dir)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    categories = {"List-item": "Text", "Title": "Section-header", "Figure": "Picture", "Image": "Picture"}
+    # 先检查每页，避免半截 ZIP 留下 page_0.json 被误判为已完成。
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf, tempfile.TemporaryDirectory(dir=dest.parent) as td:
+        pending = Path(td)
+        names = {}
+        for name in zf.namelist():
+            m = re.search(r"page_(\d+)\.(json|jpg|md)$", os.path.basename(name))
+            if not m:
+                continue
+            page, ext = int(m[1]), m[2]
+            entry = names.setdefault(page, {})
+            if ext in entry:
+                raise RuntimeError("dots ZIP 存在重复页文件 page_%d.%s" % (page, ext))
+            entry[ext] = name
+        if not names:
+            # dots.ocr2 单图导出没有页号。只接受唯一同目录同名的 JSON/JPG，
+            # 排除 *_inference.json、*_nohf.md 和原始输入图。
+            members = zf.namelist()
+            available = set(members)
+            pairs = [n[:-5] for n in members if n.endswith(".json") and
+                     not n.endswith("_inference.json") and n[:-5] + ".jpg" in available]
+            if len(pairs) == 1:
+                prefix = pairs[0] + "."
+                entry = {ext: prefix + ext for ext in ("json", "jpg", "md")
+                         if prefix + ext in available}
+                if any(members.count(name) != 1 for name in entry.values()):
+                    raise RuntimeError("dots ZIP 存在重复的单图文件")
+                names[0] = entry
+        if not names or sorted(names) != list(range(len(names))):
+            raise RuntimeError("dots ZIP 缺少从 0 开始的连续页")
+        count = 0
+        for pi, entry in sorted(names.items()):
+            if not {"json", "jpg"}.issubset(entry):
+                raise RuntimeError("dots ZIP 第 %d 页缺少 JSON 或 JPG" % (pi + 1))
+            text = zf.read(entry["json"]).decode("utf-8-sig")
+            blocks, salvaged = _parse_page_json(text)
+            if salvaged and blocks:
+                log("   dots 第%d页 JSON 损坏，抢救 %d 块，内容可能不全" % (pi + 1, len(blocks)))
+            if not blocks and text.strip() not in ("[]", '"[]"'):
+                raise RuntimeError("dots 第%d页 JSON 格式不可用" % (pi + 1))
+            image = zf.read(entry["jpg"])
+            with Image.open(io.BytesIO(image)) as im:
+                width, height = im.size
+            normalized = []
+            for b in blocks:
+                if not isinstance(b, dict) or not b.get("bbox"):
+                    continue
+                x0, y0, x1, y1 = b["bbox"]
+                category = b.get("category", "Text")
+                normalized.append({
+                    "category": categories.get(category, category),
+                    "bbox": [round(x0/width, 4), round(y0/height, 4),
+                             round(x1/width, 4), round(y1/height, 4)],
+                    "text": flatten_content(b.get("text")),
+                })
+            count += len(normalized)
+            stem = pending / ("page_%d" % pi)
+            stem.with_suffix(".json").write_text(json.dumps(normalized, ensure_ascii=False), encoding="utf-8")
+            stem.with_suffix(".jpg").write_bytes(image)
+            if "md" in entry:
+                stem.with_suffix(".md").write_bytes(zf.read(entry["md"]))
+        if not count:
+            raise RuntimeError("dots ZIP 全部页面无有效块")
+        if cfg.get("keep_api_zip"):
+            (pending / "api_result.zip").write_bytes(raw)
+        dest.mkdir(exist_ok=True)
+        for p in sorted(pending.iterdir(), key=lambda p: p.name == "page_0.json"):
+            p.replace(dest / p.name)
     log("   dots API 完成: %d 页" % len(names))
     return out_dir
 

@@ -164,7 +164,7 @@ def channels_json():
                        "timeout": 1800, "enabled": False},
         "dots": {"src_w": None, "src_h": None, "x_off": 0, "y_off": 0},
         "paddle": {},
-        "dots_api": {"base": "https://dotsocr.xiaohongshu.com", "model": "dots.mocr",
+        "dots_api": {"base": "https://dotsocr.xiaohongshu.com", "model": "auto",
                      "prompt": "prompt_layout_all_en", "timeout": 1800, "enabled": False},
         "paddle_api": {"token": "", "model": "PaddleOCR-VL", "timeout": 900, "enabled": False},
         "desktop": {"exe": "", "landing": "", "port": 9223, "kill_existing": False},
@@ -195,7 +195,11 @@ def main():
     ]
     print("已生成 %d 个 demo 文件 -> %s" % (len(made), DEMO))
     for fp in made:
-        print("  %s" % os.path.relpath(fp, ROOT).replace(os.sep, "/"))
+        try:
+            shown = os.path.relpath(fp, ROOT)
+        except ValueError:
+            shown = os.path.abspath(fp)
+        print("  %s" % shown.replace(os.sep, "/"))
     print("跑一遍(无网络、无 token):")
     print("  python pipeline.py tests/fixtures/offline_ocr/demo/samples/demo_kr.pdf "
           "--mineru tests/fixtures/offline_ocr/demo/inbox/demo_kr__mineru "

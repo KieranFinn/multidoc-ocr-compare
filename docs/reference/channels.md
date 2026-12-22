@@ -22,9 +22,9 @@
                  "model_version": "vlm", "language": "korean", "is_ocr": false,
                  "enable_formula": true, "enable_table": true,
                  "run_timeout": 300, "queue_timeout": 7200},
-  "dots_api":   {"base": "https://dotsocr.xiaohongshu.com", "model": "dots.mocr",
+  "dots_api":   {"base": "https://dotsocr.xiaohongshu.com", "model": "auto",
                  "prompt": "prompt_layout_all_en", "enabled": true,
-                 "run_timeout": 300, "queue_timeout": 7200},
+                 "timeout": 1800},
   "paddle_api": {"token": "", "enabled": true, "base": "https://paddleocr.aistudio-app.com",
                  "model": "PaddleOCR-VL", "run_timeout": 300, "queue_timeout": 7200}
 }
@@ -33,7 +33,8 @@
 要点:
 
 - `enabled`: 各 `*_api` 段默认 `true`。置 `false` 会跳过该云端请求，显式输入、inbox 和已有缓存仍可使用。
-- `run_timeout` / `queue_timeout`: 单次推理与服务端排队各自的上限(秒)。`run_timeout` 只累计
+- dots 用 `timeout` 设置等待时限，单位为秒。`model` 选 `auto` 时读取实例公布的默认值。官方实例仅提供 `dots.ocr2` 时，旧配置 `dots.mocr` 会自动映射并记录日志，不会覆写配置。显式指定的其他模型若不受支持，客户端会在上传前报错。
+- MinerU 和 Paddle 用 `run_timeout` / `queue_timeout` 限制单次推理与服务端排队时间（秒）。`run_timeout` 只累计
   `running` 状态的时长, 排队久不会误杀。
 - `keep_api_zip`: 是否保留 dots 下载的 `api_result.zip`(默认 `false`)。
 - `src_w / src_h / x_off / y_off` 全为 `null` 或缺省时按 **identity** 处理(引擎导出的坐标已等于
@@ -54,7 +55,7 @@
 | 渠道 | 缓存目录 | 命中判据 | 上游要点 |
 | --- | --- | --- | --- |
 | mineru | `raw/mineru_api/` | 存在 `*_content_list_v2.json` | 官方 batch 签名上传; OSS 裸 PUT 必须零额外 header, 否则 `SignatureDoesNotMatch`; `waiting-file` 超 180s 直接失败 |
-| dots | `raw/dots_api/` | 存在 `page_0.json` | Gradio5 内部接口: `/config` → `/upload` → `fn1` 预热 → `fn0` 取 prompt → `fn6` 推理 → 下载 zip; SSE 必须逐行解析 |
+| dots | `raw/dots_api/` | 已知页数时检查每页 JSON，否则检查 `page_0.json` | 先核对 `/config` 中的接口名与参数，再按服务声明调用预览和推理，使用同一会话下载 ZIP |
 | paddle | `raw/paddle_api/` | 存在 `page_0.json` | 异步 jobs 轮询; 产物 page JSON 是归一化坐标 |
 
 也可以完全离线: 把引擎产物放进当前工作区的 `inbox/<文档名>__<渠道>/`(`__mineru`/`__dots`/`__paddle`),
@@ -62,8 +63,9 @@
 
 ## 上游已知怪癖(踩过, 记下来省时间)
 
-- **dots**: 提交参数里的组件 state 必须是对象, 不能是字符串; 下载的 zip 内页 JSON 可能是
-  双重编码(JSON 里再套 JSON 字符串), 极端情况整页被截断 —— 适配器会容错解析并正则抢救完整块。
+- **dots** 的新版预览入口为 `preview_with_prompt`，旧实例为 `load_file_for_preview`。客户端通过接口名查找服务公布的编号。非排队调用用 `/run/`，排队调用按事件编号读取 SSE。每篇论文独立使用会话，`state` 组件按对象传入。
+  PDF 结果按 `page_N` 配对 JSON 和 JPG，单图结果支持唯一一对同名 JSON 和 JPG。坐标按该页 JPG 尺寸归一化。双重编码的 JSON 会解两次，损坏时尽量抢救完整块。缺页、缺图或整包无有效块时不写入新缓存。
+  若工作台显示完成但缺 dots，请核对日志中的渠道来源以及 `merged.json` 的 `channels.dots.blocks`。其他渠道仍可独立完成。
 - **MinerU**: 上传 URL 是预签名的, `urllib` 自动补的 `Content-Type` 就会导致验签失败;
   导出的 `content_list_v2.json` 键名随版本变化(新版有 `page_header_content` 等), 拍平函数按
   `*_content` 后缀兜底。

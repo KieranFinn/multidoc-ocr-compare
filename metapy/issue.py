@@ -1453,7 +1453,7 @@ def _latin_biblio_overrides(res, source, lang):
             (r"(?i)\bVol\.?\s*(\d+)", 1, None),
             (r"(?i)\bVOLUME\s+(\d+)", 1, None),
             (r"(?i)\bv\.\s*(\d+)", 1, None),
-            (u"Т\\.\\s*(\\d+)|ТОМ\\s*(\\d+)", 1, 2),
+            (r"(?:Т\.|ТОМ)\s*(\d+)", 1, None),
             (r"(?i)\bAno\s+(\d+)", 1, None),
             (r"[;,]\s*(\d+)\s*\((\d+(?:[-/]\d+)?)\)", 1, 2),
         ]

@@ -107,7 +107,8 @@ def load_blocks(doc, out_root=None):
     blocks = []
     root = out_root or OUT
     for p in sorted(glob.glob(os.path.join(root, doc, "unified", "page_*.json"))):
-        j = json.load(io.open(p, encoding="utf-8"))
+        with io.open(p, encoding="utf-8") as fh:
+            j = json.load(fh)
         if j.get("in_ref"):
             continue
         W = j.get("w") or 0
@@ -279,7 +280,7 @@ def has_configured_channel(cfg):
                for channel in iter_channels(cfg))
 
 
-def _post(channel, prompt):
+def _post(channel, prompt, *, system_prompt=None):
     """单次渠道调用。仅 https 走 _ssl_ctx(本机证书库); http(如内网 MaaS)直接发。"""
     import urllib.request
     key = channel.get("api_key") or _env_key(channel.get("api_key_env"))
@@ -287,7 +288,7 @@ def _post(channel, prompt):
         raise RuntimeError("channel %s: 无 api_key" % channel.get("label"))
     body = json.dumps({"model": channel.get("model"),
                        "temperature": float(channel.get("temperature") or 0),
-                       "messages": [{"role": "system", "content": PROMPT_SYS},
+                       "messages": [{"role": "system", "content": PROMPT_SYS if system_prompt is None else system_prompt},
                                     {"role": "user", "content": prompt}]}).encode("utf-8")
     req = urllib.request.Request(channel["endpoint"], data=body, headers={
         "Content-Type": "application/json", "Authorization": "Bearer " + key})
@@ -342,20 +343,25 @@ def make_model(cfg, post=None):
 
 # ---------- 主流程 ----------
 
+def llm_slots():
+    """实体抽取和韩文字段复核共享同一组进程并发名额。"""
+    import crossproc
+    try:
+        n = max(1, int(os.environ.get("KCI_LLM_PARALLEL") or 2))
+    except ValueError:
+        n = 2
+    return crossproc.Slots("llm", n=n, ttl=3600, wait=3600)
+
+
 def run_doc(doc, model, cfg=None, echo=print, blocks=None, out_root=None):
     """对外入口 = 名额闸 + 实际抽取。
 
     并发 5 篇时同一 key 会同时开 5 路模型调用, 限流命中后单批只记一条 nomination 就继续,
     表现为"跑完了但少抽了"(静默失败)。名额默认 2(KCI_LLM_PARALLEL 可调)。
     """
-    import crossproc
-    try:
-        n = max(1, int(os.environ.get("KCI_LLM_PARALLEL") or 2))
-    except ValueError:
-        n = 2
-    with crossproc.Slots("llm", n=n, ttl=3600, wait=3600) as s:
+    with llm_slots() as s:
         if s.waited > 1:
-            echo(u"  ner_lite 排队 %.0fs(LLM 并发名额 %d 已满)" % (s.waited, n))
+            echo(u"  ner_lite 排队 %.0fs(LLM 并发名额 %d 已满)" % (s.waited, s.n))
         return _run_doc(doc, model, cfg=cfg, echo=echo, blocks=blocks,
                           out_root=out_root)
 
@@ -533,16 +539,17 @@ def write_outputs(doc, product, audit, dst=None):
     if not os.path.isdir(d):
         os.makedirs(d)
     fp = os.path.join(d, "ner_lite.json")
-    # 失败不覆盖(2026-11-12): 全部批次网络错误且零产出时, 保留上次有效产物——
-    # 重跑失败不许把已有实体抹空; 审计照常落(留痕), 并标记 kept_previous_product。
-    # 注意区分"真·零实体"(errors_network=0): 那是合法结果, 正常写空。
-    if audit["counts"]["errors_network"] > 0 and not product["records"] and os.path.exists(fp):
+    # 网络错误或回复不可解析时，不能把空结果当作新的“无实体”结论。
+    # 仍写本轮审计。服务正常且确实没有实体时，允许写入空列表。
+    counts = audit["counts"]
+    failed = counts["errors_network"] or counts.get("dropped_parse_fail")
+    if failed and not product["records"] and os.path.exists(fp):
         audit["kept_previous_product"] = True
     else:
-        io.open(fp, "w", encoding="utf-8").write(
-            json.dumps(product, ensure_ascii=False, indent=1))
-    io.open(os.path.join(d, "ner_lite_audit.json"), "w", encoding="utf-8").write(
-        json.dumps(audit, ensure_ascii=False, indent=1))
+        with io.open(fp, "w", encoding="utf-8") as fh:
+            json.dump(product, fh, ensure_ascii=False, indent=1)
+    with io.open(os.path.join(d, "ner_lite_audit.json"), "w", encoding="utf-8") as fh:
+        json.dump(audit, fh, ensure_ascii=False, indent=1)
     stale_html = os.path.join(d, "_audit.html")
     if os.path.isfile(stale_html):
         os.remove(stale_html)

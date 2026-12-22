@@ -15,6 +15,7 @@
 - [当前架构](core/ARCHITECTURE.md)
 - [核心冲突与裁决](core/CONFLICTS.md)
 - [工作台指南](guides/workbench.md)
+- [韩文二分类与字段复核](reference/fieldgate.md)
 
 ## 管理约定
 

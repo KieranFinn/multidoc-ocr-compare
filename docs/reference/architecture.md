@@ -96,10 +96,10 @@ MinerU 现在只从云端 API 产(1017x1008 空间), 但历史目录里存在桌
 
 ## 元数据层
 
-自动入库和桌面工作台都在归一化后运行 `m3 → layoutx_live`。跨页拼接回写 `unified/`。layoutx 使用 `merged/` 和 `unified/`，发布工作台元数据与审计，同时写入 `out/_layoutx/` 镜像。NER 原始结果保存在 `out/_ner/`，其全部 `records` 同步到正式 `metadata.json` 的 `entities` 数组。已有外部工作区仍可使用原来的平级目录。
+自动入库和桌面工作台在归一化后共用 `m3 → ner → layoutx_live → viewer` 顺序。跨页拼接回写 `unified/`。启用 NER 时，实体抽取先读取正文，将结果存入 `out/_ner/`。随后 `layoutx_live` 独立处理字段，在韩文分支运行二分类与疑点复核。发布工作台元数据、审计与 `out/_layoutx/` 镜像后，再将 NER 的全部 `records` 同步到正式 `metadata.json` 的 `entities` 数组。已有外部工作区仍可使用原来的平级目录。
 
 ```sh
-python stages.py <doc> m3,layoutx_live,ner,viewer
+python stages.py <doc> m3,ner,layoutx_live,viewer
 ```
 
 layoutx 复用 `metapy/` 的解析规则和校验。工作台首次发布前会把原有元数据和审计保存在文档的 `_legacy_metadata/` 下。

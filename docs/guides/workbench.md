@@ -10,12 +10,18 @@
 python -m pip install -r requirements.txt
 python gui.py
 python stages.py --ws main list
-python stages.py --ws main 13563525 m3,layoutx_live,viewer,index
+python stages.py --ws main 13563525 m3,layoutx_live,viewer
 ```
 
 桌面端也可以通过 [启动GUI.bat](../../启动GUI.bat) 打开。主库的浏览器工作台从桌面菜单启动，也可以运行 `python stages.py serve`。外部工作区使用桌面版 `python stages.py --ws <工作区路径> ui`。详见 [工作台操作约定](../reference/RULES.md) 和 [渠道配置](../reference/channels.md)。
 
 `out/` 是主项目的产物目录。文档目录保存 OCR 缓存、版面输入和正式元数据，`out/_layoutx/` 保存 layoutx 镜像，`out/_ner/` 保存实体产物。首次发布前的元数据随文档保存在 `_legacy_metadata/` 下。
+
+## 韩文字段复核
+
+在桌面端选「只选后链(实体→元数据)」，或同时勾选「实体抽取」和「layoutx 元数据」。系统先从正文抽取实体，再独立提取韩文字段并做二分类。最多将 3 个疑点和相应页面的整页 OCR 合为一次复核请求，沿用 NER 的模型配置。实体结果不参与判分。实体抽取失败时，系统报告故障并继续字段复核。发布后，`metadata.json` 的 `entities` 保存可用实体，`metadata_audit.json` 的 `fieldgate` 记录字段结果和证据。
+
+快速重跑或单选元数据只使用本地判分，重跑可能覆盖此前在线纠正的读数。单选实体抽取只更新实体。网页上传按自动 NER 配置决定是否复核。详见[运行方式、证据与恢复](../reference/fieldgate.md)。
 
 ## ODPS 对比
 

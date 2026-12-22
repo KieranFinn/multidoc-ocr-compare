@@ -10,10 +10,12 @@ This project runs OCR extraction, document inspection, and field comparisons aga
 python -m pip install -r requirements.txt
 python gui.py
 python stages.py --ws main list
-python stages.py --ws main 13563525 m3,layoutx_live,viewer,index
+python stages.py --ws main 13563525 m3,layoutx_live,viewer
 ```
 
 Open the main workspace's browser workbench from the desktop menu or run `python stages.py serve`. For an external workspace, use `python stages.py --ws <workspace-path> ui`. See the [workbench instructions](../reference/RULES.md) and [channel configuration](../reference/channels.md).
+
+For Korean articles, select both `ner` and `layoutx_live`. The workbench extracts entities first, then independently extracts and scores the metadata fields. Entity output is excluded from the classifier and the review prompt. Up to three flagged fields share one review request with full-page OCR from the relevant pages. Review uses the same model configuration as NER. If entity extraction fails, the workbench reports the failure and continues field review. After publishing metadata, it synchronizes saved entities and refreshes the viewer. A metadata-only run scores locally and can replace previous online corrections with the newly extracted values. An entity-only run updates entities. See the [field review guide](../reference/fieldgate.md) for switches, evidence and recovery.
 
 `out/` contains document caches, layout inputs, and active metadata. The layoutx mirror lives in `out/_layoutx/` and entity results in `out/_ner/`. The first publication saves previous metadata with the document under `_legacy_metadata/`.
 

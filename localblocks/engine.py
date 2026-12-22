@@ -80,14 +80,21 @@ def isolated_workbench():
 
 
 def _read(
-    meta, audit, pdf_path, ocr_page, *, raw_summaries, disabled, prior_readers, disabled_readers, page_count
+    meta, audit, pdf_path, ocr_page, *, raw_summaries, disabled, prior_readers, disabled_readers, page_count,
+    on_evidence=None,
 ):
     """Run the accepted and experimental readers on a single, fresh workbench record."""
     from layoutx.source_boundaries import read_pdf
 
     path = Path(pdf_path)
     with path.open("rb") as fp:
-        src = hashlib.file_digest(fp, "sha256").hexdigest()
+        if hasattr(hashlib, "file_digest"):
+            src = hashlib.file_digest(fp, "sha256").hexdigest()
+        else:  # Python 3.10
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: fp.read(262144), b""):
+                digest.update(chunk)
+            src = digest.hexdigest()
     with fitz.open(path) as pdf:
         if page_count is not None and len(pdf) != page_count:
             raise ValueError("OCR/PDF page count mismatch")
@@ -108,6 +115,8 @@ def _read(
             incumbent = existing(meta, pdf, src, ocr_page, pages, disabled=disabled_readers)
     choice = decide(doc, meta, disabled=set(disabled).intersection(SWITCHES), incumbent=incumbent)
     proposed = apply(meta, choice, source=src, readings=reading_identity(doc))
+    if on_evidence is not None:
+        on_evidence(proposed, choice, meta, audit, doc, ocr_page)
     return proposed, choice, meta
 
 
@@ -117,7 +126,8 @@ FEATURES=(*SWITCHES,serials.CHANNEL,bibliography.FEATURE,bibliography.MARKED,bib
 
 
 def extract_one(
-    root, key, *, disabled=(), prior_readers=True, disabled_readers=(), include_input=False, workspace=False
+    root, key, *, disabled=(), prior_readers=True, disabled_readers=(), include_input=False, workspace=False,
+    on_evidence=None,
 ):
     """Read one isolated original once through the extraction pipeline. No persisted output."""
     from .workbench import initial
@@ -152,6 +162,7 @@ def extract_one(
                 prior_readers=prior_readers,
                 disabled_readers=disabled_readers,
                 page_count=count,
+                on_evidence=on_evidence,
             )
             if include_input:
                 # Audit evidence may use integer page keys. Expose the same JSON

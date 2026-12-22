@@ -562,6 +562,8 @@ class Runner(object):
                     detail = detail.removeprefix("merged: ").replace(" / ", " · ")
                 self.log("[%s] %s · %s" % (_MILESTONE_LABELS[stage], doc, detail))
                 milestones.add(stage)
+            elif line == "[阶段] ner 实体抽取 …":
+                self.log("[实体] %s · 开始抽取" % doc)
             elif line == "[阶段] %s layoutx 元数据 …" % stages.ACTIVE_METADATA_ID:
                 self.log("[元数据] %s · 开始抽取" % doc)
 
@@ -608,12 +610,12 @@ class Runner(object):
             else:
                 count = "（%d/%d 路）" % (len(sources), len(CH)) if sources is not None else ""
                 parts.append("OCR %ds%s" % (ocr_s, count))
+        if "ner" in stage_results and not stage_results["ner"].get("skipped"):
+            parts.append("实体 LLM %ds" % llm_s)
         if stages.ACTIVE_METADATA_ID in stage_elapsed and stage_results[stages.ACTIVE_METADATA_ID].get("ok"):
             parts.append("元数据 %ds" % stage_elapsed[stages.ACTIVE_METADATA_ID])
         if odps_synced:
             parts.append("ODPS 报告与弹窗已同步")
-        if "ner" in stage_results and not stage_results["ner"].get("skipped"):
-            parts.append("LLM %ds" % llm_s)
         if stage_results.get("viewer", {}).get("ok") or (stage_results.get(stages.ACTIVE_METADATA_ID, {})
                 .get("log_details", {}).get("viewer_refreshed")):
             parts.append("对照查看器已更新")
@@ -675,7 +677,7 @@ API_CONFIG_SCHEMA = [
         ("base", "API 地址", "text"), ("timeout", "超时（秒）", "int"),
     ]),
     ("dots_api", "dots.ocr 云端 API", [
-        ("base", "实例地址", "text"), ("model", "模型", ("dots.mocr", "dots.mocr-svg")),
+        ("base", "实例地址", "text"), ("model", "模型", ("auto", "dots.ocr2", "dots.mocr", "dots.mocr-svg")),
         ("prompt", "Prompt 键", "text"), ("timeout", "超时（秒）", "int"),
     ]),
 ]
@@ -776,7 +778,7 @@ class App(tk.Tk):
         self.after(50, self.refresh_deferred)
         self._log("就绪: 拖 PDF 到 uploads; Ctrl/Shift 多选可批量(默认 %d 篇并发, 顶栏可调)。"
                   "「一键重跑」= 执行勾选的阶段(主区) / 右端箭头选阶段; "
-                  "「快速重跑(收敛链)」不取数/不跑NER。质检列只查必抽项齐全, 缺项报红。" % self.runner.parallel)
+                  "合跑时先抽取实体，再对韩文字段二分类，疑点交给同一模型复核。「快速重跑(收敛链)」仅本地判分，不取数、不调大模型。质检列只查必抽项齐全，缺项报红。" % self.runner.parallel)
 
     def _runner_for(self, workspace):
         key = workspace.root
@@ -1054,7 +1056,6 @@ class App(tk.Tk):
         avail = stages.availability(probe, self.workspace.out) if probe else {}
 
         pre = tk.Menu(m, tearoff=0)
-        metadata = list(stages.META_IDS)
         for name, ids in stages.PRESETS:
             pre.add_command(label=name, command=lambda i=list(ids), n=name: self._run_stages(i, n))
         m.add_cascade(label="预设", menu=pre)
@@ -1082,8 +1083,8 @@ class App(tk.Tk):
         m.add_separator()
         m.add_command(label="全选", command=lambda: self._set_all_stages(True))
         m.add_command(label="全不选", command=lambda: self._set_all_stages(False))
-        m.add_command(label="只选后链(元数据+实体)",
-                      command=lambda: self._set_stages(metadata + ["ner"]))
+        m.add_command(label="只选后链(实体→元数据)",
+                      command=lambda: self._set_stages(stages.POST_IDS))
 
     def _set_all_stages(self, on):
         selected = stages.ORDER if on else ()

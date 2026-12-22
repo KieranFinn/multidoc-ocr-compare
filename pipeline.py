@@ -100,7 +100,7 @@ def ensure_cfg():
 
 
 def _load_fresh_unified(udir, t0):
-    """只加载本轮 fresh unified；旧产物保留在磁盘，但不用于本次查看器。"""
+    """只加载本轮归一化页。不得把旧页用于实体、字段复核或查看器。"""
     if not os.path.isdir(udir):
         return None, False
     summary = os.path.join(udir, "_unified_summary.json")
@@ -113,7 +113,7 @@ def _load_fresh_unified(udir, t0):
         if m:
             with io.open(os.path.join(udir, f), encoding="utf-8") as fh:
                 upages[int(m.group(1))] = json.load(fh).get("unified", [])
-    return upages, True
+    return (upages, True) if upages else (None, False)
 
 
 def _channel_cache_ready(cached, ch, n_pages=None):
@@ -283,6 +283,34 @@ def main(argv=None):
         CFG, _io.CFG, _io.EXPLICIT_CFG = saved
 
 
+def _post_log(line):
+    """把工作台的阶段日志同步给网页。跨页拼接完成时字段尚未开始处理。"""
+    if line.startswith("[阶段] "):
+        _, stage, detail = line.split(" ", 2)
+        label = {"m3": "跨页拼接", "ner": "ner_lite", "layoutx_live": "元数据 layoutx_live",
+                 "viewer": "终版对照查看器"}.get(stage, stage)
+        if detail.endswith(" …"):
+            detail = "开始"
+        log("⑥ %s %s" % (label, detail))
+    elif line.startswith("字段复核 "):
+        log("⑥ " + line)
+    else:
+        log("  ner_lite| %s" % line)
+
+
+def _postprocess(doc, pdf, out_root, llm_cfg):
+    """自动入口与桌面端共用阶段注册表。仅在本轮归一化成功后调用。"""
+    import ner_lite
+    import stages
+    enabled = (llm_cfg.get("ner_lite_auto", True) and not os.environ.get("KCI_SKIP_NER")
+               and ner_lite.has_configured_channel(llm_cfg))
+    if not enabled:
+        log("⑥ ner_lite 跳过(未启用或没有可用的模型配置和凭证)")
+    ids = stages.POST_IDS if enabled else stages.META_IDS
+    return stages.run(doc, (*ids, "viewer"), pdf=pdf, out_root=out_root, log=_post_log,
+                      review_llm=llm_cfg if enabled else None)
+
+
 def _run(a):
     doc = doc_of(a.pdf)     # "xxx (1).pdf" -> "xxx"; 归一化复制后缀, 防 inbox 匹配失败
     out = a.out or os.path.join(ROOT, "out", doc)
@@ -367,14 +395,19 @@ def _run(a):
             except Exception as e:
                 log("④ 合并产物失败(不阻断查看器): %s" % e)
         # 归一化层必须本轮重算；失败/--no-unify 时保留旧数据，但不把旧数据用于本次查看器。
-        if not a.no_unify:
+        upages = None
+        if merged_this_run and not a.no_unify:
             try:
                 import unify
                 ustat = unify.unify_doc(doc, os.path.dirname(os.path.abspath(out)))
                 log("④ 归一化层: %s" % (ustat if isinstance(ustat, str) else json.dumps(ustat, ensure_ascii=False)[:400]))
+                if ustat:
+                    upages, unified_driven = _load_fresh_unified(udir, t0)
+                    if unified_driven and set(upages) != set(range(len(sizes))):
+                        upages, unified_driven = None, False
+                        log("④ 归一化层页数不匹配，跳过实体和字段抽取")
             except Exception as e:
                 log("④ 归一化层失败(👁 退回临时聚组): %s" % e)
-        upages, unified_driven = (None, False) if a.no_unify else _load_fresh_unified(udir, t0)
         # ④ 中间查看器也带 metadata: 本轮 ⑥ 尚未跑, 挂盘上上一轮的总览——重跑中途刷新页面不再"总览消失"
         meta4 = None
         mfp4 = os.path.join(out, "metadata.json")
@@ -393,72 +426,41 @@ def _run(a):
     elif os.path.exists(cmp_fp):
         os.remove(cmp_fp)  # 本轮全失败则清掉旧对照, 防残留
 
-    # ⑥ 后链(2026-11-11 接线): 元数据阶段链 → ner_lite → 终版对照查看器(带元数据带+实体面板)。
-    # 放一篇新 PDF 即全自动产出全部产物; webapp 拖入走同一 main, 一处接线两端生效。
-    # 各步失败只记日志不阻断；NER 使用本轮配置的模型和凭证。
-    _out_root = os.path.dirname(os.path.abspath(out))
-    import stages as _stages
-    _chain_fails = []
+    # ⑥ m3 → 可选 NER → 字段抽取、二分类与复核 → 实体同步 → 查看器。
+    out_root = os.path.dirname(os.path.abspath(out))
+    failures = []
+    published = viewed = False
     if unified_driven:
-        processed = _stages.run(doc, _stages.META_IDS,
-                                pdf=a.pdf, out_root=_out_root, log=lambda _s: None)
-        for name, result in processed["results"].items():
-            if result["skipped"]:
-                continue
-            if result["ok"]:
-                log(u"⑥ 元数据 %s 完成" % name)
-            else:
-                _chain_fails.append(name)
-                log(u"⑥ 元数据 %s 失败(不阻断): %s" % (name, result["msg"]))
-        if not processed["ok"] and not _chain_fails:
-            _chain_fails.append(_stages.ACTIVE_METADATA_ID)
+        import stages
+        processed = _postprocess(doc, a.pdf, out_root, CFG.get("llm") or {})
+        results = processed["results"]
+        failures = [name for name, result in results.items() if not result["ok"] and not result["skipped"]]
+        published = results.get(stages.ACTIVE_METADATA_ID, {}).get("ok", False)
+        viewed = "viewer" in results and not results["viewer"]["skipped"]
+        if not published:
+            log("⑥ 元数据失败: %s" % processed.get("error", "未发布本轮元数据"))
     elif not a.no_unify:
-        _chain_fails.append("unify")
-        log(u"⑥ 元数据失败: 本轮没有生成可用的归一化层")
-    import ner_lite as _nl
-    _llm_cfg = CFG.get("llm") or {}
-    if (_llm_cfg.get("ner_lite_auto", True) and not os.environ.get("KCI_SKIP_NER")
-            and _nl.has_configured_channel(_llm_cfg)):
+        failures.append("unify")
+        log("⑥ 元数据失败: 本轮没有生成可用的归一化层")
+    # 仅对照模式，或元数据上游失败时，仍提供本轮合并结果。正常流程只重建一次。
+    if merged_this_run and not viewed:
         try:
-            _model = _nl.make_model(_llm_cfg)
-            _product, _audit = _nl.run_doc(doc, _model,
-                    echo=lambda s: log(u"  ner_lite| %s" % s), out_root=_out_root)
-            from workspaces import entity_output
-            _nl.write_outputs(doc, _product, _audit, dst=entity_output(_out_root))
-            import final_output
-            final_output.sync_metadata(doc, _out_root)
-            log(u"⑥ ner_lite: 提名 %d 准入 %d 记录 %d" % (
-                _audit["counts"]["nominations"], _audit["counts"]["admitted"],
-                _audit["counts"]["records"]))
+            from metapy.llmrep import rebuild_viewer
+            rebuild_viewer(doc, out_root, use_unified=unified_driven)
+            log("⑥ 终版对照查看器已重建")
         except Exception as e:
-            _chain_fails.append(u"ner")
-            log(u"⑥ ner_lite 失败(不阻断): %s" % str(e)[:150])
-    else:
-        log(u"⑥ ner_lite 跳过(未启用或没有可用的模型配置和凭证)")
-    try:
-        from metapy.llmrep import rebuild_viewer
-        if merged_this_run:
-            rebuild_viewer(doc, _out_root, use_unified=unified_driven)
-            log(u"⑥ 终版对照查看器已重建(元数据带+实体面板)")
-    except Exception as e:
-        _chain_fails.append(u"viewer")
-        log(u"⑥ 终版查看器重建失败(不阻断): %s" % str(e)[:120])
-    if _chain_fails:
-        # 阶段失败汇总落盘(2026-11-17): 失败列表进 metadata, webapp 判 done 时读取——
-        # 有阶段失败不得标 done(此前异常只记日志, index 照写, 旧绿值伪装成功)。
-        try:
-            _mfp = os.path.join(_out_root, doc, "metadata.json")
-            if os.path.exists(_mfp):
-                with io.open(_mfp, encoding="utf-8") as fh:
-                    _m = json.load(fh)
-            else:
-                _m = {}
-            _m["chain_failures"] = _chain_fails
-            with io.open(_mfp, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(_m, ensure_ascii=False, indent=1))
-            log(u"⑥ 阶段失败汇总(本条不得标 done): %s" % u",".join(_chain_fails))
-        except Exception:
-            pass
+            failures.append("viewer")
+            log("⑥ 终版查看器重建失败(不阻断): %s" % str(e)[:120])
+    if failures:
+        # 只标注本轮成功发布的元数据。失败或跳过时不得把旧版改成新时间戳。
+        if published:
+            mfp = os.path.join(out, "metadata.json")
+            with io.open(mfp, encoding="utf-8") as fh:
+                meta = json.load(fh)
+            from layoutx.extended import _replace_bytes
+            meta["chain_failures"] = failures
+            _replace_bytes(mfp, json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8"))
+        log("⑥ 阶段失败汇总(本条不得标 done): %s" % ",".join(failures))
 
     stale_index = os.path.join(out, "index.html")
     if os.path.isfile(stale_index):
