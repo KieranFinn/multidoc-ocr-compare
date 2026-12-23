@@ -105,13 +105,18 @@ def install_panel(root):
         replace_bytes(panel, asset)
 
 
+def comparison_bytes(data):
+    """Serialize a viewer panel for either staging or live publication."""
+    encoded = json.dumps(data, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+    return b"globalThis.kciOdpsComparison = " + encoded + b";\n"
+
+
 def publish_document(root, doc, data):
     folder = root / doc
     if folder.resolve().parent != root.resolve():
         raise ValueError(f"文档目录在工作区之外：{folder}")
-    encoded = json.dumps(data, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     sidecar = folder / DATA_FILE
-    content = b"globalThis.kciOdpsComparison = " + encoded + b";\n"
+    content = comparison_bytes(data)
     if not sidecar.is_file() or sidecar.read_bytes() != content:
         replace_bytes(sidecar, content)
     viewer = folder / VIEWER_FILE

@@ -304,6 +304,7 @@ class EvidenceTest(unittest.TestCase):
         with (
             patch.object(ner_lite, "has_configured_channel", return_value=True),
             patch.object(ner_lite, "call_llm", side_effect=fake),
+            patch.object(ner_lite, "llm_slots"),
             patch.object(ner_lite, "_post", return_value="{}") as call,
         ):
             for packed in (True, False):

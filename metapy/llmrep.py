@@ -26,7 +26,7 @@ def _json_objs(txt):
     return objs
 
 
-def rebuild_viewer(doc, out_root, *, use_unified=True):
+def rebuild_viewer(doc, out_root, *, use_unified=True, snapshot=None, destination=None):
     """按磁盘现有 merged+unified 重建 1:3 对照查看器(不重跑 unify/adapt, M3 标记保留)。
     src_dirs 口径同 pipeline.main: out 内 API 源=raw 下渠道 _api 目录名, out 外归档源=raw 下渠道目录。"""
     doc_dir = os.path.join(out_root, doc)
@@ -62,16 +62,27 @@ def rebuild_viewer(doc, out_root, *, use_unified=True):
         if ch not in src_dirs:
             api = os.path.join(doc_dir, "raw", "%s_api" % ch)
             src_dirs[ch] = os.path.basename(api) if os.path.isdir(api) else ch
-    meta = None
-    mfp = os.path.join(doc_dir, "metadata.json")
-    if os.path.exists(mfp):
-        try:
-            meta = json.load(io.open(mfp, encoding="utf-8"))
-        except Exception:
-            meta = None
-    audit = load_audit(doc_dir)   # §38 双读: 面板 tooltip(basis/review_comment)与编号徽标(L1)取自 sidecar
     fp = os.path.join(doc_dir, "viewer_compare.html")
+    if snapshot is not None:
+        meta, audit = snapshot
+        if destination is None or os.path.normcase(os.path.realpath(destination)) == os.path.normcase(os.path.realpath(fp)):
+            raise ValueError("预发布题录必须写到独立的查看器文件")
+        if meta.get("doc") != doc or not meta.get("publish_id") or meta["publish_id"] != audit.get("publish_id"):
+            raise ValueError("题录与审计的发布批次不一致")
+    else:
+        meta = None
+        mfp = os.path.join(doc_dir, "metadata.json")
+        if os.path.exists(mfp):
+            try:
+                with io.open(mfp, encoding="utf-8") as fh:
+                    meta = json.load(fh)
+            except (ValueError, OSError):
+                meta = None
+        audit = load_audit(doc_dir)
+    options = {} if destination is None else {"destination": destination}
     nc = pipeline.build_compare_viewer(fp, "%s ｜ 1:3 渠道对照" % doc, sizes, per_ch,
                                        src_dirs, unified_pages=upages or None,
-                                       unified_driven=bool(upages), meta=meta, audit=audit)
+                                       unified_driven=bool(upages), meta=meta, audit=audit, **options)
+    if destination is not None:
+        return nc
     print("查看器重建 -> %s (%d 块, unified驱动=%s)" % (fp, nc, bool(upages)))

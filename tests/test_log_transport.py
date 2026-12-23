@@ -8,7 +8,7 @@ from pathlib import Path
 import stages
 
 
-def flood_logs(doc, ids, *, pdf, out_root, log):
+def flood_logs(doc, ids, *, pdf, out_root, log, field_review=None):
     if doc == "crash":
         os._exit(7)
     for line in range(6000):

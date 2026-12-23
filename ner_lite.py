@@ -280,23 +280,44 @@ def has_configured_channel(cfg):
                for channel in iter_channels(cfg))
 
 
-def _post(channel, prompt, *, system_prompt=None):
+def _post(channel, prompt, *, system_prompt=None, usage=None, timeout=180, direct=False):
     """单次渠道调用。仅 https 走 _ssl_ctx(本机证书库); http(如内网 MaaS)直接发。"""
     import urllib.request
     key = channel.get("api_key") or _env_key(channel.get("api_key_env"))
     if not key:
         raise RuntimeError("channel %s: 无 api_key" % channel.get("label"))
-    body = json.dumps({"model": channel.get("model"),
-                       "temperature": float(channel.get("temperature") or 0),
-                       "messages": [{"role": "system", "content": PROMPT_SYS if system_prompt is None else system_prompt},
-                                    {"role": "user", "content": prompt}]}).encode("utf-8")
+    payload = {"model": channel.get("model"),
+               "temperature": float(channel.get("temperature") or 0),
+               "messages": [{"role": "system", "content": PROMPT_SYS if system_prompt is None else system_prompt},
+                            {"role": "user", "content": prompt}]}
+    if direct and str(payload["model"]).lower().startswith("deepseek"):
+        payload["thinking"] = {"type": "disabled"}
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(channel["endpoint"], data=body, headers={
         "Content-Type": "application/json", "Authorization": "Bearer " + key})
-    kw = {"timeout": 180}
+    kw = {"timeout": timeout}
     if str(channel.get("endpoint") or "").startswith("https"):
         kw["context"] = _ssl_ctx()
+    from workbench_jobs import current
+    session = current.get()
+    if session:
+        return session.request(str(channel.get("label") or "LLM"), str(channel.get("model") or ""),
+                               lambda counters: _read_response(req, kw, counters), usage=usage)
+    return _read_response(req, kw, usage)
+
+
+def _read_response(req, kw, usage):
+    import urllib.request
     with urllib.request.urlopen(req, **kw) as resp:
         out = json.loads(resp.read().decode("utf-8"))
+    # Record only provider-reported counters. Never retain credentials or a raw
+    # provider envelope in the workbench or its batch jobs.
+    if usage is not None and isinstance(out.get("usage"), dict):
+        counters = out["usage"]
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens",
+                    "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
+            if type(counters.get(key)) is int and counters[key] >= 0:
+                usage[key] = counters[key]
     return out["choices"][0]["message"]["content"]
 
 

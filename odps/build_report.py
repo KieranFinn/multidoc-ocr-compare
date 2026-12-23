@@ -184,11 +184,25 @@ def latin_person_name(value):
     return 2 <= len(parts) <= 4 and all(PERSON_NAME_TOKEN.fullmatch(part) for part in parts)
 
 
+def _compact_roman(name, roman):
+    """Keep a printed compact personal name only when it fits the paired Korean name."""
+    if not re.fullmatch("[가-힣]{2,5}", name) or not re.fullmatch(r"[A-Za-z][A-Za-z·ㆍ⋅ -]{3,35}", roman):
+        return False
+    if not (re.search("[·ㆍ⋅-]", roman) or re.search("[a-z][A-Z]", roman)):
+        return False
+    # Splitting is used only to check the existing romanization. The report
+    # displays the stored spelling and sends no comparison text to extraction.
+    from localblocks.identity import relation
+
+    expanded = re.sub(r"(?<=[a-z])(?=[A-Z])|[·ㆍ⋅-]", " ", roman)
+    return latin_person_name(expanded) and relation(name, expanded) >= 2
+
+
 def english_author_name(author):
     roman = display(author.get("roman"))
-    if roman and latin_person_name(roman):
-        return roman
     name = display(author.get("name"))
+    if roman and (latin_person_name(roman) or _compact_roman(name, roman)):
+        return roman
     if name and latin_person_name(name):
         return name
     return ""

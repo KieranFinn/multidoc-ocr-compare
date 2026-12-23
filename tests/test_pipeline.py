@@ -148,16 +148,13 @@ class RunLogTest(unittest.TestCase):
 
     def test_refresh_only_logs_new_document_count(self):
         import gui
-        ws = mock.Mock(root="work")
-        app = mock.Mock(_scan_gen=1, _qc_generation=0, _fill_gen=0, _logged_scan_counts={})
-        app._scan_queue = gui.queue.Queue()
-        app._visible_docs.return_value = []
-        for docs in ({"one": {}}, {"one": {}}, {"one": {}, "two": {}}):
-            app._scan_queue.put((1, ws, docs, {}, None))
+        app = mock.Mock(_scan_gen=1, _qc_generation=0, _logged_scan_counts={}, _during_scan=set(), _qc_results={})
+        app.workspace.root = "work"
         with mock.patch.dict(os.environ, {"KCI_VERBOSE_LOG": "0"}):
-            gui.App._drain_scan(app)
-        self.assertEqual([mock.call("[载入] 已扫描 1 篇, 表格分批填充中"),
-                          mock.call("[载入] 已扫描 2 篇, 表格分批填充中")], app._log.call_args_list)
+            for docs in ({"one": {}}, {"one": {}}, {"one": {}, "two": {}}):
+                gui.App._accept_scan(app, 1, (docs, {}), None)
+        self.assertEqual([mock.call("[载入] 已扫描 1 篇"),
+                          mock.call("[载入] 已扫描 2 篇")], app._log.call_args_list)
 
 
 class NerFoldMapTest(unittest.TestCase):
@@ -831,46 +828,31 @@ class StageRunTest(unittest.TestCase):
         viewer.assert_not_called()
 
     def test_workbench_builds_document_table_and_log_on_startup(self):
-        try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
+        import gui
 
         doc = {"pdf": str(self.pdf), "state": "未跑", "done_at": None, "miss": [],
                "ch": {ch: False for ch in gui.CH}}
-        import tkinter
+        app = gui.App(workspace=workspaces.get_workspace(gui.ROOT), autoload=False)
+        app.setAttribute(gui.Qt.WA_DontShowOnScreen)
         try:
-            app = gui.App()
-        except tkinter.TclError as exc:
-            # 无头环境(如 CI 未加 xvfb): tkinter 可导入但建不了窗口, 跳过而非判失败
-            self.skipTest("no display for Tk: %s" % exc)
-        try:
-            app.withdraw()
             with mock.patch.object(gui, "scan_docs", return_value={"paper": doc}), \
                     mock.patch.object(gui, "load_history", return_value={}), \
                     mock.patch.object(gui, "webapp_alive", return_value=False):
                 app.refresh()
-            self.assertEqual(app.tree.get_children(), ("paper",))
-            self.assertTrue(app.logtxt.winfo_exists())
-            self.assertTrue(app.btn_rerun.winfo_exists())
+            self.assertEqual(app.model.rows, ("paper",))
+            self.assertTrue(app.logtxt.isReadOnly())
+            self.assertIs(app.btn_rerun.menu(), app.stage_menu)
         finally:
-            app.destroy()
+            app.close()
 
     def test_refresh_defers_quality_checks_and_prioritizes_first_page(self):
-        try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
-        import tkinter
-        try:
-            app = gui.App()
-        except tkinter.TclError as exc:
-            self.skipTest("no display for Tk: %s" % exc)
+        import gui
+        app = gui.App(workspace=workspaces.get_workspace(gui.ROOT), autoload=False)
+        app.setAttribute(gui.Qt.WA_DontShowOnScreen)
         docs = {"doc%03d" % i: {"pdf": "doc.pdf", "state": "未完成", "done_at": None,
                                 "miss": [], "ch": {ch: True for ch in gui.CH}}
                 for i in range(40)}
         try:
-            app.withdraw()
             with mock.patch.object(gui, "scan_docs", return_value=docs), \
                     mock.patch.object(gui, "load_history", return_value={}), \
                     mock.patch.object(gui, "webapp_alive", return_value=False), \
@@ -879,22 +861,16 @@ class StageRunTest(unittest.TestCase):
                 app.refresh()
             quality.assert_not_called()
             loader.assert_called_once()
-            self.assertEqual(len(app.tree.get_children()), 40)
-            self.assertEqual(app.tree.item("doc000", "values")[1], "质检中")
+            self.assertEqual(len(app.model.rows), 40)
+            self.assertEqual(app.model.value("doc000", "qc"), "质检中")
             self.assertEqual(app._qc_pending[:30], ["doc%03d" % i for i in range(30)])
         finally:
-            app.destroy()
+            app.close()
 
     def test_retry_missing_uses_all_documents_not_only_selection(self):
-        try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
-        import tkinter
-        try:
-            app = gui.App()
-        except tkinter.TclError as exc:
-            self.skipTest("no display for Tk: %s" % exc)
+        import gui
+        app = gui.App(workspace=workspaces.get_workspace(gui.ROOT), autoload=False)
+        app.setAttribute(gui.Qt.WA_DontShowOnScreen)
         app.docs = {
             "doc1": {"pdf": "doc1.pdf", "miss": ["dots"]},
             "doc2": {"pdf": "doc2.pdf", "miss": []},
@@ -902,36 +878,29 @@ class StageRunTest(unittest.TestCase):
             "doc4": {"pdf": "doc4.pdf", "miss": ["mineru"]},
         }
         try:
-            app.withdraw()
             with mock.patch.object(app.runner, "submit", return_value=True) as submit, \
-                    mock.patch.object(gui.messagebox, "askokcancel", return_value=True) as confirm:
+                    mock.patch.object(gui, "confirm", return_value=True) as confirm:
                 app._retry_missing()
             self.assertEqual([c.args[0] for c in submit.call_args_list], ["doc1", "doc4"])
             self.assertTrue(all("ner" not in c.args[2] for c in submit.call_args_list))
-            self.assertIn("dots", confirm.call_args.args[1])
-            self.assertIn("MinerU", confirm.call_args.args[1])
-            self.assertIn("不执行 NER", confirm.call_args.args[1])
+            self.assertIn("dots", confirm.call_args.args[2])
+            self.assertIn("MinerU", confirm.call_args.args[2])
+            self.assertIn("不执行 NER", confirm.call_args.args[2])
+            app._recount()
             app._sync_buttons()
-            self.assertEqual(str(app.btn_retry.cget("state")), "normal")
-            self.assertEqual(app.btn_retry.cget("text"), "重试全部缺失渠道（2篇）")
+            self.assertTrue(app.btn_retry.isEnabled())
+            self.assertEqual(app.btn_retry.text().strip(), "一键重试缺失渠道（2 篇）")
         finally:
-            app.destroy()
+            app.close()
 
     def test_search_filter_selection_and_conflict_banner(self):
-        try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
-        import tkinter
-        try:
-            app = gui.App()
-        except tkinter.TclError as exc:
-            self.skipTest("no display for Tk: %s" % exc)
+        import gui
+        app = gui.App(workspace=workspaces.get_workspace(gui.ROOT), autoload=False)
+        app.setAttribute(gui.Qt.WA_DontShowOnScreen)
         states = {"doc1": "完成", "doc2": "未完成", "doc3": "未跑", "doc4": "完成", "doc5": "完成"}
         docs = {d: {"pdf": d + ".pdf", "state": state, "done_at": None, "miss": [],
                     "ch": {ch: True for ch in gui.CH}} for d, state in states.items()}
         try:
-            app.withdraw()
             app.runner.running["doc5"] = ("测试", time.time())
             with mock.patch.object(gui, "scan_docs", return_value=docs), \
                     mock.patch.object(gui, "load_history", return_value={}), \
@@ -939,87 +908,87 @@ class StageRunTest(unittest.TestCase):
                     mock.patch.object(app, "_start_qc_loader"):
                 app.refresh()
             app._qc_results["doc4"] = {"label": "✘ 作者", "level": "bad", "issues": ["作者"]}
-            app.filter_var.set("运行中")
+            app.filter_box.setCurrentIndex(app.filter_box.findData("运行中"))
             app._apply_view()
-            self.assertEqual(app.tree.get_children(), ("doc5",))
-            app.filter_var.set("异常")
+            self.assertEqual(app.model.rows, ("doc5",))
+            app.filter_box.setCurrentIndex(app.filter_box.findData("异常"))
             app._apply_view()
-            self.assertEqual(set(app.tree.get_children()), {"doc2", "doc4"})
-            app.search_var.set("doc3")
+            self.assertEqual(set(app.model.rows), {"doc2", "doc4"})
+            app.search.setText("doc3")
             app._apply_view()
-            self.assertEqual(app.tree.get_children(), ())
-            app.filter_var.set("全部")
+            self.assertEqual(app.model.rows, ())
+            app.filter_box.setCurrentIndex(app.filter_box.findData("全部"))
             app._apply_view()
-            self.assertEqual(app.tree.get_children(), ("doc3",))
-            self.assertEqual(app.count_lbl.cget("text"), "文档 1 / 5 篇")
-            app.search_var.set("")
+            self.assertEqual(app.model.rows, ("doc3",))
+            self.assertEqual(app.count_lbl.text(), "1 / 5 篇")
+            app.search.setText("")
             app._apply_view()
-            app.tree.selection_set(app.tree.get_children())
+            app.tree.selectAll()
             app._sync_buttons()
-            self.assertEqual(app.btn_rerun.cget("text"), "一键重跑（5） ▾")
-            self.assertNotIn("doc1", app.sel_lbl.cget("text"))
+            self.assertTrue(app.btn_rerun.isEnabled())
+            self.assertEqual(app.sel_lbl.text(), "已选 5 篇")
+            self.assertNotIn("doc1", app.sel_lbl.text())
             app._toggle_select_all()   # 2026-11-18: _clear_selection 已并入全选/清除二合一按钮
-            self.assertFalse(app.tree.selection())
+            self.assertFalse(app._selected())
             app.docs["doc1"]["ner"] = True
-            app.filter_var.set("未跑NER")
+            app.filter_box.setCurrentIndex(app.filter_box.findData("未跑NER"))
             app._apply_view()
-            self.assertEqual(len(app.tree.get_children()), 4)
-            self.assertNotIn("doc1", app.tree.get_children())
-            self.assertIn("ner", app.tree["columns"])
-            self.assertIn("language", app.tree["columns"])
-            app.filter_var.set("全部")
+            self.assertEqual(len(app.model.rows), 4)
+            self.assertNotIn("doc1", app.model.rows)
+            self.assertIn("ner", [col[0] for col in app.model.columns])
+            self.assertIn("language", [col[0] for col in app.model.columns])
+            app.filter_box.setCurrentIndex(app.filter_box.findData("全部"))
             app._qc_results["doc1"] = {"language": "中文", "label": "✔", "level": "", "issues": []}
-            app.lang_filter_var.set("中文")
+            app.lang_box.setCurrentIndex(app.lang_box.findData("中文"))
             app._apply_view()
-            self.assertEqual(app.tree.get_children(), ("doc1",))
-            app.lang_filter_var.set("全部")
-            app.filter_var.set("未通过")
+            self.assertEqual(app.model.rows, ("doc1",))
+            app.lang_box.setCurrentIndex(app.lang_box.findData("全部"))
+            app.filter_box.setCurrentIndex(app.filter_box.findData("未通过"))
             app._apply_view()
-            self.assertEqual(app.tree.get_children(), ("doc4",))
+            self.assertEqual(app.model.rows, ("doc4",))
             app._qc_results["doc1"] = {"language": "韩文", "label": "✘ 1 项 摘要",
                                         "level": "bad", "issues": ["摘要"], "special_type": "访谈"}
             app._notes["doc1"] = "人工备注"
-            app.filter_var.set("特殊")
+            app.filter_box.setCurrentIndex(app.filter_box.findData("特殊"))
             app._apply_view()
-            self.assertEqual(app.tree.get_children(), ("doc1",))
-            self.assertEqual(app.tree.item("doc1", "tags"), ("doc_special",))
-            self.assertEqual(str(app.tree.tag_configure("doc_special", "foreground")), "#7c3aed")
-            self.assertEqual(app.tree.set("doc1", "qc"), "✘ 1 项 摘要")
-            self.assertEqual(app.tree.set("doc1", "note"), "特殊 · 访谈 ｜ 人工备注")
-            app.filter_var.set("未通过")
+            self.assertEqual(app.model.rows, ("doc1",))
+            self.assertEqual(app.model.value("doc1", "qc"), "缺 1 项")
+            self.assertEqual(app.model.index(0, 3).data(gui.Qt.ToolTipRole), "摘要")
+            self.assertEqual(app._qc_results["doc1"]["issues"], ["摘要"])
+            self.assertEqual(app.model.value("doc1", "note"), "特殊 · 访谈 ｜ 人工备注")
+            app.filter_box.setCurrentIndex(app.filter_box.findData("未通过"))
             app._apply_view()
-            self.assertEqual(app.tree.get_children(), ("doc1", "doc4"))
-            app.filter_var.set("异常")
+            self.assertEqual(app.model.rows, ("doc1", "doc4"))
+            app.filter_box.setCurrentIndex(app.filter_box.findData("异常"))
             app._apply_view()
-            self.assertIn("doc1", app.tree.get_children())
-            app.filter_var.set("全部")
-            self.assertIn("web", app.conflict_lbl.cget("text"))
-            app.filter_var.set("未跑NER")
-            app._apply_view()
-            with mock.patch.object(app.tree, "identify_row",
-                                   side_effect=lambda y: {1: "doc2", 2: "doc4"}.get(y, "")):
-                app._remember_selection_anchor(mock.Mock(y=1))
-                app._select_shift_range(mock.Mock(y=2))
-            self.assertEqual(set(app.tree.selection()), {"doc2", "doc3", "doc4"})
+            self.assertIn("doc1", app.model.rows)
+            app.filter_box.setCurrentIndex(app.filter_box.findData("全部"))
+            self.assertIn("web", app.conflict_lbl.text())
+            app.filter_box.setCurrentIndex(app.filter_box.findData("未跑NER"))
+            app.show()
+            app.log_toggle.click()
+            app.application.processEvents()
+            from PySide6.QtTest import QTest
+            for doc, modifiers in (("doc2", gui.Qt.NoModifier), ("doc4", gui.Qt.ShiftModifier)):
+                index = app.model.index(app.model.positions[doc], 1)
+                QTest.mouseClick(app.tree.viewport(), gui.Qt.LeftButton, modifiers, app.tree.visualRect(index).center())
+            self.assertEqual(set(app._selected()), {"doc2", "doc3", "doc4"})
             for i in range(100):
                 app._log("line %d" % i)
             app._drain()
-            app.logtxt.yview_moveto(0)
+            app.logtxt.verticalScrollBar().setValue(0)
             app._sync_log_follow()
-            self.assertFalse(app.log_follow_var.get())
-            app.logtxt.yview_moveto(1)
+            self.assertFalse(app.log_follow.isChecked())
+            app.logtxt.verticalScrollBar().setValue(app.logtxt.verticalScrollBar().maximum())
             app._sync_log_follow()
-            self.assertTrue(app.log_follow_var.get())
+            self.assertTrue(app.log_follow.isChecked())
             app._clear_log_view()
-            self.assertEqual(app.logtxt.get("1.0", "end-1c"), "")
+            self.assertEqual(app.logtxt.toPlainText(), "")
         finally:
-            app.destroy()
+            app.close()
 
     def test_workbench_requires_final_metadata_for_completion(self):
-        try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
+        import gui
 
         uploads = self.root / "uploads"
         uploads.mkdir()
@@ -1094,34 +1063,25 @@ class RunnerStopTest(unittest.TestCase):
             self.assertIn("LLM 34s", logs[-1])
 
     def test_workbench_has_stop_button(self):
+        import gui
+        app = gui.App(workspace=workspaces.get_workspace(gui.ROOT), autoload=False)
+        app.setAttribute(gui.Qt.WA_DontShowOnScreen)
         try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
-        import tkinter
-        try:
-            app = gui.App()
-        except tkinter.TclError as exc:
-            self.skipTest("no display for Tk: %s" % exc)
-        try:
-            app.withdraw()
-            self.assertTrue(app.btn_stop.winfo_exists())
-            self.assertEqual(str(app.btn_stop.cget("state")), "disabled")
-            self.assertIn("channels", app.tree["columns"])
-            self.assertIn("timing", app.tree["columns"])
-            self.assertTrue(app.tree_vscroll.winfo_exists())
-            self.assertEqual(str(app.tree.tag_configure("state_complete", "foreground")), "#000000")
-            app.deiconify()
-            app.geometry("800x640")
-            app.update()
-            self.assertTrue(app.tree_vscroll.winfo_ismapped())
-            self.assertLessEqual(app.tree_vscroll.winfo_x() + app.tree_vscroll.winfo_width(),
-                                 app.tree_vscroll.master.winfo_width())
-            self.assertTrue(app.par_box.winfo_ismapped())
-            self.assertLessEqual(app.par_box.winfo_x() + app.par_box.winfo_width(),
-                                 app.par_box.master.winfo_width())
+            self.assertFalse(app.btn_stop.isEnabled())
+            columns = [col[0] for col in app.model.columns]
+            self.assertIn("channels", columns)
+            self.assertIn("timing", columns)
+            app.resize(800, 640)
+            app.show()
+            app.application.processEvents()
+            self.assertIsNotNone(app.tree.verticalScrollBar())
+            self.assertLessEqual(app.tree.geometry().right(), app.tree.parentWidget().width())
+            self.assertFalse(hasattr(app, "par_box"))
+            self.assertFalse(hasattr(app, "par_var"))
+            self.assertTrue(app.status_lbl.isVisible())
+            self.assertLessEqual(app.status_lbl.geometry().right(), app.body.width())
         finally:
-            app.destroy()
+            app.close()
 
 
 class GuiRestartTest(unittest.TestCase):
@@ -1130,7 +1090,7 @@ class GuiRestartTest(unittest.TestCase):
     def _fake_app(self):
         import gui
         app = mock.Mock()
-        app._restarting = False
+        app._exporting = app._restarting = False
         app._instance_sock = mock.Mock()
         app._runners = {}
         app.workspace = workspaces.get_workspace(gui.ROOT)
@@ -1146,11 +1106,10 @@ class GuiRestartTest(unittest.TestCase):
         app._terminate_children = mock.Mock(return_value=[111, 222])
         app._free_own_slots = mock.Mock(return_value=2)
         old_sock = app._instance_sock
-        with mock.patch.object(gui.messagebox, "askyesno", return_value=True), \
+        with mock.patch.object(gui, "confirm", return_value=True), \
                 mock.patch("subprocess.Popen") as popen, \
                 mock.patch.object(gui.os, "_exit") as exit_:
-            # after 立即执行回调, 模拟 200ms 后硬退出
-            app.after.side_effect = lambda delay, fn, *a: fn(*a)
+            app._exit_after_restart.side_effect = lambda: gui.os._exit(0)
             gui.App._restart(app)
 
         runner.stop_after_current.assert_called_once_with()
@@ -1167,10 +1126,9 @@ class GuiRestartTest(unittest.TestCase):
         app = self._fake_app()
         app._terminate_children = mock.Mock(return_value=[])
         app._free_own_slots = mock.Mock(return_value=0)
-        with mock.patch.object(gui.messagebox, "askyesno", return_value=True), \
+        with mock.patch.object(gui, "confirm", return_value=True), \
                 mock.patch("subprocess.Popen") as popen, \
                 mock.patch.object(gui.os, "_exit"):
-            app.after.side_effect = lambda delay, fn, *a: None   # 不真退, 才能点第二次
             gui.App._restart(app)
             gui.App._restart(app)
 
@@ -1318,17 +1276,10 @@ class WorkspaceTest(unittest.TestCase):
             self.assertIn("任意的位置", workspaces.list_workspaces(tmp, {"任意的位置": custom.root}))
 
     def test_scan_and_switch_are_isolated(self):
+        import gui
+        app = gui.App(workspace=workspaces.get_workspace(gui.ROOT), autoload=False)
+        app.setAttribute(gui.Qt.WA_DontShowOnScreen)
         try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
-        import tkinter
-        try:
-            app = gui.App()
-        except tkinter.TclError as exc:
-            self.skipTest("no display for Tk: %s" % exc)
-        try:
-            app.withdraw()
             with tempfile.TemporaryDirectory() as tmp:
                 ws = gui.workspaces.get_workspace(tmp, "rule-lab").ensure()
                 pathlib.Path(ws.uploads, "paper.pdf").write_bytes(b"pdf")
@@ -1340,38 +1291,32 @@ class WorkspaceTest(unittest.TestCase):
                 self.assertEqual(docs["paper"]["state"], "未跑")
                 self.assertEqual(docs["paper"]["pdf"], os.path.join(ws.uploads, "paper.pdf"))
                 self.assertNotEqual(ws.out, gui.OUT)
-                with mock.patch.object(gui.filedialog, "askdirectory", return_value=ws.root), \
+                with mock.patch.object(gui.QFileDialog, "getExistingDirectory", return_value=ws.root), \
                         mock.patch.object(gui, "PREFS_FP", os.path.join(tmp, "prefs.json")):
-                    app._new_workspace()
+                    with mock.patch.object(app, "refresh_deferred"):
+                        app._new_workspace()
                 self.assertEqual(app.workspace.root, ws.root)
                 self.assertEqual(app.runner.out_root, ws.out)
         finally:
-            app.destroy()
+            app.close()
 
 
     def test_archive_columns_fit_window(self):
+        import gui
+        app = gui.App(workspace=workspaces.get_workspace(gui.ROOT), autoload=False)
+        app.setAttribute(gui.Qt.WA_DontShowOnScreen)
         try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
-        import tkinter
-        try:
-            app = gui.App()
-        except tkinter.TclError as exc:
-            self.skipTest("no display for Tk: %s" % exc)
-        try:
-            app.withdraw()
-            app.deiconify()
             win = gui.ArchiveWindow(app)
-            win.geometry("900x540")
-            win.update()
+            win.setAttribute(gui.Qt.WA_DontShowOnScreen)
+            win.resize(900, 540)
+            win.show()
+            app.application.processEvents()
             win._fit_columns()
-            base = win._archive_column_base
-            self.assertLessEqual(sum(win.tree.column(c, "width") for c in base),
-                                 win.tree.master.winfo_width())
-            win.destroy()
+            self.assertLessEqual(sum(win.tree.columnWidth(i) for i in range(win.tree.columnCount())),
+                                 win.tree.viewport().width())
+            win.close()
         finally:
-            app.destroy()
+            app.close()
 
     def test_workspace_archive_retains_note_and_restores_files(self):
         import archive
@@ -1428,18 +1373,11 @@ class WorkspaceTest(unittest.TestCase):
 
 
     def test_runners_and_logs_are_independent(self):
-        try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
-        import tkinter
-        try:
-            app = gui.App()
-        except tkinter.TclError as exc:
-            self.skipTest("no display for Tk: %s" % exc)
+        import gui
+        app = gui.App(workspace=workspaces.get_workspace(gui.ROOT), autoload=False)
+        app.setAttribute(gui.Qt.WA_DontShowOnScreen)
         gate = threading.Event()
         try:
-            app.withdraw()
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 one = gui.workspaces.custom_workspace(os.path.join(tmp, "one")).ensure()
                 two = gui.workspaces.custom_workspace(os.path.join(tmp, "two")).ensure()
@@ -1452,17 +1390,20 @@ class WorkspaceTest(unittest.TestCase):
                         mock.patch.object(gui, "append_history"):
                     self.assertTrue(r1.submit("same", "one.pdf", ["viewer"]))
                     self.assertTrue(r2.submit("same", "two.pdf", ["viewer"]))
+                    gate.set()
+                    for runner in (r1, r2):
+                        runner.q.join()
                 app._log("one-log", workspace_root=one.root)
                 app._log("two-log", workspace_root=two.root)
                 app._drain()
                 app.workspace = two
                 app.runner = r2
                 app._restore_log_view()
-                self.assertIn("two-log", app.logtxt.get("1.0", "end"))
-                self.assertNotIn("one-log", app.logtxt.get("1.0", "end"))
+                self.assertIn("two-log", app.logtxt.toPlainText())
+                self.assertNotIn("one-log", app.logtxt.toPlainText())
         finally:
             gate.set()
-            app.destroy()
+            app.close()
 
 
 class WorkbenchNoteTest(unittest.TestCase):
@@ -1473,17 +1414,10 @@ class WorkbenchNoteTest(unittest.TestCase):
         self.assertEqual(gui.auto_note({"issues": ["作者"]}), "")
 
     def test_user_note_persists_and_takes_precedence(self):
+        import gui
+        app = gui.App(workspace=workspaces.get_workspace(gui.ROOT), autoload=False)
+        app.setAttribute(gui.Qt.WA_DontShowOnScreen)
         try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
-        import tkinter
-        try:
-            app = gui.App()
-        except tkinter.TclError as exc:
-            self.skipTest("no display for Tk: %s" % exc)
-        try:
-            app.withdraw()
             with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
                     gui, "NOTES_FP", os.path.join(tmp, "notes.json")):
                 app._notes = {}
@@ -1495,12 +1429,12 @@ class WorkbenchNoteTest(unittest.TestCase):
                 app._save_note("doc1", "人工复核备注")
                 self.assertEqual(gui.load_notes(), {"doc1": "人工复核备注"})
                 app._apply_view()
-                self.assertIn("note", app.tree["columns"])
-                self.assertEqual(app.tree.item("doc1", "values")[8], "人工复核备注")
+                self.assertIn("note", [col[0] for col in app.model.columns])
+                self.assertEqual(app.model.value("doc1", "note"), "人工复核备注")
                 app._save_note("doc1", "")
-                self.assertEqual(app.tree.item("doc1", "values")[8], "")
+                self.assertEqual(app.model.value("doc1", "note"), "")
         finally:
-            app.destroy()
+            app.close()
 
 
 class ExtractionFallbackTest(unittest.TestCase):
@@ -1619,17 +1553,10 @@ class ExtractionFallbackTest(unittest.TestCase):
 
 class ApiConfigTest(unittest.TestCase):
     def test_gui_config_saves_to_local_override(self):
+        import gui
+        app = gui.App(workspace=workspaces.get_workspace(gui.ROOT), autoload=False)
+        app.setAttribute(gui.Qt.WA_DontShowOnScreen)
         try:
-            import gui
-        except ImportError as exc:
-            self.skipTest("tkinter unavailable: %s" % exc)
-        import tkinter
-        try:
-            app = gui.App()
-        except tkinter.TclError as exc:
-            self.skipTest("no display for Tk: %s" % exc)
-        try:
-            app.withdraw()
             with tempfile.TemporaryDirectory() as tmp:
                 base = pathlib.Path(tmp, "channels.json")
                 local = pathlib.Path(tmp, "channels.local.json")
@@ -1638,17 +1565,17 @@ class ApiConfigTest(unittest.TestCase):
                 import webapp
                 with mock.patch.object(pipeline, "LOCAL_CFG", str(local)), \
                         mock.patch.object(webapp, "CFG_FP", str(base)), \
-                        mock.patch.object(gui.messagebox, "showinfo"):
+                        mock.patch.object(pipeline._io, "CFG_FP", str(base)):
                     window = gui.ApiConfigWindow(app)
-                    window.vars["paddle_api"]["token"].set("secret")
-                    window.vars["paddle_api"]["timeout"].set("60")
+                    window.fields["paddle_api"]["token"].setText("secret")
+                    window.fields["paddle_api"]["timeout"].setText("60")
                     window._save()
                 with mock.patch.object(pipeline._io, "CFG_FP", str(base)):
                     cfg = pipeline.load_cfg(use_env=False)
                 self.assertEqual(cfg["paddle_api"]["token"], "secret")
                 self.assertEqual(cfg["paddle_api"]["timeout"], 60)
         finally:
-            app.destroy()
+            app.close()
 
 
 class InputBoundaryTest(unittest.TestCase):
@@ -1719,6 +1646,7 @@ class DashboardTest(unittest.TestCase):
     def test_dashboard_has_real_stages_without_fake_progress_bars(self):
         import webapp
         app = pathlib.Path(webapp.STATIC, "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("KCI", webapp.PAGE.split("</header>", 1)[0])
         self.assertIn('id="detail"', webapp.PAGE)
         self.assertIn('/dashboard.css', webapp.PAGE)
         self.assertIn('id="pipeline"', app)

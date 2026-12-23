@@ -18,18 +18,22 @@ class Limits:
     rescue: bool = True
     floor: float = 1.0
     overflow_minimum: float = 0.0
+    # Only the efficient profile can open one independent English abstract
+    # request on already indexed pages. Custom policies opt in explicitly.
+    abstract_pages: int = 0
 
     def __post_init__(self):
         if (
             self.bonus not in (0, 1)
             or self.page_budget not in (0, 1, 2)
+            or self.abstract_pages not in (0, 1, 2, 3)
             or not 0 <= self.floor <= 1
             or not 0 <= self.overflow_minimum <= 1
         ):
             raise ValueError("invalid review limits")
 
 
-DEFAULT = Limits(overflow_minimum=0.75)
+DEFAULT = Limits(overflow_minimum=0.75, abstract_pages=3)
 
 
 def extend(rows, recovered, added, anchors, *, minimum, cap, limits=DEFAULT):

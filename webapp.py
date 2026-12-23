@@ -462,7 +462,12 @@ header span{color:#9ca3af;font-size:12px;margin-left:12px}
 .links{display:block;margin-top:6px}
 header span{display:none}
 </style><link rel="stylesheet" href="/dashboard.css"></head><body>
-<header class="topbar"><div class="brand"><div class="logo">KCI</div><div><b>三渠道解析对比工作台</b><small>PDF 解析、归一化与元数据流水线</small></div></div><button id="cfgbtn">渠道 API 配置</button></header>
+<header class="topbar"><div class="brand"><div class="logo" aria-hidden="true">
+<svg width="28" height="28" viewBox="0 0 24 24">
+<path fill="#007e76" d="M2 6 12 1l10 5v5L12 6 2 11z"/>
+<path fill="#24b7aa" d="M2 12.5 12 7.5l10 5V17L12 12 2 17z"/>
+<path fill="#142e31" d="M2 18.5 12 14l10 4.5L12 23z"/>
+</svg></div><div><b>三渠道解析对比工作台</b><small>PDF 解析、归一化与元数据流水线</small></div></div><button id="cfgbtn">渠道 API 配置</button></header>
 <div class="wrap">
 <div id="drop"><div class="pdf-icon">PDF</div><div class="upload-copy"><b>拖入 PDF 开始解析</b><span>也可以点击选择文件，或复制到 uploads 文件夹</span></div><span class="upload-action">选择 PDF →</span><input id="f" type="file" accept="application/pdf" style="display:none"></div>
 <div class="boardtitle"><div><h2>任务总览</h2><p>集中查看任务进度、管道环节和渠道运行状态</p></div><span id="boardstatus">正在连接后台...</span></div>

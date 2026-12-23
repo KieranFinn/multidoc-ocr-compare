@@ -580,6 +580,9 @@ def _token_diff(main, ch):
     return " ｜ ".join(parts)
 
 
+_CHAR_DIFF_LIMIT = 6000
+
+
 def _char_diff(main, ch):
     """主读法 vs 本渠道读法的逐字 diff(比较口径: 符号折叠+剥空白, 故剩余差异=真字符差异)。
     返回 HTML: 一致部分原样, 主有本无标红删除线(漏), 本渠道多出/不同标绿(多/异)。
@@ -588,6 +591,14 @@ def _char_diff(main, ch):
     a = re.sub(r"\s+", "", _fold_sym(main))
     b = re.sub(r"\s+", "", _fold_sym(ch))
     if not b or a == b:
+        return None
+    # The marked-up diff includes both escaped readings as subsequences.
+    # Avoid expensive alignment for tables that will always use the preview.
+    longest = max(len(a), len(b))
+    if longest > _CHAR_DIFF_LIMIT or (
+        longest > _CHAR_DIFF_LIMIT // 6
+        and max(len(html.escape(a)), len(html.escape(b))) > _CHAR_DIFF_LIMIT
+    ):
         return None
     out = []
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
@@ -601,7 +612,7 @@ def _char_diff(main, ch):
         else:
             out.append('<span class="df add">%s</span>' % html.escape(b[j1:j2]))
     s = "".join(out)
-    return s if len(s) <= 6000 else None  # 过长(表格html等)不回溯, 退回预览
+    return s if len(s) <= _CHAR_DIFF_LIMIT else None  # 过长(表格html等)不回溯, 退回预览
 
 
 _UNI_CN = {"none": "一致", "read": "读法分歧", "split": "拆分分歧", "merge": "合并分歧",
@@ -1298,7 +1309,8 @@ def _entity_cell(by_uid):
             u'（本页 · 点击行=定位源块）</div>%s</div>' % u"".join(rows))
 
 
-def build_compare_viewer(out_fp, title, sizes, per_ch, src_dirs=None, unified_pages=None, unified_driven=False, meta=None, audit=None):
+def build_compare_viewer(out_fp, title, sizes, per_ch, src_dirs=None, unified_pages=None, unified_driven=False,
+                         meta=None, audit=None, *, destination=None):
     """1:3 对照查看器: 每页 左原图(叠全部块框) + 右三栏各渠道块列表。
     per_ch = {"mineru": per_page|md字符串|None, ...}; 块 id 带渠道前缀, 同渠道内 rect<->文本联动, 无跨渠道联动。
     src_dirs = {ch: raw 目录 basename} 供引擎抽取图按实际来源目录引用(不再硬编码 raw/<ch>/, API 文档源是 <ch>_api)。
@@ -1466,5 +1478,6 @@ def build_compare_viewer(out_fp, title, sizes, per_ch, src_dirs=None, unified_pa
     from odps.viewer_panel import replace_bytes, viewer_panel_markup
     v = v.replace("@@ODPS_PANEL@@", viewer_panel_markup(out_fp))
     v = v.replace("</head>", REFERENCE_STYLE + "</head>", 1)
-    replace_bytes(Path(out_fp), v.encode("utf-8"))
+    # Stage the complete viewer without changing the source directory used for NER and ODPS.
+    replace_bytes(Path(destination if destination is not None else out_fp), v.encode("utf-8"))
     return len(data)

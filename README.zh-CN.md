@@ -1,6 +1,6 @@
-# KCI 解析工作台
+# 多语种文献解析工作台
 
-项目文档统一进入 [KCI 文档中心](docs/README.md)。
+项目文档统一进入 [文档中心](docs/README.md)。
 
 - [核心规则](docs/core/RULES.md)
 - [当前架构](docs/core/ARCHITECTURE.md)

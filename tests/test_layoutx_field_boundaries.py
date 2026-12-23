@@ -291,8 +291,10 @@ def test_reference_extraction_trims_submission_dates_before_dedup(tmp_path, monk
     record = {"num": None, "text": citation, "page": 1, "uid": "ref", "box": unit["box"],
               "col": 0, "block_review": False, "block_level": "high"}
     joined = dict(record, text=citation + "\n아주대학교 박사학위논문SEPSEP 투고일 : 2024년 1월 2일")
-    monkeypatch.setattr(references, "reference_region", lambda *_: ({0}, (0, head)))
-    monkeypatch.setattr(references, "_reference_blocks", lambda *_: [{"u": unit, "p": 0, "t": "", "col": 0}])
+    marker = (0, head["uid"], head["box"][1], head["box"][3])
+    monkeypatch.setattr(references, "reference_region", lambda *_, audit=None: ({0}, marker))
+    monkeypatch.setattr(references, "_reference_blocks",
+                        lambda *_, events=None: [{"u": unit, "p": 0, "t": "", "col": 0}])
     monkeypatch.setattr(references, "_cross_column_first_entry", lambda *_: None)
     monkeypatch.setattr(references.grammar, "_blocks_to_entries", lambda *_: [joined])
     monkeypatch.setattr(references, "_latin_entries", lambda *_: [record])

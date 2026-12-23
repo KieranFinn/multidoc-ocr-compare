@@ -227,7 +227,7 @@ STAGES = [
     ("unify",   "② 归一", "归一化层",     "merged/ → unified/",            ("merged",), False),
     ("m3",      "③ 提取", "跨页拼接", "unified 跨页块拼接(会写回)", ("unified",), False),
     ("ner",     "③ 提取", "实体抽取", "先从正文单独提取实体，需配置大模型", ("unified",), False),
-    ("layoutx_live", "③ 提取", "layoutx 元数据", "韩文字段二分类，合跑时用同一模型复核疑点", ("unified", "merged"), False),
+    ("layoutx_live", "③ 提取", "layoutx 元数据", "韩文字段二分类，可独立启用 AI 复核", ("unified", "merged"), False),
     ("viewer",  "④ 呈现", "对照查看器", "viewer_compare.html 重建",     ("merged",), False),
 ]
 
@@ -269,7 +269,9 @@ def extract_layoutx_candidate(doc, out_root, dest, *, field_review=None, review_
         capture = None
         if field_review is not None:
             from localblocks.fieldgate.review import Review
-            capture = Review(enabled=field_review, llm=review_llm)
+            # Separate headings, summary spans and reference checks in the efficient review path.
+            capture = Review(enabled=field_review, llm=review_llm, profile="efficient",
+                             pdf_path=os.path.join(root, "uploads", doc + ".pdf"))
         meta, decision, _, audit = extract_one(
             root, doc, workspace=True, include_input=True,
             on_evidence=capture.capture if capture is not None else None)
@@ -306,7 +308,7 @@ def _st_layoutx(ctx):
     out_root = os.path.abspath(ctx["out_root"])
     ws_root = os.path.dirname(out_root)
     dest = workspaces.layout_mirror(out_root)
-    online = "ner" in ctx.get("requested_stages", ()) or ctx.get("review_llm") is not None
+    online = ctx["field_review"]
     _, meta = extract_layoutx_candidate(doc, out_root, dest, field_review=online,
                                        review_llm=_job_llm(ctx) if online else None)
     audit = lx_extended.load_audit(os.path.join(dest, doc))
@@ -318,16 +320,25 @@ def _st_layoutx(ctx):
     if review:
         info = {k: review.get(k, []) for k in ("requested", "sent", "changed")}
         info["status"] = review["status"]
+        parts = review.get("transport", {}).get("parts", [])
+        if parts:
+            info["requests"] = len(parts)
+            info["heading"] = [f for part in parts if part["context"] == "heading" for f in part["fields"]]
+        info["printed_byline"] = review.get("printed_byline", {}).get("changed", [])
         info["rejected"] = [f for f, v in review.get("log", {}).items()
                             if v["status"] in ("rejected", "partial", "no_response", "defer")
                             or v.get("relation_error")]
         ctx.setdefault("log_details", {})["fieldgate"] = info
         ctx["log"]("字段复核 %s · 待审 %d · 送审 %d · 修改 %d" %
                    (info["status"], len(info["requested"]), len(info["sent"]), len(info["changed"])))
+        if parts:
+            ctx["log"]("独立复核共 %d 次请求 · 使用局部题头 %d 项" % (len(parts), len(info["heading"])))
+        if info["printed_byline"]:
+            ctx["log"]("原刊署名核对已更新 " + ", ".join(info["printed_byline"]))
         if info["status"] not in ("received", "not_required", "local_only") or (
                 info["status"] == "received" and info["rejected"]):
             failure = ", ".join(info["rejected"]) or info["status"]
-            notice = "字段复核未完成，保留未通过项原值（%s）" % failure
+            notice = "字段复核未完成，未采纳未通过的 AI 答复（%s）" % failure
             ctx["warn"] = " · ".join(filter(None, (ctx.get("warn"), notice)))
     lx_extended.publish_active(doc, out_root, dest, meta)
     import final_output
@@ -425,7 +436,7 @@ def plan(ids, doc, out_root=None):
     return ok, errs
 
 
-def run(doc, ids, pdf=None, out_root=None, log=print, *, review_llm=None):
+def run(doc, ids, pdf=None, out_root=None, log=print, *, review_llm=None, field_review=None):
     """按序执行所选阶段。返回 {"doc","results","ok"}。
 
     results[stage] = {"ok":bool, "skipped":bool, "msg":str, "elapsed":int}
@@ -446,8 +457,18 @@ def run(doc, ids, pdf=None, out_root=None, log=print, *, review_llm=None):
                 "error": "未知阶段: " + ", ".join(unknown)}
     if not todo:
         return {"doc": doc, "results": results, "ok": False, "error": "无可执行阶段: 未选择"}
+    from workbench_jobs import current
+    session = current.get()
+    if session:
+        todo = session.plan(todo)
+        if not todo:
+            return {"doc": doc, "results": {}, "ok": True}
     pdf = pdf or _find_pdf(doc, out_root)
+    # Legacy callers may omit the option. Freeze it before NER loads any shared configuration.
+    if field_review is None:
+        field_review = review_llm is not None or "ner" in todo
     ctx = {"doc": doc, "doc_dir": dd, "out_root": out_root, "pdf": pdf,
+           "field_review": field_review is True,
            "log": log, "sizes": _sizes(dd) if ARTIFACTS["pages"](dd) else [],
            "requested_stages": todo, "review_llm": review_llm}
     for pos, sid in enumerate(todo):
@@ -466,7 +487,11 @@ def run(doc, ids, pdf=None, out_root=None, log=print, *, review_llm=None):
         ctx.pop("warn", None)
         ctx.pop("log_details", None)
         try:
+            if session:
+                session.stage = sid
             msg = RUNNERS[sid](ctx) or ""
+            if session:
+                session.mark(sid, ctx)
             el = int(time.time() - t0)
             results[sid] = {"ok": True, "skipped": False, "msg": msg, "elapsed": el}
             if ctx.get("log_details"):
@@ -574,8 +599,13 @@ def _child_entry(job, log_pipe, result_pipe, out_root):
         pass
     res = {"doc": doc, "results": {}, "ok": False, "error": ""}
     try:
-        res = run(doc, job["ids"], pdf=job.get("pdf"), out_root=out_root,
-                  log=lambda s: _sys.stdout.write(str(s) + "\n"))
+        from workbench_jobs import scope
+        with scope(out_root, job) as session:
+            res = run(doc, job["ids"], pdf=job.get("pdf"), out_root=out_root,
+                      field_review=job.get("field_review"),
+                      log=lambda s: _sys.stdout.write(str(s) + "\n"))
+            if session:
+                res.update(feedback=session.feedback, resumed=session.skipped, incomplete=session.missing)
     except BaseException as e:            # 子进程里任何异常都要变成结果, 不许静默消失
         res = {"doc": doc, "results": {}, "ok": False,
                "error": "%s: %s" % (type(e).__name__, str(e)[:200])}

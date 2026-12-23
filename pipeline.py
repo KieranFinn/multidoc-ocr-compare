@@ -181,11 +181,24 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
 
     # 三路获取并行跑(ThreadPoolExecutor), 主线程收结果: 三家 API 互不阻塞
     from concurrent.futures import ThreadPoolExecutor
-    # 篇级名额: 首跑要真的向三家服务端发起 OCR(分钟级轮询), 5 篇同时上就是 15 条长连接,
-    # 服务端限流时 dots/paddle 会静默变 None —— 产物里看不出少了渠道。
-    # 缓存命中时这一段秒过, 名额等于没有成本。KCI_API_PARALLEL 可调。
+    # 新工作台按通道排队，旧 GUI 和命令行仍使用原有的篇级名额。
+    from contextlib import nullcontext
     import crossproc as _xp
-    _api_n = int(os.environ.get("KCI_API_PARALLEL") or 3)
+    from workbench_jobs import current
+    session = current.get()
+    independent = session and session.job.get("ocr_scheduling") == "per_channel"
+
+    def fetch_api(channel, fetch, cached):
+        def request():
+            if session:
+                return session.request(channel, "", lambda _: fetch(pdf, cached), pages=n_pages)
+            return fetch(pdf, cached)
+
+        if independent:
+            import ocr_capacity
+            return ocr_capacity.run(channel, n_pages, log_, request)
+        return request()
+
     def _resolve_mineru():
         if not (CFG.get("mineru_api") or {}).get("enabled", True):
             SRC_KIND["mineru"] = "API禁用"
@@ -196,7 +209,7 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
             SRC_KIND["mineru"] = "API缓存"
             return cached
         try:
-            api_dir = fetch_mineru_api(pdf, cached)
+            api_dir = fetch_api("mineru", fetch_mineru_api, cached)
             if api_dir:
                 log_("② 渠道[mineru] 经云端 API 获取 -> %s" % api_dir)
                 SRC_KIND["mineru"] = "API新获取"
@@ -213,7 +226,7 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
             SRC_KIND["dots"] = "API缓存"
             return cached
         try:
-            api_dir = fetch_dots_api(pdf, cached)
+            api_dir = fetch_api("dots", fetch_dots_api, cached)
             if api_dir:
                 log_("② 渠道[dots] 经云端 API 获取 -> %s" % api_dir)
                 SRC_KIND["dots"] = "API新获取"
@@ -230,7 +243,7 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
             SRC_KIND["paddle"] = "API缓存"
             return cached
         try:
-            api_dir = fetch_paddle_api(pdf, cached)
+            api_dir = fetch_api("paddle", fetch_paddle_api, cached)
             if api_dir:
                 log_("② 渠道[paddle] 经云端 API 获取 -> %s" % api_dir)
                 SRC_KIND["paddle"] = "API新获取"
@@ -240,9 +253,13 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
         return None
 
     _t_fetch = time.time()
-    _slot = _xp.Slots("ocr_api", n=_api_n, ttl=3600, wait=3600)
+    if independent:
+        _slot = nullcontext()
+    else:
+        _api_n = int(os.environ.get("KCI_API_PARALLEL") or 3)
+        _slot = _xp.Slots("ocr_api", n=_api_n, ttl=3600, wait=3600)
     with _slot:
-        if _slot.waited > 1:
+        if not independent and _slot.waited > 1:
             log_("② 渠道获取排队 %.0fs (并发名额 %d 已满)" % (_slot.waited, _api_n))
         with ThreadPoolExecutor(max_workers=3) as ex:
             futs = {}

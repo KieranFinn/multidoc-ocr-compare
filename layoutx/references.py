@@ -7,6 +7,10 @@ import os
 import re
 
 import regress
+if __package__:
+    from . import reference_roles
+else:
+    import reference_roles
 from metapy import langid, refs as grammar
 from metapy.common import (CONTENT_TYPES, channel_blocks, channel_lines, load_audit,
                            read_unified, save_audit)
@@ -32,6 +36,8 @@ def _is_reference_header(u, line):
         return False
     if u["type"] == "Footnote":
         return False
+    if line.startswith(("▌", "■", "◆")) and reference_roles.heading(line):
+        return True
     label = r"(?:Referências\s+bibliográficas|" + regress.REF_HEAD.pattern + r")"
     if u["type"] == "Section-header":
         return bool(re.fullmatch(
@@ -41,7 +47,31 @@ def _is_reference_header(u, line):
                              line, re.I))
 
 
-def reference_region(pdata, pages):
+_APPENDIX_HEADING = re.compile(
+    r"^\s*(?:#+\s*)?[\[〈<【(]?\s*(?:부\s*록|appendi(?:x|ces))(?=$|[\s\]〉>】):：.\d])", re.I)
+
+
+def _before_appendix(pdata, pages, headers, density, start):
+    """Recover a continuous printed list when the supplied tail starts in an appendix."""
+    if not headers or headers[-1][0] >= start or any(p >= start for p in density):
+        return None
+    head = headers[-1]
+    first = head[0]
+    if first < len(pages) // 2 or first + 2 > start:
+        return None
+    for p in range(first, start + 1):
+        if p not in pdata:
+            return None
+        if p >= first + 2 and p not in density:
+            for unit in pdata[p]["unified"]:
+                if unit["type"] == "Section-header" and _APPENDIX_HEADING.match(unit.get("main_text") or ""):
+                    return head, p, unit["uid"]
+        if p not in density:
+            return None
+    return None
+
+
+def reference_region(pdata, pages, *, audit=None):
     """节头 + 条目密度共同确定页区间，返回页集合与首页节头位置。"""
     headers = []
     for p in pages:
@@ -71,6 +101,14 @@ def reference_region(pdata, pages):
     early = early_header_page()
     if in_ref:
         start = min(in_ref)
+        recovered = _before_appendix(pdata, pages, headers, density, start)
+        if recovered:
+            head, end, appendix = recovered
+            if audit is not None:
+                audit["recovered_before_appendix"] = {
+                    "start": head[0] + 1, "end": end, "heading": head[1],
+                    "appendix": appendix, "old_start": start + 1}
+            return set(range(head[0], end)), head
         # Earlier table-of-contents entries can sit next to citation-heavy
         # body pages. Extend only along a continuous bibliography region.
         if early is not None and early < start and (
@@ -202,7 +240,7 @@ def _best_reading(u, current, p, col, doc_heads):
     return best
 
 
-def first_page_body_uids(pdata, ref_pages, head):
+def first_page_body_uids(pdata, ref_pages, head, *, events=None):
     """首个书目页的正文块 UID：以节头为界，按栏 + 栏内纵向阅读顺序归属。
 
     双栏页先读左栏再读右栏：节头所在栏之前的栏全属正文，之后的栏全属书目；
@@ -222,6 +260,7 @@ def first_page_body_uids(pdata, ref_pages, head):
     hx0, hx1 = head_u["box"][0], head_u["box"][2]
     if hx1 - hx0 < 5:
         return {}
+    label = head_u["box"] if reference_roles.heading(head_u.get("main_text")) else None
     body = set()
     for u in page["unified"]:
         if u["type"] not in CONTENT_TYPES:
@@ -232,6 +271,14 @@ def first_page_body_uids(pdata, ref_pages, head):
         single_reference = (grammar.AY_HEAD.match(text) or re.match(
             r"^(?:대법원|헌법재판소|[^\n]{1,30}지방법원)\s+(?:18|19|20)\d{2}[.]", text))
         if _has_reference_density(text) or (grammar._cjk_ref_entry_like(text) and single_reference):
+            # A citation inside a paragraph can match the author/year grammar.
+            # Keep genuine bibliographies and continuation columns eligible.
+            why = reference_roles.block_reason(text, u["box"], label, page.get("w"), page.get("h"))
+            if why:
+                body.add(u["uid"])
+                if events is not None:
+                    events.append(dict(page=p + 1, uid=u["uid"], heading=huid,
+                                       reason=why, action="body"))
             continue
         bx0, bx1 = u["box"][0], u["box"][2]
         if bx1 <= hx0 + 2:
@@ -443,9 +490,9 @@ def _strip_block_headers(text, folds):
     return "\n".join(kept), carry
 
 
-def _reference_blocks(pdata, ref_pages, head):
+def _reference_blocks(pdata, ref_pages, head, *, events=None):
     doc_heads = grammar._doc_heads(pdata, sorted(ref_pages))
-    first_body = first_page_body_uids(pdata, ref_pages, head)
+    first_body = first_page_body_uids(pdata, ref_pages, head, events=events)
     colb = {p: _reference_boundary(pdata[p]) for p in ref_pages}
     abstract_cols, abstract_pages = _en_abstract_tail(pdata, ref_pages, colb)
     blocks = []
@@ -936,11 +983,42 @@ def _split_printed_citations(entries):
     return out,evidence
 
 
+def _check_reference_roles(entries, pdata, head, events, doc_dir):
+    """Check each row after channel merging, before any reader stores row indices."""
+    # A cropped review date can leave a two-character ordinal anchored to
+    # the previous page. Resolve it just as the final field reader does.
+    rounds = [e for e in entries if reference_roles.review_round(e["text"])]
+    if rounds:
+        grammar._reanchor_reference_entries(rounds, doc_dir, pdata)
+    units = {}
+    kept = []
+    for e in entries:
+        p = e["page"] - 1
+        page = pdata.get(p, {})
+        if p not in units:
+            units[p] = {u["uid"]: u for u in page.get("unified", ())}
+        u = units[p].get(e["uid"], {})
+        title = units[p].get(head[1], {}) if head and head[0] == p else {}
+        label = title.get("box") if reference_roles.heading(title.get("main_text")) else None
+        readings = [u.get("main_text") or ""]
+        readings.extend(r["text"] for r in u.get("readings") or () if r.get("text"))
+        hit = reference_roles.inspect_entry(e, readings, u.get("box"), label, page.get("w"), page.get("h"))
+        if hit:
+            events.append(dict(page=e["page"], uid=e["uid"], before=e["text"], **hit))
+            if hit["action"] == "drop":
+                continue
+            e = dict(e, text=hit["after"])
+        kept.append(e)
+    return kept
+
+
 def extract_references(doc, out_root, *, split_printed=True, reader=None):
     doc_dir = os.path.join(out_root, doc)
     pages, pdata = read_unified(os.path.join(doc_dir, "unified"))
-    ref_pages, head = reference_region(pdata, pages)
-    blocks = _reference_blocks(pdata, ref_pages, head) if ref_pages else []
+    region_audit = {}
+    ref_pages, head = reference_region(pdata, pages, audit=region_audit)
+    role_events = []
+    blocks = _reference_blocks(pdata, ref_pages, head, events=role_events) if ref_pages else []
     style = grammar._detect_style([b["u"] for b in blocks]) if blocks else "authoryear"
     entries = grammar._blocks_to_entries(blocks) if blocks else []
     if blocks and ref_pages:
@@ -1008,6 +1086,8 @@ def extract_references(doc, out_root, *, split_printed=True, reader=None):
     separated = []
     if split_printed:
         entries, separated = _split_printed_citations(entries)
+    entries = _check_reference_roles(entries, pdata, head, role_events, doc_dir)
+    filtered_count += sum(hit["action"] == "drop" for hit in role_events)
     entries = _dedup_entries(entries)
     if reader is not None:
         entries = reader.numbered(entries, pdata, ref_pages)
@@ -1037,8 +1117,9 @@ def extract_references(doc, out_root, *, split_printed=True, reader=None):
     _write_meta(doc_dir, meta)
     validation = {"entry_count": len(refs), "region_pages": sorted(p + 1 for p in ref_pages),
                   "candidate_blocks": len(blocks), "candidate_entries": len(entries),
-                  "non_reference_filtered": filtered_count}
+                  "non_reference_filtered": filtered_count, **region_audit}
     audit = load_audit(doc_dir)
+    audit["reference_roles"] = {"events": role_events}
     audit["printed_citations_v1"] = {"enabled":split_printed, "field":"references","matches":separated}
     audit.update({"references": audits, "layout_reference_region": validation,
                   "ref_yield_guard": grammar._yield_guard(pdata, pages, ref_pages, len(refs)),

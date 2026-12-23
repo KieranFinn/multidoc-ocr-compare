@@ -141,6 +141,21 @@ def _refresh_cell(field, old, local, odps, meta, states):
     return cell
 
 
+def refreshed_record(schema, base, row, meta):
+    """Build the same report record for a batch snapshot and a single workbench edit."""
+    workspace, doc, article = base[:3]
+    if meta.get("doc") != doc or not meta.get("generated") or not meta.get("publish_id"):
+        raise ValueError(f"题录不属于当前文档：{workspace}/{doc}")
+    if "article_kci_id" in row and br.display(row["article_kci_id"]) != article:
+        raise ValueError(f"ODPS 配对不一致：{workspace}/{doc}")
+    local, odps = br.local_fields(meta), br.odps_fields(row)
+    cells = [_refresh_cell(field, old, local, odps, meta, schema["states"])
+             for field, old in zip(schema["fields"], base[6], strict=True)]
+    title = br.display(local["title"]) or br.display(row["a_title"])
+    titles = [br.display(local["title_en"]), br.display(odps["title_en"]), br.display(row["a_title"])]
+    return [workspace, doc, article, title, base[4], meta["generated"], cells, titles]
+
+
 def refresh_document(doc, out_root, *, config_path=CONFIG_PATH):
     """Update only an article in the bound report. Return whether it was synchronized."""
     config_path = Path(config_path)
@@ -186,14 +201,10 @@ def refresh_document(doc, out_root, *, config_path=CONFIG_PATH):
             ids = mappings[workspace].get(doc)
             if article not in arts[workspace] or (ids and ids != {article}):
                 raise ValueError(f"ODPS 对应关系已变更：{workspace}/{doc} → {article}")
-            row = lookup[article]
-            local, odps = br.local_fields(meta), br.odps_fields(row)
-            cells = [_refresh_cell(field, old, local, odps, meta, schema["states"])
-                     for field, old in zip(schema["fields"], base[6], strict=True)]
-            entry = dict(sourceVersion=source_version, comparisonVersion=2, snapshot=meta["generated"],
-                         title=br.display(local["title"]) or br.display(row["a_title"]),
-                         titles=[br.display(local["title_en"]), br.display(odps["title_en"]),
-                                 br.display(row["a_title"])],
+            refreshed = refreshed_record(schema, base, lookup[article], meta)
+            cells = refreshed[6]
+            entry = dict(sourceVersion=source_version, comparisonVersion=2, snapshot=refreshed[5],
+                         title=refreshed[3], titles=refreshed[7],
                          cells=[[i, cell] for i, cell in enumerate(cells) if cell != base[6][i]])
         else:
             cells = list(base[6])

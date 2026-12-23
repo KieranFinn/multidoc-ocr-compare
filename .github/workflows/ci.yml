@@ -26,7 +26,7 @@ jobs:
           python - <<PY
           import pipeline, pipeline_io, viewer, unify, merge_out, regress
           import ner_lite
-          import stages, qc, archive, crossproc, docid, workspaces
+          import stages, qc, archive, crossproc, docid, workspaces, gui
           from layoutx import compare, extract  # Same import order as the stages entry point.
           import metapy
           from metapy import m3_doc, refs_doc, front_doc, abstract_doc, rebuild_viewer
@@ -34,13 +34,9 @@ jobs:
           print("config layers:", sorted(pipeline.load_cfg()))
           PY
       - name: Workbench and layoutx regression
-        run: |
-          # 有 xvfb 就真跑 GUI 用例(工作台建表/日志); 没有则测试内部自行跳过无显示器的那一例
-          if command -v xvfb-run >/dev/null 2>&1; then
-            xvfb-run -a python -W error::ResourceWarning -m unittest discover -s tests -v
-          else
-            python -W error::ResourceWarning -m unittest discover -s tests -v
-          fi
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Entity gate selfcheck (offline mock model, no network)
         run: |
           # 合成块 + MockModel: 锚定/外延/跨块/著录脚注/去重的契约, 不调用任何 API。

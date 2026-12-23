@@ -1,4 +1,4 @@
-# KCI document workbench
+# Multilingual document workbench
 
 [简体中文](workbench.md)
 
@@ -15,7 +15,17 @@ python stages.py --ws main 13563525 m3,layoutx_live,viewer
 
 Open the main workspace's browser workbench from the desktop menu or run `python stages.py serve`. For an external workspace, use `python stages.py --ws <workspace-path> ui`. See the [workbench instructions](../reference/RULES.md) and [channel configuration](../reference/channels.md).
 
-For Korean articles, select both `ner` and `layoutx_live`. The workbench extracts entities first, then independently extracts and scores the metadata fields. Entity output is excluded from the classifier and the review prompt. Up to three flagged fields share one review request with full-page OCR from the relevant pages. Review uses the same model configuration as NER. If entity extraction fails, the workbench reports the failure and continues field review. After publishing metadata, it synchronizes saved entities and refreshes the viewer. A metadata-only run scores locally and can replace previous online corrections with the newly extracted values. An entity-only run updates entities. See the [field review guide](../reference/fieldgate.md) for switches, evidence and recovery.
+### PySide6 desktop controls
+
+- The desktop starts in dark mode. Select 深色 (dark) or 浅色 (light) at the bottom left. Narrow windows show a sun or moon button. The choice persists in .gui_prefs.json and applies without restarting the queue.
+- Press Ctrl+F to search document IDs and F5 to refresh. Use the header checkbox to select all filtered rows. In the table, F2 edits a note, Enter opens the viewer and Ctrl+C copies selected IDs.
+- 一键重跑 resumes seven stages by default with NER and AI review disabled. Choose the stage count to edit the selection. Shift-click the run button to force the selected stages. Menu presets submit immediately.
+- 一键重试缺失渠道, next to Refresh, lists missing OCR channels for the entire workspace before confirmation. Both the count and the 缺渠道 filter include every paper with a PDF and at least one missing OCR output, including new and failed papers. Retry reuses existing outputs and skips NER, regardless of the current selection or filters.
+- 停止排队 cancels waiting documents while running jobs finish. Hover over task status or history to inspect pending stages and over quality to see missing fields. Excel export in the entity view covers all documents in the workspace.
+
+### Korean field review
+
+AI 复核 reuses OCR and runs the local metadata stages, reviews flagged fields and rebuilds the viewer. NER 抽取 extracts entities and rebuilds the viewer. To do both, select ner and layoutx_live in the stage editor and enable AI review. The workbench extracts entities first, then independently extracts and scores the metadata fields. Entity output is excluded from the classifier and the review prompt. Up to three flagged fields share one review request with full-page OCR from the relevant pages. Review uses the same model configuration as NER. If entity extraction fails, the workbench reports the failure and continues field review. After publishing metadata, it synchronizes saved entities and refreshes the viewer. With AI review disabled, a metadata run scores locally and can replace previous online corrections with the newly extracted values. An entity-only run updates entities. See the [field review guide](../reference/fieldgate.md) for switches, evidence and recovery.
 
 `out/` contains document caches, layout inputs, and active metadata. The layoutx mirror lives in `out/_layoutx/` and entity results in `out/_ner/`. The first publication saves previous metadata with the document under `_legacy_metadata/`.
 

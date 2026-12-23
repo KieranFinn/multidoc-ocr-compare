@@ -168,6 +168,35 @@ def single_change(a, b):
     return len(b) == len(a) + 1
 
 
+def _source_role(text, ix, evidence):
+    """Classify the proposed text only where it is actually present in the cited reading."""
+    from layoutx import reference_roles as roles
+
+    number = ordinal(text)
+    target = roles.compact(text)
+    if not target:
+        return ""
+    for e in evidence:
+        page = e["page"]
+        block = ix[page, e["uid"]]
+        reading = block["readings"][e["channel"]]
+        if target not in roles.compact(reading):
+            continue
+        if number is not None:
+            if block.get("role") == "Footnote" and roles.reason(
+                    text, None, [reading], block["box"], None, 1, 1) == "funding_notice":
+                return "funding_notice"
+            continue
+        heads = [u.get("box") for (p, _), u in ix.items()
+                 if p == page and u.get("role") in ("Section-header", "Title")
+                 and any(roles.heading(t) for t in u["readings"].values())]
+        label = heads[0] if len(heads) == 1 else None
+        why = roles.reason(text, number, [reading], block["box"], label, 1, 1)
+        if why:
+            return why
+    return ""
+
+
 def book_edit(edit, ix, pages, visible, original, risks, cache):
     op = edit["op"]
     i = edit["index"]
@@ -193,6 +222,7 @@ def book_edit(edit, ix, pages, visible, original, risks, cache):
         )
         supports(keys, sources, REF)
         validate_urls(pieces, sources)
+        require(not any(_source_role(v, ix, ev) for v in pieces), "nonreference_insertion")
         if any(ordinal(item) is not None for item in pieces):
             require(i > 0 and i < len(original) and i - 1 in visible and i in visible, "missing_neighbors")
             before = ordinal(original[i - 1])
@@ -208,9 +238,15 @@ def book_edit(edit, ix, pages, visible, original, risks, cache):
     if op == "drop":
         require(edit["cause"] in ("nonreference", "fragment", "duplicate"), "invalid_removal")
         if edit["cause"] == "nonreference":
+            from layoutx.reference_roles import editorial_cut
+
+            require(editorial_cut(base) is None, "mixed_citation_notice")
+            direct_ev = [e for e in ev if raw_match(visible[i], [e])]
+            role = _source_role(base, ix, direct_ev)
+            risk = risks.get(i)
             require(
                 edit["peer"] is None
-                and risks.get(i) in ("editorial_dates", "overlap_abstract", "biography", "endmatter"),
+                and (role or risk in ("editorial_dates", "overlap_abstract", "biography", "endmatter")),
                 "no_role_risk",
             )
             item = key(base)
@@ -219,7 +255,7 @@ def book_edit(edit, ix, pages, visible, original, risks, cache):
                 any(
                     (item[: min(8, len(item))] in key(t) and item[-min(6, len(item)) :] in key(t))
                     or (
-                        risks[i] == "editorial_dates"
+                        risk == "editorial_dates"
                         and len(item) <= 160
                         and bool(re.search(r"\d{4}", base))
                         and any(
@@ -234,7 +270,7 @@ def book_edit(edit, ix, pages, visible, original, risks, cache):
                 ),
                 "unanchored_removal",
             )
-            require(any(ROLE.search(s) for s in sources) or risks[i] == "overlap_abstract", "weak_role")
+            require(role or any(ROLE.search(s) for s in sources) or risk == "overlap_abstract", "weak_role")
         return []
     if op == "excise":
         val = edit["value"]
@@ -259,7 +295,18 @@ def book_edit(edit, ix, pages, visible, original, risks, cache):
         require(2 <= len(keys) <= 12 and len(set(keys)) == len(keys), "invalid_split")
     witness = supports(keys, sources, REF)
     validate_urls(vals, sources)
+    require(not any(_source_role(v, ix, ev) for v in vals), "nonreference_replacement")
     require(connected(key(base), "".join(keys)), "unrelated_replacement")
+    if op == "set" and ordinal(base) is not None and key(base).startswith(keys[0]):
+        # Citing only the first column proves that the prefix exists. It does
+        # not justify losing a publication name or a page range in the next one.
+        suffix = key(base)[len(keys[0]):]
+        if len(suffix) >= 4 and not re.search(r"[.。!?]$", vals[0].strip()):
+            from layoutx.reference_roles import editorial_cut
+            from .reference_options import career_prefix
+            known = editorial_cut(base) or career_prefix(base)
+            represented = any(j != i and key(v) == suffix for j, v in enumerate(original))
+            require((known and key(known) == keys[0]) or represented, "unproven_numbered_cut")
     if op == "set" and single_change(key(base), keys[0]):
         # Never let an isolated one-letter variant overrule two matching
         # readings in the same anchored block, e.g. inside a person's name.
@@ -287,6 +334,16 @@ def validate_drop(edit, visible, changes, original):
     retained = changes.get(other, [original[other]])
     if edit["cause"] == "fragment":
         require(len(a) >= 6 and any(a in key(s) for s in retained), "orphan_fragment")
+        # A full OCR column can swallow several independent entries. It
+        # cannot act as the surviving citation for each swallowed row.
+        for value in retained:
+            whole = key(value)
+            if a not in whole:
+                continue
+            require(len(whole) <= 800, "merged_peer")
+            require(not any(j not in (i, other) and len(token := key(r["text"])) >= 18
+                            and token not in a and token in whole and a not in token
+                            for j, r in visible.items()), "merged_peer")
     else:
         require(any(duplicate(original[i], s) for s in retained), "different_reference")
 
@@ -421,8 +478,33 @@ def degree_only(unit, sources):
     return True
 
 
-def one_field(f, orig, task, answer, ix, risks):
+def _exclude_new_translators(original, values, sources):
+    """An explicit translation credit in a byline does not establish coauthorship."""
+    prior = set(map(key, original))
+    for source in sources:
+        for line in source.splitlines():
+            split = re.search(r"[/／]+(.{1,100}?)옮김|(?:번역|옮긴이)\s*[:：]\s*(.{1,80})", plain(line))
+            if split:
+                credit = key(split[1] or split[2])
+                require(not any(k not in prior and k in credit for k in map(key, values)), "translator_credit")
+
+
+def one_field(f, orig, task, answer, ix, risks, original=None):
     require(type(answer) is dict, "answer_type")
+    if f == REF and task.get("mode"):
+        from .reference_check import MODE, check
+        require(task["mode"] == MODE, "unknown_reference_mode")
+        return check(orig, task, answer, ix, risks)
+    if f == "ABSTRACT" and task.get("mode"):
+        from .korean_extract import MODE, check
+
+        require(task["mode"] == MODE, "unknown_abstract_mode")
+        return check(orig, task, answer, ix, original or {})
+    if f == "ABSTRACT_EN" and task.get("mode"):
+        from .abstract_extract import MODE, check
+
+        require(task["mode"] == MODE, "unknown_abstract_mode")
+        return check(orig, task, answer, ix, original or {})
     kind = answer["action"]
     fields = {"action", "evidence", "reason"}
     if kind == "edit":
@@ -453,6 +535,8 @@ def one_field(f, orig, task, answer, ix, risks):
         verify_measurements(val, sources)
     if f in NUM:
         require(any(val in text for text in sources), "unattested_number")
+    if f == "AUTHOR":
+        _exclude_new_translators(orig, val, sources)
     if f.startswith("AUTHOR"):
         require(all("@" not in it and len(it) <= 120 for it in val), "invalid_author")
     if f == "AFFILIATION":
@@ -578,7 +662,7 @@ def finalize(bundle, req, reply=None):
         return out, log, []
     for f, answer in answers.items():
         try:
-            val, rec = one_field(f, old[f], tasks[f], answer, ix, risks)
+            val, rec = one_field(f, old[f], tasks[f], answer, ix, risks, old)
             out[f] = list(val) if type(val) is list else val
             log[f] = dict(**rec, changed=old[f] != out[f])
         except FAILURES as err:

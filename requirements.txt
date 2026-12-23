@@ -1,3 +1,5 @@
 pypdfium2>=4.20   # PDF 页面渲染(150dpi)
 Pillow>=9.0       # 页图尺寸/合成 demo
 PyMuPDF>=1.24.14  # 韩文 localblocks 读取原刊文字和版面（import fitz）
+PySide6-Essentials>=6.8,<7  # 桌面工作台（Qt Widgets、Qt SVG）
+openpyxl>=3.1               # 实体视图导出 Excel

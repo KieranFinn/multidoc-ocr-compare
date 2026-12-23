@@ -30,10 +30,10 @@ def initial(key,article,pdf,scratch,*,page,disabled=()):
     from .bibliography import Reader
     with fitz.open(pdf) as source:
         reader=Reader(source, page, disabled)
-        return _initial(key,article,pdf,scratch,reader)
+        return _initial(key,article,pdf,scratch,reader,page=page,source=source)
 
 
-def _initial(key,article,pdf,scratch,reader):
+def _initial(key,article,pdf,scratch,reader,*,page=None,source=None):
     """Run the cold front, reference, summary and citation stages in one private workspace."""
     article=Path(article)
     # Legacy PDF crop readers resolve uploads/ next to out/. Keep both in
@@ -82,6 +82,9 @@ def _initial(key,article,pdf,scratch,reader):
     audit["source_boundaries"]=source_boundaries.reconcile(merged,work,str(pdf),disabled=())
     # Finalize the reference sequence before resolving a single body citation.
     reader.complete(merged,audit)
+    if page is not None and source is not None:
+        from . import reference_sections
+        reference_sections.reconcile(merged, audit, page, source)
     extended._write(work,merged)
     save_audit(work,audit)
     from . import links

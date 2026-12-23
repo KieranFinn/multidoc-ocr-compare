@@ -1,6 +1,6 @@
-# KCI document workbench
+# Multilingual document workbench
 
-Documentation is managed in the [KCI documentation centre](docs/README.md).
+Documentation is managed in the [documentation centre](docs/README.md).
 
 - [Core rules](docs/core/RULES.md)
 - [Current architecture](docs/core/ARCHITECTURE.md)

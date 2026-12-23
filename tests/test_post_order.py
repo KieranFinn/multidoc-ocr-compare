@@ -17,7 +17,7 @@ import qc
 import stages
 import workspaces
 from localblocks.fieldgate import Gate
-from localblocks.fieldgate.review import PROMPT
+from localblocks.fieldgate.review import system_prompt as review_system
 from tests.fixtures.offline_ocr import make_demo
 
 
@@ -54,6 +54,7 @@ class PostOrderTest(unittest.TestCase):
         self.events = []
         self.logs = []
         self.prompts = []
+        self.review_events = ["fields"] * 4  # title, author, Korean abstract, remaining tasks
         self.network_fail = None
         self.patch(patch.dict(os.environ, {"KCI_SKIP_NER": ""}))
         self.patch(patch.object(pipeline, "log", lambda *args: self.logs.append(" ".join(map(str, args)))))
@@ -64,7 +65,7 @@ class PostOrderTest(unittest.TestCase):
         self.patch(patch("urllib.request.urlopen", side_effect=AssertionError("network forbidden")))
         self.patch(patch.object(pipeline._io, "CFG_FP", pipeline.CFG_FP))
 
-        # Run the real scorer, then pin one accessible field for a deterministic handoff.
+        # Pin the base pick. Existing policy adds same-page fields above the cutoff.
         score = Gate.decide
 
         def choose(gate, bundle):
@@ -88,18 +89,32 @@ class PostOrderTest(unittest.TestCase):
         self.addCleanup(context.stop)
         return value
 
-    def post(self, channel, prompt, *, system_prompt=None):
-        self.events.append("fields" if system_prompt == PROMPT else "ner")
+    def post(self, channel, prompt, *, system_prompt=None, direct=False, usage=None, timeout=180):
+        is_review = system_prompt is not None
+        if is_review:
+            self.assertIn(system_prompt, (review_system(prompt), review_system(prompt, packed=True)))
+        self.events.append("fields" if is_review else "ner")
         if self.network_fail == "malformed" and system_prompt is None:
             return "invalid JSON"
         if self.network_fail == self.events[-1]:
             raise TimeoutError("offline test timeout")
-        if system_prompt == PROMPT:
+        if is_review:
             self.prompts.append(prompt)
             data = json.loads(prompt)
-            proof = [{"page": 1, "uid": "u0_5", "channel": "dots"}]
-            return json.dumps({"ticket": data["ticket"], "answers": {
-                "JOURNAL": {"action": "keep", "evidence": proof, "reason": "confirmed"}}})
+            answers = {}
+            for field, task in data["tasks"].items():
+                if field == "ABSTRACT" and task.get("mode") == "korean_spans_v1":
+                    self.assertEqual(set(data["tasks"]), {"ABSTRACT"})
+                    self.assertNotIn("current", task)
+                    self.assertIsInstance(data["views"], list)
+                    answers[field] = {"action": "extract", "parts": [2, 3, 4], "reason": "printed paragraphs"}
+                    continue
+                page = task["pages"][0]
+                blocks = data["views"][str(page)]["blocks"]
+                uid, _, _, readings = next(b for b in blocks if b[3] and b[2])
+                proof = [{"page": page, "uid": uid, "channel": next(iter(readings)).split("+")[0]}]
+                answers[field] = {"action": "keep", "evidence": proof, "reason": "confirmed"}
+            return json.dumps({"ticket": data["ticket"], "answers": answers})
         return json.dumps([{"kind": "software", "name": "광학 문자 인식 엔진"}])
 
     def run_pipeline(self, *flags):
@@ -112,7 +127,7 @@ class PostOrderTest(unittest.TestCase):
         old = b'{"entities":[{"name":"previous"}]}'
         self.meta.write_bytes(old)
         self.run_pipeline()
-        self.assertEqual(self.events, ["ner", "classify", "fields", "sync"])
+        self.assertEqual(self.events, ["ner", "classify", *self.review_events, "sync"])
         self.assertEqual((self.article / "_legacy_metadata" / "metadata.json").read_bytes(), old)
         meta, audit = read(self.meta), read(self.audit)
         self.assertEqual(meta["publish_id"], audit["publish_id"])
@@ -136,10 +151,29 @@ class PostOrderTest(unittest.TestCase):
                                 out_root=str(self.out), log=self.logs.append)
         self.assertTrue(result["ok"], result)
         self.assertEqual(list(result["results"]), ["m3", "ner", "layoutx_live", "viewer"])
-        self.assertEqual(self.events, ["ner", "classify", "fields", "sync"])
+        self.assertEqual(self.events, ["ner", "classify", *self.review_events, "sync"])
         load.assert_called_once_with()
-        self.assertEqual(len(call.call_args_list), 2)
+        self.assertEqual(len(call.call_args_list), 1 + len(self.review_events))
         self.assertTrue(all(x.args[0] is self.llm for x in call.call_args_list))
+
+    def test_workbench_independent_model_switches(self):
+        self.llm["ner_lite_auto"] = False
+        self.run_pipeline()
+        for ner in (False, True):
+            for review in (False, True):
+                with self.subTest(ner=ner, review=review):
+                    self.events.clear()
+                    ids = (["ner"] if ner else []) + [stages.ACTIVE_METADATA_ID]
+                    with patch.object(pipeline, "load_cfg", return_value={"llm": self.llm}) as load, redirect_stdout(io.StringIO()):
+                        result = stages.run(self.doc, ids, out_root=str(self.out), field_review=review,
+                                            log=self.logs.append)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(load.call_count, int(ner or review))
+                    self.assertEqual(self.events, (["ner"] if ner else []) + ["classify"]
+                                     + (self.review_events if review else []) + ["sync"])
+                    gate = read(self.audit)["fieldgate"]
+                    self.assertEqual(gate["status"], "received" if review else "local_only")
+                    self.assertEqual(bool(gate["sent"]), review)
 
     def test_ner_network_failure_keeps_previous_product_and_reviews_fields(self):
         self.ner.parent.mkdir(parents=True)
@@ -147,7 +181,7 @@ class PostOrderTest(unittest.TestCase):
         self.ner.write_text(json.dumps({"records": previous}), encoding="utf-8")
         self.network_fail = "ner"
         self.run_pipeline()
-        self.assertEqual(self.events, ["ner", "classify", "fields", "sync"])
+        self.assertEqual(self.events, ["ner", "classify", *self.review_events, "sync"])
         self.assertEqual(read(self.meta)["entities"], previous)
         self.assertEqual(read(self.meta)["chain_failures"], ["ner"])
         self.assertTrue(read(self.ner.with_name("ner_lite_audit.json"))["kept_previous_product"])
@@ -160,7 +194,7 @@ class PostOrderTest(unittest.TestCase):
         self.network_fail = "malformed"
         self.events.clear()
         self.run_pipeline()
-        self.assertEqual(self.events, ["ner", "classify", "fields", "sync"])
+        self.assertEqual(self.events, ["ner", "classify", *self.review_events, "sync"])
         self.assertEqual(self.ner.read_bytes(), previous)
         self.assertEqual(read(self.meta)["entities"], read(self.ner)["records"])
         self.assertEqual(read(self.meta)["chain_failures"], ["ner"])
@@ -172,7 +206,7 @@ class PostOrderTest(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             result = stages.run(self.doc, stages.POST_IDS, out_root=str(self.out),
                                 log=self.logs.append, review_llm=self.llm)
-        self.assertEqual(self.events, ["classify", "fields", "sync"])
+        self.assertEqual(self.events, ["classify", *self.review_events, "sync"])
         self.assertFalse(result["ok"])
         self.assertFalse(result["results"]["ner"]["ok"])
         self.assertTrue(result["results"]["layoutx_live"]["ok"])
@@ -181,7 +215,7 @@ class PostOrderTest(unittest.TestCase):
     def test_field_timeout_keeps_entity_results(self):
         self.network_fail = "fields"
         self.run_pipeline()
-        self.assertEqual(self.events, ["ner", "classify", "fields", "sync"])
+        self.assertEqual(self.events, ["ner", "classify", *self.review_events, "sync"])
         gate = read(self.audit)["fieldgate"]
         self.assertEqual(gate["status"], "unavailable")
         self.assertFalse(gate["changed"])
@@ -229,9 +263,13 @@ class PostOrderTest(unittest.TestCase):
             result = stages.run(self.doc, ["layoutx_live"], out_root=str(self.out),
                                 log=self.logs.append, review_llm=self.llm)
         self.assertTrue(result["ok"], result)
-        self.assertEqual(self.events, ["classify", "fields", "sync"])
-        self.assertEqual(len(self.prompts), 2)
-        self.assertEqual(self.prompts[0], self.prompts[1])
+        self.assertEqual(self.events, ["classify", *self.review_events, "sync"])
+        self.assertEqual(len(self.prompts), 8)
+        self.assertEqual(self.prompts[:4], self.prompts[4:])
+        tasks = [set(json.loads(body)["tasks"]) for body in self.prompts[:4]]
+        self.assertEqual(tasks, [{"TITLE"}, {"AUTHOR"}, {"ABSTRACT"}, {"JOURNAL", "PAGES", "AFFILIATION"}])
+        self.assertEqual(len({json.loads(body)["ticket"] for body in self.prompts}), 4)
+        self.assertEqual(json.loads(self.prompts[2])["tasks"]["ABSTRACT"]["mode"], "korean_spans_v1")
         self.assertEqual(read(self.meta)["entities"], previous)
         self.assertEqual(set(json.loads(self.prompts[1])), {"ticket", "tasks", "views"})
 
