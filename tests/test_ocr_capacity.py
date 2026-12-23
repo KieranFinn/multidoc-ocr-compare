@@ -14,12 +14,18 @@ import workbench_jobs as jobs
 
 
 class Scheduling(unittest.TestCase):
+    def _enter(self, manager):
+        """兼容 3.10：TestCase.enterContext 自 3.11 才有，CI 同时跑 3.10。"""
+        value = manager.__enter__()
+        self.addCleanup(manager.__exit__, None, None, None)
+        return value
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.enterContext(patch.object(crossproc, "LOCK_ROOT", str(self.root / "locks")))
-        self.enterContext(patch.dict(os.environ, {"KCI_API_PARALLEL": "3"}))
+        self._enter(patch.object(crossproc, "LOCK_ROOT", str(self.root / "locks")))
+        self._enter(patch.dict(os.environ, {"KCI_API_PARALLEL": "3"}))
         for name in slots.CHANNELS:
             os.environ.pop("KCI_" + name.upper() + "_PARALLEL", None)
 
