@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QHeaderView, QStyle, QStyledIt
                                QTableView)
 
 import entview
+import qc
 from .theme import colors, icon
 
 # Key, title, compact width. The main table stays readable down to 960 logical px.
@@ -17,11 +18,13 @@ DOCUMENTS = LEADING + (
     ("done_at", "上次完成", 100), ("runs", "历史", 58), ("note", "备注", 72))
 ENTITIES = LEADING + tuple((key, title, max(76, width)) for key, title, width in entview.COLUMNS)
 HEADER_TIPS = {"select": "全选或取消选择当前筛选结果", "channels": "M · MinerU    D · dots.ocr    P · PaddleOCR",
-               "qc": "检查必抽项是否齐全，悬停查看具体缺项", "timing": "历次 OCR 和 LLM 累计耗时",
+               "qc": "检查必抽项，俄语原文缺项或有标注均未通过。悬停查看原因", "timing": "历次 OCR 和 LLM 累计耗时",
                "note": "双击编辑备注", "runs": "悬停查看最近运行记录"}
 STATUS = {
     "完成": ("success", "successBg", "ok"), "运行中": ("blue", "blueBg", "activity"),
     "待续跑": ("warning", "warningBg", "retry"),
+    "云端排队": ("waiting", "waitingBg", "clock"),
+    "已提交": ("blue", "blueBg", "clock"),
     "排队": ("waiting", "waitingBg", "clock"), "失败": ("error", "errorBg", "alert"),
     "缺渠道": ("warning", "warningBg", "alert"), "未完成": ("warning", "warningBg", "clock"),
     "无PDF": ("error", "errorBg", "alert"), "未跑": ("muted", "idleBg", "clock"),
@@ -34,6 +37,8 @@ PROVIDERS = (("mineru", "M", "MinerU", "accent", "successBg"),
 def qc_color(result):
     if not result or result.get("label") == "-":
         return "muted"
+    if result.get("level") == "bad" and "has_manual_note" in result:
+        return "error"
     issues = result.get("issues") or []
     if not issues:
         return "success" if result.get("label") == "✔" else "muted"
@@ -103,6 +108,12 @@ class Documents(QAbstractTableModel):
     def left(self, key):
         return key in ("doc", "note") or self.entities
 
+    def channel_flags(self, doc):
+        live = self.app._channel_details.get(doc)
+        if live is not None:
+            return {key: state == "已有产物" for key, state in live.items()}
+        return self.app.docs[doc].get("ch", {})
+
     def value(self, doc, key):
         app = self.app
         if key == "select":
@@ -122,7 +133,8 @@ class Documents(QAbstractTableModel):
         if key == "language":
             return "—" if unrun else quality.get("language", "未知") if quality else "检查中"
         if key == "channels":
-            return "  ".join(letter if data.get("ch", {}).get(ch) else "—"
+            flags = self.channel_flags(doc)
+            return "  ".join(letter if flags.get(ch) else "—"
                              for ch, letter, *_ in PROVIDERS)
         if key == "ner":
             return "已跑" if data.get("ner") else "未跑"
@@ -144,14 +156,23 @@ class Documents(QAbstractTableModel):
         if role in (Qt.DisplayRole, Qt.AccessibleTextRole):
             return self.value(doc, key)
         if role == Qt.ToolTipRole:
-            if key == "qc":
+            if key in ("qc", "note"):
                 result = self.app._qc_results.get(doc) or {}
-                issues = result.get("issues", [])
-                return "、".join(issues) or self.value(doc, key)
+                issues = result.get("issues", []) if key == "qc" else []
+                header = "、".join(issues) or self.value(doc, key)
+                return "\n".join(x for x in (header, qc.source_details(result)) if x)
             if key == "channels":
-                flags = self.app.docs[doc].get("ch", {})
-                return "\n".join(f"{name}    {'已有产物' if flags.get(ch) else '未获取'}"
-                                 for ch, _, name, *_ in PROVIDERS)
+                live = self.app._channel_details.get(doc, {})
+                flags = self.channel_flags(doc)
+                receipts = self.app.docs[doc].get("receipts", {})
+                lines = []
+                for ch, _, name, *_ in PROVIDERS:
+                    state = live.get(ch) or ("已有产物" if flags.get(ch) else "未获取")
+                    if not live and state == "未获取" and ch in receipts:
+                        sent = time.strftime("%m-%d %H:%M", time.localtime(receipts[ch]))
+                        state = f"上次 {sent} 已提交，云端状态待查询"
+                    lines.append(f"{name}    {state}")
+                return "\n".join(lines)
             if key in ("runs", "state"):
                 history = self.app.hist.get(doc, [])
                 if history:
@@ -225,7 +246,7 @@ class DocumentDelegate(QStyledItemDelegate):
         elif key == "state":
             self._badge(painter, rect, model.value(doc, key))
         elif key == "channels":
-            self._channels(painter, rect, model.app.docs[doc].get("ch", {}))
+            self._channels(painter, rect, model.channel_flags(doc))
         else:
             value = model.value(doc, key)
             font = QFont(option.font)

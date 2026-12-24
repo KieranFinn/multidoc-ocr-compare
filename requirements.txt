@@ -3,3 +3,4 @@ Pillow>=9.0       # 页图尺寸/合成 demo
 PyMuPDF>=1.24.14  # 韩文 localblocks 读取原刊文字和版面（import fitz）
 PySide6-Essentials>=6.8,<7  # 桌面工作台（Qt Widgets、Qt SVG）
 openpyxl>=3.1               # 实体视图导出 Excel
+httpx>=0.28.1,<1            # 桌面 OCR 异步上传、状态查询和结果下载

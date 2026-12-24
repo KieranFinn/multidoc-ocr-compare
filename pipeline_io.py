@@ -10,6 +10,7 @@ INBOX = os.path.join(ROOT, "inbox")
 CFG = None
 EXPLICIT_CFG = None
 DPI = 150
+PADDLE_MODEL = "PaddleOCR-VL-1.8"
 TMAP_MINERU = {"title":"Section-header","text":"Text","paragraph":"Text","list":"Text","image":"Picture","chart":"Picture",
                "image_caption":"Caption","page_header":"Page-header","page_footer":"Page-footer",
                "page_footnote":"Footnote","page_number":"Page-number","table":"Table","table_caption":"Caption","equation":"Formula"}
@@ -552,9 +553,13 @@ def preserve_raw(src, rawd):
         shutil.copy2(src, rawd)
     return sum(len(fs) for _, _, fs in os.walk(rawd))
 
+def paddle_model(meta):
+    return (meta.get("model") or "").strip() or PADDLE_MODEL
+
+
 def fetch_paddle_api(pdf_path, out_dir):
     """PaddleOCR 云端 API: 提交->轮询->转换。产物: page_N.json(归一化块)+page_N.md+api_result.jsonl。
-    需 channels.json 配置 "paddle_api": {"token": "...", "model": "PaddleOCR-VL-1.6"}。返回产物目录或 None。"""
+    模型由 paddle_api.model 指定，未指定时使用 PADDLE_MODEL。返回产物目录或 None。"""
     try:
         cfg = load_cfg()
     except Exception:
@@ -566,7 +571,7 @@ def fetch_paddle_api(pdf_path, out_dir):
     import ssl, urllib.request
     ctx = ssl._create_unverified_context()  # 服务端证书链缺AKI, 严格校验不过(浏览器宽松可通过)
     base = meta.get("base", "https://paddleocr.aistudio-app.com")
-    model = meta.get("model", "PaddleOCR-VL-1.6")
+    model = paddle_model(meta)
     max_wait = int(meta.get("timeout", 900))
 
     def http(req, timeout=60):
@@ -599,11 +604,17 @@ def fetch_paddle_api(pdf_path, out_dir):
     run_spent = 0.0
     last_state = None
     last_net = 0.0
-    t0 = _t.time()
+    deadline = _t.monotonic() + queue_cap
     while True:
-        _t.sleep(5)
+        # Check the deadline even when every poll fails. The error path below
+        # continues immediately and used to keep a provider slot indefinitely.
+        _t.sleep(min(5, max(0, deadline - _t.monotonic())))
+        remaining = deadline - _t.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("paddle 排队总超时(%ds)，未获得解析结果" % queue_cap)
         try:
-            st = http(urllib.request.Request(base + "/api/v2/ocr/jobs/" + job, headers={"Authorization": "Bearer " + token}), 30)["data"]
+            req = urllib.request.Request(base + "/api/v2/ocr/jobs/" + job, headers={"Authorization": "Bearer " + token})
+            st = http(req, min(30, remaining))["data"]
         except Exception as e:
             # 网络抖动不杀渠道: 稀疏日志后继续轮询, 解析计时只认 running 状态
             if _t.time() - last_net > 60:
@@ -625,12 +636,16 @@ def fetch_paddle_api(pdf_path, out_dir):
             break
         if state == "failed":
             raise RuntimeError("解析失败: %s" % st.get("errorMsg"))
-        if _t.time() - t0 > queue_cap:
-            raise RuntimeError("排队总超时(>%ds): 服务端一直没开始解析" % queue_cap)
 
     raw = _net_retry("paddle 结果下载", lambda: urllib.request.urlopen(urllib.request.Request(url), timeout=180, context=ctx).read())
+    return save_paddle_result(raw, out_dir, log, model=model)
+
+
+def save_paddle_result(raw, out_dir, emit, *, model):
+    from pathlib import Path
     os.makedirs(out_dir, exist_ok=True)
-    io.open(os.path.join(out_dir, "api_result.jsonl"), "wb").write(raw)
+    dest = Path(out_dir)
+    (dest / "api_result.jsonl").write_bytes(raw)
     CAT = {"doc_title": "Section-header", "paragraph_title": "Section-header", "text": "Text", "abstract": "Text",
            "footnote": "Footnote", "header": "Page-header", "number": "Page-number", "table": "Table",
            "figure_title": "Caption", "image": "Picture", "chart": "Picture", "formula": "Formula", "vision_footnote": "Caption"}
@@ -646,11 +661,26 @@ def fetch_paddle_api(pdf_path, out_dir):
                 blocks.append({"category": CAT.get(b.get("block_label"), "Text"),
                                "bbox": [round(bb[0]/w, 4), round(bb[1]/h, 4), round(bb[2]/w, 4), round(bb[3]/h, 4)],
                                "text": b.get("block_content", "")})
-            io.open(os.path.join(out_dir, "page_%d.json" % n), "w", encoding="utf-8").write(json.dumps(blocks, ensure_ascii=False))
-            io.open(os.path.join(out_dir, "page_%d.md" % n), "w", encoding="utf-8").write((lp.get("markdown") or {}).get("text", ""))
+            (dest / f"page_{n}.json").write_text(json.dumps(blocks, ensure_ascii=False), encoding="utf-8")
+            (dest / f"page_{n}.md").write_text((lp.get("markdown") or {}).get("text", ""), encoding="utf-8")
             n += 1
-    log("   paddle API 完成: %d 页" % n)
+    (dest / "api_model.txt").write_text(model, encoding="utf-8")
+    emit("   paddle API %s 完成: %d 页" % (model, n))
     return out_dir
+
+
+def paddle_result_title(src):
+    # Existing exports and caches may predate the model marker.
+    if src and os.path.isdir(src):
+        try:
+            with io.open(os.path.join(src, "api_model.txt"), encoding="utf-8") as fp:
+                model = fp.read(128).strip()
+            if re.fullmatch(r"[A-Za-z0-9._-]+", model):
+                return model + "（在线）"
+        except (OSError, UnicodeError):
+            pass
+    return "PaddleOCR"
+
 
 def fetch_dots_api(pdf_path, out_dir):
     """按实例公布的接口获取 dots 页面包，按每页图像尺寸归一化坐标。"""
@@ -663,6 +693,10 @@ def fetch_dots_api(pdf_path, out_dir):
         return None
     from dots_gradio import fetch_zip
     raw = fetch_zip(pdf_path, meta, _multipart_file, _net_retry, log)
+    return save_dots_result(raw, out_dir, cfg, log)
+
+
+def save_dots_result(raw, out_dir, cfg, emit):
     import zipfile
     from pathlib import Path
     from PIL import Image
@@ -706,7 +740,7 @@ def fetch_dots_api(pdf_path, out_dir):
             text = zf.read(entry["json"]).decode("utf-8-sig")
             blocks, salvaged = _parse_page_json(text)
             if salvaged and blocks:
-                log("   dots 第%d页 JSON 损坏，抢救 %d 块，内容可能不全" % (pi + 1, len(blocks)))
+                emit("   dots 第%d页 JSON 损坏，抢救 %d 块，内容可能不全" % (pi + 1, len(blocks)))
             if not blocks and text.strip() not in ("[]", '"[]"'):
                 raise RuntimeError("dots 第%d页 JSON 格式不可用" % (pi + 1))
             image = zf.read(entry["jpg"])
@@ -737,8 +771,23 @@ def fetch_dots_api(pdf_path, out_dir):
         dest.mkdir(exist_ok=True)
         for p in sorted(pending.iterdir(), key=lambda p: p.name == "page_0.json"):
             p.replace(dest / p.name)
-    log("   dots API 完成: %d 页" % len(names))
+    emit("   dots API 完成: %d 页" % len(names))
     return out_dir
+
+
+def mineru_payload(pdf_path, meta, emit, language=None):
+    finfo = {"name": os.path.basename(pdf_path), "is_ocr": bool(meta.get("is_ocr", False))}
+    payload = {"files": [finfo], "model_version": meta.get("model_version", "pipeline")}
+    if str(payload["model_version"]).lower() != "mineru-html":
+        from metapy.document_language import mineru_language
+        pack, reason = language or mineru_language(pdf_path, meta.get("language"))
+        if pack:
+            payload["language"] = pack
+        emit("   MinerU 语言 · %s · %s" % (reason, pack or "使用服务端默认值"))
+    for k in ("enable_formula", "enable_table"):
+        if k in meta:
+            payload[k] = bool(meta[k])
+    return payload
 
 
 def fetch_mineru_api(pdf_path, out_dir):
@@ -767,12 +816,7 @@ def fetch_mineru_api(pdf_path, out_dir):
             return json.loads(r.read().decode())
 
     # 1) 申请上传 URL(参数同官方文档; is_ocr 默认 false, 即非OCR)
-    finfo = {"name": os.path.basename(pdf_path), "is_ocr": bool(meta.get("is_ocr", False))}
-    payload = {"files": [finfo], "model_version": meta.get("model_version", "pipeline"),
-               "language": meta.get("language", "korean")}
-    for k in ("enable_formula", "enable_table"):
-        if k in meta:
-            payload[k] = bool(meta[k])
+    payload = mineru_payload(pdf_path, meta, log)
     j = _net_retry("mineru 申请上传URL", lambda: http_json("POST", base + "/api/v4/file-urls/batch", payload))
     if j.get("code") != 0:
         raise RuntimeError("申请上传URL失败: %s" % j.get("msg"))
@@ -833,9 +877,11 @@ def fetch_mineru_api(pdf_path, out_dir):
 
     # 4) 下载 + 解压(标准 MinerU 输出, adapt_mineru 直接可用)
     raw = _net_retry("mineru 结果下载", lambda: urllib.request.urlopen(urllib.request.Request(zip_url), timeout=600, context=ctx).read())
+    return save_mineru_result(raw, out_dir, cfg, log)
+
+
+def save_mineru_result(raw, out_dir, cfg, emit):
     os.makedirs(out_dir, exist_ok=True)
-    if cfg.get("keep_api_zip"):  # 默认 false 不落盘: 适配器只读解压产物, zip 无读取方(2026-10-30 全量清理验证)
-        io.open(os.path.join(out_dir, "api_result.zip"), "wb").write(raw)
     import zipfile
     zf = zipfile.ZipFile(io.BytesIO(raw))
     # 解压前清空旧内容: 不清理时, 服务端 batch 复用会叠加旧 uuid run 子目录,
@@ -846,18 +892,23 @@ def fetch_mineru_api(pdf_path, out_dir):
             shutil.rmtree(p)
         else:
             os.remove(p)
-    for n in zf.namelist():
-        if ".." in n:
-            continue
-        zf.extract(n, out_dir)
-    log("   mineru API 完成 -> %s" % out_dir)
+    with zf:
+        for n in zf.namelist():
+            if ".." in n:
+                continue
+            zf.extract(n, out_dir)
+    if cfg.get("keep_api_zip"):
+        with io.open(os.path.join(out_dir, "api_result.zip"), "wb") as fh:
+            fh.write(raw)
+    emit("   mineru API 完成 -> %s" % out_dir)
     return out_dir
 
 # ---------------- 配置分层: channels.json(入库, 无密钥) -> channels.local.json(不入库) -> 环境变量 ----------------
 LOCAL_CFG = os.path.join(ROOT, "channels.local.json")   # 本机覆盖层(不入库); 兼容旧名 CFG_LOCAL
 CFG_LOCAL = LOCAL_CFG
 CFG_FP = os.path.join(ROOT, "channels.json")   # main(--channels) 可改指向
-ENV_KEYS = {("mineru_api", "token"): "MINERU_API_TOKEN", ("paddle_api", "token"): "PADDLE_API_TOKEN"}
+ENV_KEYS = {(ch + "_api", "token" + suffix): ch.upper() + "_API_TOKEN" + suffix
+            for ch in ("mineru", "paddle") for suffix in ("", "_2")}
 _ENV_CACHE = {}
 
 
@@ -901,7 +952,19 @@ def load_cfg(fp=None, use_env=True, use_local=True):
                     base[sec] = v
         except Exception as e:
             log("本地覆盖配置读取失败 %s: %s" % (lp, e))
-    return _apply_env(base) if use_env else base
+    if use_env:
+        _apply_env(base)
+    for section in ("mineru_api", "paddle_api"):
+        meta = base.get(section) or {}
+        value = meta.get("token_2")
+        if isinstance(value, str) and value.startswith("dpapi:"):
+            import ocr_credentials
+            try:
+                meta["token_2"] = ocr_credentials.unprotect(value)
+            except (OSError, ValueError):
+                meta["token_2"] = ""
+                log("%s 的 B 路令牌无法解密，请在渠道配置中重新输入" % section)
+    return base
 
 
 def ensure_cfg():

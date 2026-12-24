@@ -1,7 +1,10 @@
 """Offline workbench tests. No production workspace, keys or paid calls."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sqlite3
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 import urllib.error
@@ -36,6 +39,46 @@ class WorkbenchTests(unittest.TestCase):
         for i in range(10):
             c.observe([("a", 1, "ok")]*10, 40+i*10)
         self.assertEqual(c.limit, 8)
+
+    def test_concurrent_first_open_and_lock_retry(self):
+        barrier = threading.Barrier(8)
+
+        def first_open(_):
+            barrier.wait(timeout=5)
+            jobs.Book(self.root).initialize()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(first_open, range(8)))
+        book = jobs.Book(self.root)
+        with book.connect() as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+
+        with patch.object(book, "connect") as connect, patch.object(jobs.time, "sleep") as sleep:
+            sql = connect.return_value.__enter__.return_value
+            sql.execute.side_effect = [sqlite3.OperationalError("database is locked"), Mock()]
+            book.initialize()
+            sleep.assert_called_once()
+            sql.execute.side_effect = sqlite3.OperationalError("disk I/O error")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "disk I/O"):
+                book.initialize()
+            sleep.assert_called_once()
+
+    def test_completed_ocr_excludes_past_attempts_and_other_jobs(self):
+        book = jobs.Book(self.root)
+        self.assertEqual(book.completed_ocr({"a": 10}), set())
+        self.assertFalse(book.path.exists())
+        book.initialize()
+        with book.connect() as db:
+            db.executemany("INSERT INTO requests(doc,ts,stage,channel,status) VALUES (?,?,?,?,?)", [
+                ("a", 9, "acquire", "mineru", "ok"),
+                ("a", 10, "acquire", "dots", "ok"),
+                ("a", 11, "acquire", "dots", "ok"),
+                ("a", 12, "acquire", "paddle", "timeout"),
+                ("a", 13, "ner", "mineru", "ok"),
+                ("b", 14, "acquire", "paddle", "ok"),
+                ("c", 15, "acquire", "dots", "ok"),
+            ])
+        self.assertEqual(book.completed_ocr({"a": 10, "b": 12}), {("a", "dots"), ("b", "paddle")})
 
     def test_transport_retry_cost_and_permanent(self):
         with jobs.scope(self.root, self.job) as s, patch("time.sleep"), patch("urllib.request.urlopen") as send:

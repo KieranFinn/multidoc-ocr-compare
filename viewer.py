@@ -716,6 +716,8 @@ def _mf_dot():
 
 def _abstract_evidence(field, evidence):
     confidence = field.get("confidence") or {}
+    if field.get("uid") and str(confidence.get("source", "")).startswith("ru_"):
+        return field["uid"]
     if confidence.get("uid_body_start"):
         return confidence["uid_body_start"]
     if evidence:
@@ -1045,7 +1047,7 @@ def _meta_cell(meta, pno, audit=None, evidence=None):
            '<div class="mfw">%s</div><div class="pmask"></div></div>' % "".join(out)
 
 
-def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None):
+def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None, *, out_dir=None):
     """metadata 总览横带(只挂第 1 页 section): 实体清单(16 项✓/✗) + 全部抽取字段一览——题录/
     来源(期刊年卷期页)/关键词/摘要(折叠全文)/三类大列表计数(refs/frefs/cspan 全库分布+徽标,
     不展开, 明细在每页横带)。body_chars=unified 正文总字符(实体清单"正文"项判据)。
@@ -1096,27 +1098,57 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None):
                   ("研究软件", _kinds.get("software", 0) > 0),
                   ("科学数据集", _kinds.get("dataset", 0) > 0)]),
     ]
+    _source = qc.source_status(meta, out_dir=out_dir)
+    _states = {name: _source["field_status"][k] for k, name in qc.QC_GROUPS} if _source else {}
+    if _states.get("引文句/脚注") == "not_printed":
+        _states.update({"引文句": "not_printed", "脚注": "not_printed"})
     _cells = ""
     for _gname, _items in _grp_checks:
         _cells += '<span class="ckg">%s</span>' % _gname
-        _cells += "".join('<span class="ck %s">%s %s</span>'
-                          % ("ok" if ok else "no", "✓" if ok else "✗", name)
-                          for name, ok in _items)
+        for name, ok in _items:
+            state = _states.get(name)
+            if state == "not_printed":
+                _cells += '<span class="ck no" title="原文未列，质检未通过">✗ %s</span>' % name
+                continue
+            if not ok and _gname == "引证" and _states.get("引文句/脚注") == "extracted":
+                _cells += '<span class="ck" title="引文句与脚注有任一即可">— %s</span>' % name
+                continue
+            if state:
+                ok = state == "extracted"
+            _cells += '<span class="ck %s">%s %s</span>' % ("ok" if ok else "no", "✓" if ok else "✗", name)
+    if _source:
+        reasons = [s for s in (_source["source_note"], "有人工备注" if _source["has_manual_note"] else "") if s]
+        if any(v in ("missing", "review") for v in _states.values()):
+            reasons.append("必抽字段缺失或待核对")
+        if body_chars < 500:
+            reasons.append("正文不足")
+        if reasons:
+            grp.append(("文档质检", _mf_row("low", None, '<b class="ck no">质检未通过</b>　'
+                                          + esc(" ｜ ".join(reasons)))))
     grp.append(("实体清单", _mf_row("mid", None, _mf_dot() + "<b>实体清单</b> " + _cells)))
+    for label, reason in _source.get("source_absent", {}).items():
+        grp.append(("原文核对", _mf_row("mid", None, "<b>原文未列%s</b>　%s" % (esc(label), esc(reason)))))
+    for warning in _source.get("source_warnings", []):
+        grp.append(("原文核对", _mf_row("mid", None, "<b>刊载说明</b>　" + esc(warning))))
     # —— 题录 ——
     def _pg_hint(f):
         return "" if (f.get("page") or 1) == 1 else '<span class="mftag">证据在第 %d 页</span>' % f["page"]
+
+    def _printed_box(f):
+        box = (f or {}).get("box")
+        if _source and box and len(box) == 4 and f.get("page"):
+            return [f["page"] - 1, *box]
 
     t = meta.get("title") or {}
     if t.get("value"):
         pv, tip = _mf_preview(t["value"], 120)
         grp.append(("题录", _mf_row((t.get("confidence") or {}).get("level", "mid"), _uid(t["value"], t.get("uid")),
-                                 _mf_dot() + "<b>标题</b> " + _pg_hint(t) + pv, tip=tip)))
+                                 _mf_dot() + "<b>标题</b> " + _pg_hint(t) + pv, box=_printed_box(t), tip=tip)))
     te = meta.get("title_en") or {}
     if te.get("value"):
         pv, tip = _mf_preview(te["value"], 120)
         grp.append(("题录", _mf_row((te.get("confidence") or {}).get("level", "mid"), _uid(te["value"], te.get("uid")),
-                                 _mf_dot() + "<b>标题(英)</b> " + _pg_hint(te) + pv, tip=tip)))
+                                 _mf_dot() + "<b>标题(英)</b> " + _pg_hint(te) + pv, box=_printed_box(te), tip=tip)))
     aus = meta.get("authors") or []
     for a in aus:
         nm = a.get("name") or ""
@@ -1147,7 +1179,7 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None):
             # 行带来源行 uid(issue 阶段 _uid0 回填; 页码推断兜底无锚则 None 不可跳)
             grp.append(("来源", _mf_row((f.get("confidence") or {}).get("level", "mid"),
                                     _source_uid(k, f),
-                                    _mf_dot() + "<b>%s</b> %s" % (lab, esc(f["value"])))))
+                                    _mf_dot() + "<b>%s</b> %s" % (lab, esc(f["value"])), box=_printed_box(f))))
             pagination = f.get("pagination") if k == "pages" else None
             if pagination:
                 # The catalogued range can disagree with the folios and the file length.
@@ -1163,6 +1195,9 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None):
     # —— 关键词(韩/英双字段, 2026-11-09 用户拍板: 有双板的都提取) ——
     # 行带 evidence uid(audit.issue.keywords.source*): 点击=跳到原文关键词行所在块并橙框闪烁。
     kw_src = (((audit or {}).get("issue") or {}).get("keywords") or {})
+    if _source:
+        proof = ((audit or {}).get("ru_extraction") or {}).get("evidence") or {}
+        kw_src = {"source": proof.get("keywords"), "source_en": proof.get("keywords_en")}
     kw_lines = meta.get("keywords_lines") or []
 
     def _kw_raw(english):
@@ -1176,19 +1211,21 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None):
         grp.append(("关键词", _mf_row("mid", _uid(_kw_raw(False) or ", ".join(kws),
                                   (kw_src.get("source") or {}).get("uid")),
                                   _mf_dot() + "<b>关键词 %d 个</b> " % len(kws)
-                                  + esc(render_work_titles(", ".join(kws))[:200]))))
+                                  + esc(render_work_titles(", ".join(kws))[:200]), box=_printed_box(kw_src.get("source")))))
     kws_en = meta.get("keywords_en") or []
     if kws_en:
         grp.append(("关键词", _mf_row("mid", _uid(_kw_raw(True) or ", ".join(kws_en),
                                   (kw_src.get("source_en") or {}).get("uid")),
                                   _mf_dot() + "<b>关键词(英) %d 个</b> " % len(kws_en)
-                                  + esc(render_work_titles(", ".join(kws_en))[:200]))))
+                                  + esc(render_work_titles(", ".join(kws_en))[:200]), box=_printed_box(kw_src.get("source_en")))))
     # —— 摘要(折叠全文) ——
     for k, lab in (("abstract", u"摘要"), ("abstract_en", u"摘要(英)")):
         f = meta.get(k) or {}
         if f.get("value"):
             v = f["value"]
             inner = _mf_dot() + "<b>%s</b> " % lab
+            if (f.get("confidence") or {}).get("source") == "ru_printed_lead":
+                inner += '<span class="mftag">原刊篇首提要</span>'
             if (f.get("page") or 1) != 1:
                 inner += '<span class="mftag">证据在第 %d 页</span>' % f["page"]
             if len(v) > 140:
@@ -1198,7 +1235,7 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None):
             else:
                 inner += _texesc(v)
             grp.append(("摘要", _mf_row((f.get("confidence") or {}).get("level", "mid"),
-                                    _abstract_evidence(f, evidence), inner)))
+                                    _abstract_evidence(f, evidence), inner, box=_printed_box(f))))
     # —— 三类大列表: 全库计数 + 分布(明细在每页横带) ——
     refs = meta.get("references") or []
     if refs:
@@ -1448,7 +1485,8 @@ def build_compare_viewer(out_fp, title, sizes, per_ch, src_dirs=None, unified_pa
                 # 实体清单"正文"项判据 = qc.body_text_chars(公共唯一实现)
                 _body = qc.body_text_chars(u for _us in (unified_pages or {}).values()
                                            for u in _us)
-                ov_cell = _meta_overview(meta, audit, ents, _body, meta_evidence) or ""   # 实体并入总览带"实体"分组(RULES §6), 不另起横带
+                out_root = os.path.dirname(os.path.dirname(os.path.abspath(out_fp)))
+                ov_cell = _meta_overview(meta, audit, ents, _body, meta_evidence, out_dir=out_root) or ""
             ch_cells += _meta_cell(meta, p + 1, audit, meta_evidence) or ""
         ch_cells += _entity_cell((ents or {}).get(p + 1)) or ""
         flag = ""

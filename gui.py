@@ -8,6 +8,7 @@
 
 用法:  python gui.py   (或双击 启动GUI.bat)
 """
+import asyncio
 import io
 import json
 import os
@@ -24,6 +25,9 @@ import qc
 import stages
 from workbench_jobs import Book
 import ocr_capacity
+import ocr_credentials
+import pipeline_io
+from desktop.ocr_dispatch import Lanes, Pending
 import workspaces
 import entview
 
@@ -32,7 +36,7 @@ import entview
 if __name__ == "__mp_main__":
     QMainWindow = object
 else:
-    from PySide6.QtCore import Qt, QTimer, QItemSelection, QItemSelectionModel, QSignalBlocker, QUrl
+    from PySide6.QtCore import Qt, QTimer, QItemSelection, QItemSelectionModel, QSignalBlocker, QUrl, Signal
     from PySide6.QtGui import QDesktopServices, QShortcut
     from PySide6.QtWidgets import (QApplication, QFileDialog, QInputDialog, QMainWindow,
                                    QMenu, QMessageBox)
@@ -53,7 +57,7 @@ CH_ZH = {"mineru": "MinerU", "dots": "dots.ocr", "paddle": "PaddleOCR"}
 
 # 质检口径已抽到 qc.py(2026-11-13): 归档要在**搬走产物之前**把质检状态快照进索引,
 # 而归档是 CLI 也能跑的路径, 不能为此把 Qt 拖进依赖链。
-# 判定内容未变: 必抽项齐全性, 缺任一即红, 不看置信度, 三类实体可选。
+# 俄语文档还检查原刊核对标注和人工备注，三类实体仍为可选。
 qc_of = qc.qc_of
 QC_REQUIRED, QC_ONE_OF = qc.QC_REQUIRED, qc.QC_ONE_OF
 QC_OPTIONAL = ("dataset", "funding", "software")   # 实体三类可选, 不参与报红
@@ -65,6 +69,8 @@ def qc_display(qr):
         return "无元数据"
     if issues == ["metadata.json 解析失败"]:
         return "产物损坏"
+    if "has_manual_note" in qr and qr.get("level") == "bad":
+        return "未通过"
     if issues:
         return f"缺 {len(issues)} 项"
     return "通过" if qr.get("label") == "✔" else qr.get("label", "—")
@@ -89,6 +95,8 @@ def save_notes(notes, fp=None):
 
 
 def auto_note(qr):
+    if (qr or {}).get("field_status"):
+        return qr.get("source_note", "")
     issues = set((qr or {}).get("issues") or [])
     notes = []
     if issues & {"期刊", "出版年", "卷", "期"}:
@@ -285,6 +293,7 @@ GUI_LOG_QUEUE_LIMIT = 2048
 
 def keep_run_log(message):
     return (verbose_run_log() or stages.is_log_alert(str(message))
+            or "MinerU 语言 ·" in str(message)
             or (str(message).startswith("[OCR 并发]") and "排队" not in str(message)))
 
 
@@ -390,10 +399,8 @@ def stubborn_retries(doc, hist, miss):
     return worst
 
 
-# 并发: 篇与篇互不依赖(各写自己的 out/<doc>/), 所以能同时跑。
-# 每篇占用独立子进程。文档并发与 OCR、LLM 的共享请求名额分开控制。
-DEFAULT_PARALLEL = ocr_capacity.START + 2
-MAX_PARALLEL = ocr_capacity.MAX_DOCUMENTS
+# 仅控制本地渲染、合并等计算。自动调度的 OCR 请求和排队文档不占这些进程。
+DEFAULT_PARALLEL = 5
 PREFS_FP = os.path.join(ROOT, ".gui_prefs.json")
 
 
@@ -446,6 +453,7 @@ class Runner(object):
 
     def __init__(self, log, parallel=None, out_root=None, history_fp=None):
         self.log = log
+        self.receipts_ready = None
         self.on_result = None
         self.out_root = out_root or OUT
         self.history_fp = history_fp or HIST_FP
@@ -455,8 +463,15 @@ class Runner(object):
         self._review_docs = {}          # out_root -> 已完成、待在队列清空后复核的文档
         self._submitting_batches = 0
         self._automatic = parallel is None
+        self._lanes = Lanes()
+        self._lookups_waiting = set()
+        self._local = set()
+        self._finishing = set()
+        self._closed = False
+        self._wake = asyncio.Event()
+        self._io_loop = None
         try:
-            self.parallel = max(1, min(int(parallel or DEFAULT_PARALLEL), MAX_PARALLEL))
+            self.parallel = max(1, int(parallel or DEFAULT_PARALLEL))
         except (TypeError, ValueError, OverflowError):
             self.parallel = DEFAULT_PARALLEL
         self.lock = threading.Lock()
@@ -471,30 +486,29 @@ class Runner(object):
         self._hist_lock = threading.Lock()   # gui_runs.jsonl 追加: 并发下多线程同时写会交错
         threading.Thread(target=self._loop, daemon=True).start()
 
-    # 热更新(2026-11-12 加的模块级 importlib.reload)已随"一篇一子进程"取消:
-    # 每个任务都在新进程里跑, 天然 import 到磁盘上的最新代码, 不必再靠 mtime 猜。
-    # 这里只留一条提醒 —— 代码改动在**下次任务**生效, 不影响正在跑的进程。
+    # 本地阶段由独立子进程执行。桌面调度器和异步网络客户端随工作台启动加载。
 
-    def submit(self, doc, pdf, ids, trigger="重跑", clear=(), field_review=False, *, force=False):
+    def submit(self, doc, pdf, ids, trigger="重跑", clear=(), field_review=False, *, force=False, lookup=False):
         with self.lock:
-            if self._stop_requested:
+            if self._stop_requested or self._closed:
                 self.log("[停止] %s 未提交：正在等待当前任务跑完" % doc)
                 return False
             if doc in self.queued:
                 self.log("[队列] %s 已有任务在跑/排队, 跳过重复提交" % doc)
                 return False
             if not self.queued:
-                if self._automatic:
-                    self.parallel = DEFAULT_PARALLEL
                 self._batch_start = time.monotonic()
                 self._batch_finished = 0
             self.queued.add(doc)
+            if lookup:
+                self._lookups_waiting.add(doc)
             self._forced.discard(doc)
             if force or clear:
                 self._forced.add(doc)
             self.q.put((doc, pdf, tuple(ids), tuple(clear), trigger, self._generation,
                         self.out_root, self.history_fp, field_review))
             announce = not self._submitting_batches or verbose_run_log()
+        self._signal()
         if announce:
             self.log("[队列] %s 已加入 (%s · %d 段)" % (doc, trigger, len(ids)))
         return True
@@ -503,35 +517,42 @@ class Runner(object):
         with self.lock:
             self._submitting_batches += 1
         try:
-            return sum(self.submit(*job, force=force) for job in jobs)
+            # Do not strand saved receipts behind a full pre-upload queue.
+            saved = Book(self.out_root).receipt_times()
+            def lookup(job):
+                return job[0] in saved and "acquire" in job[2]
+            if saved:
+                jobs = sorted(jobs, key=lambda job: not lookup(job))
+            return sum(self.submit(*job, force=force, lookup=lookup(job)) for job in jobs)
         finally:
             with self.lock:
                 self._submitting_batches -= 1
             self._review_if_idle()
 
     def stop_after_current(self):
-        """取消未启动任务；已启动任务正常跑完。返回 (运行中篇数, 取消排队篇数)。"""
+        """取消未启动的请求，已发出的请求仍写回缓存。"""
         with self.lock:
             if self._stop_requested:
                 return len(self.running), self._stop_cancelled
             self._stop_requested = True
             self._generation += 1
             self._stop_cancelled = 0
-        while True:
-            try:
-                doc, _pdf, _ids, _clear, _trigger, _generation, _out, _hist, _review = self.q.get_nowait()
-            except queue.Empty:
-                break
-            with self.lock:
-                self.queued.discard(doc)
+            while True:
+                try:
+                    job = self.q.get_nowait()
+                except queue.Empty:
+                    break
                 self._stop_cancelled += 1
-            self.q.task_done()
-        with self.lock:
-            running = len(self.running)
+                self._done(job[0], cancelled=True)
+            for item, drained in self._lanes.cancel_waiting():
+                self._stop_cancelled += 1
+                if drained:
+                    self._done(item.doc, cancelled=True)
+            running = len(self.running) + len(self._lanes.ready)
             cancelled = self._stop_cancelled
-            if not running:
-                self._stop_requested = False
-        self.log("[停止] 已取消排队 %d 篇；等待当前 %d 篇跑完" % (cancelled, running))
+            self._stop_requested = bool(self.queued)
+        self._signal()
+        self.log("[停止] 已取消排队 %d 篇，等待当前 %d 篇跑完" % (cancelled, running))
         self._review_if_idle()
         return running, cancelled
 
@@ -543,58 +564,209 @@ class Runner(object):
         with self.lock:
             return self._timing_ocr, self._timing_llm
 
+    def ocr_waits(self):
+        with self.lock:
+            return self._lanes.stats()
+
+    def channel_details(self):
+        with self.lock:
+            return {doc: item.progress() for doc, item in self._lanes.jobs.items()}
+
+    def _remote_waits(self):
+        # Caller holds the runner lock. Keep ownership distinct from actual work.
+        return {doc: state for doc, item in self._lanes.jobs.items()
+                if doc in self.running and (state := item.remote_wait())}
+
+    def cloud_waits(self):
+        with self.lock:
+            return self._remote_waits()
+
+    def _next_local(self):
+        if self._closed and not self.queued:
+            return False
+        if not self._automatic and len(self._local) + len(self._finishing) >= self.parallel:
+            return None
+        # A long merge/NER batch must not prevent other PDFs from reaching the upload queues.
+        if self._lanes.ready and len(self._finishing) < self.parallel:
+            item = self._lanes.ready.popleft()
+            args = item.args
+            self._finishing.add(item.doc)
+        else:
+            # Leave work in the input queue while every provider has a backlog.
+            # As soon as any lane needs work, prepare more, regardless of the
+            # number of documents still waiting for a slower lane.
+            if self._stop_requested or len(self._local) >= self.parallel:
+                return None
+            if not self._lookups_waiting and all(self._lanes.queues.values()):
+                with self.q.mutex:
+                    head = self.q.queue[0] if self.q.queue else None
+                if head and "acquire" in head[2]:
+                    return None
+            try:
+                job = self.q.get_nowait()
+            except queue.Empty:
+                return None
+            doc, pdf, ids, clear, trigger, _, out_root, history_fp, field_review = job
+            self._lookups_waiting.discard(doc)
+            args = (doc, pdf, ids, clear, trigger, out_root, history_fp, field_review)
+            item = None
+            self._local.add(doc)
+        self.running[args[0]] = (args[4], time.time())
+        return (*args, item)
+
+    def _signal(self):
+        loop = self._io_loop
+        if loop is not None:
+            loop.call_soon_threadsafe(self._wake.set)
+
+    def close(self):
+        with self.lock:
+            self._closed = True
+        self._signal()
+
     def _loop(self):
-        """按可用渠道容量放行文档，已启动的任务不受降速影响。"""
-        while True:
+        asyncio.run(self._dispatch())
+
+    async def _dispatch(self):
+        """One event loop per workspace, regardless of the number of remote jobs."""
+        self._io_loop = asyncio.get_running_loop()
+        requests = set()
+        try:
             while True:
-                active = self._active_count()
-                if self._automatic:
-                    self.parallel = ocr_capacity.document_limit() if active else DEFAULT_PARALLEL
-                if active < self.parallel:
-                    break
-                time.sleep(.5)
-            job = self.q.get()
-            if job is None:
-                self.q.task_done()
-                return
-            doc, pdf, ids, clear, trigger, generation, out_root, history_fp, field_review = job
-            with self.lock:
-                if generation != self._generation or self._stop_requested:
-                    self.queued.discard(doc)
-                    self._stop_cancelled += 1
-                    cancel = True
+                self._wake.clear()
+                with self.lock:
+                    claims = list(self._lanes.claims())
+                    args = self._next_local()
+                for channel, item in claims:
+                    task = asyncio.create_task(self._provider(channel, item))
+                    requests.add(task)
+                    task.add_done_callback(requests.discard)
+                if args is False:
+                    return
+                if args:
+                    try:
+                        threading.Thread(target=self._task, args=args, daemon=True).start()
+                    except RuntimeError as exc:
+                        self.log("[异常] %s 未启动: %s" % (args[0], exc))
+                        with self.lock:
+                            self._done(args[0])
+                        self._notify()
+                if args or claims:
+                    await asyncio.sleep(0)
                 else:
-                    self.running[doc] = (trigger, time.time())
-                    cancel = False
-            if cancel:
-                self.q.task_done()
-                self._review_if_idle()
-                continue
-            t = threading.Thread(target=self._task,
-                                 args=(doc, pdf, ids, clear, trigger, out_root, history_fp, field_review), daemon=True)
-            t.start()
+                    await self._wake.wait()
+        finally:
+            self._io_loop = None
+
+    async def _provider(self, channel, item):
+        def log(line):
+            if keep_run_log(line):
+                self.log("[%s] %s" % (item.doc, line))
+
+        def start():
+            with self.lock:
+                if not self._lanes.start(channel, item):
+                    return False
+                self.running.setdefault(item.doc, (item.args[4], time.time()))
+            self._wake.set()
+            return True
+
+        def phase(name):
+            with self.lock:
+                item.phases[channel] = name
+
+        def backlog():
+            with self.lock:
+                return channel in self._lanes.claiming or bool(self._lanes.queues[channel])
+
+        source = retry = None
+        redirected = False
+        deadline = item.retry_deadlines.get(channel)
+
+        def cancelled():
+            return item.cancelled or (deadline is not None and time.monotonic() >= deadline)
+
+        try:
+            from desktop import ocr_http
+            if self.receipts_ready is not None and not self.receipts_ready.is_set():
+                await asyncio.to_thread(self.receipts_ready.wait)
+            source = await ocr_http.fetch(item.request(channel), item.args[5], log,
+                                          cancelled=cancelled, start=start, phase=phase, backlog=backlog)
+            if source is ocr_http.NEEDS_UPLOAD:
+                source = None
+                with self.lock:
+                    redirected = self._lanes.redirect_lookup(channel, item)
+            if not source and not item.cancelled and cancelled():
+                self.log("[警告] %s · %s 等待限流解除超时，保留已有结果" % (item.doc, channel))
+        except ocr_capacity.Rejected as exc:
+            retry = exc.timeout
+        except Exception as exc:
+            self.log("[警告] %s · %s 取数失败 · %s" % (item.doc, channel, exc))
+        finally:
+            if redirected:
+                self._notify()
+            else:
+                self._provider_done(channel, item, source, retry)
+
+    def _provider_done(self, channel, item, source, retry):
+        with self.lock:
+            retrying = (retry is not None and not self._stop_requested
+                        and self._lanes.retry(channel, item, retry))
+            cancelled = not retrying and self._lanes.finish(channel, item, source)
+            if not item.active:
+                self.running.pop(item.doc, None)
+            if cancelled:
+                self._done(item.doc, cancelled=True)
+        if retry is not None:
+            message = "限流未受理，稍后自动重试" if retrying else "限流未受理，停止重试"
+            self.log("[OCR 并发] %s · %s %s" % (item.doc, channel, message))
+        self._notify()
+
+    def _done(self, doc, *, cancelled=False):
+        """Called once under lock for each submit, including paused and cancelled work."""
+        self.queued.discard(doc)
+        self._lookups_waiting.discard(doc)
+        self._forced.discard(doc)
+        self._lanes.jobs.pop(doc, None)
+        self._local.discard(doc)
+        self._finishing.discard(doc)
+        self.running.pop(doc, None)
+        if not cancelled:
+            self._batch_finished += 1
+        self.q.task_done()
+
+    def _notify(self):
+        with self.lock:
+            stopped = self._stop_requested and not self.queued
+            if stopped:
+                self._stop_requested = False
+        self._signal()
+        if stopped:
+            self.log("[停止] 当前任务已跑完，可以重新提交")
+        self._review_if_idle()
 
     def _active_count(self):
         with self.lock:
             return len(self.running)
 
-    def _task(self, doc, pdf, ids, clear, trigger, out_root, history_fp, field_review=False):
+    def _task(self, doc, pdf, ids, clear, trigger, out_root, history_fp, field_review=False, pending=None):
+        result = None
         try:
-            self._run_one(doc, pdf, ids, clear, trigger, out_root, history_fp, field_review)
-        except BaseException as e:   # 单任务异常不许杀死调度线程
+            result = self._run_one(doc, pdf, ids, clear, trigger, out_root, history_fp, field_review, pending)
+        except BaseException as e:
             self.log("[异常] %s 任务抛出: %s" % (doc, e))
         finally:
             with self.lock:
-                self.queued.discard(doc)
-                self.running.pop(doc, None)
-                self._batch_finished += 1
-                stopped = self._stop_requested and not self.running and self.q.qsize() == 0
-                if stopped:
-                    self._stop_requested = False
-            self.q.task_done()
-            if stopped:
-                self.log("[停止] 当前任务已跑完，可以重新提交")
-            self._review_if_idle()
+                if isinstance(result, Pending) and not self._stop_requested:
+                    self._local.discard(doc)
+                    self.running.pop(doc, None)
+                    self._lanes.park(result)
+                else:
+                    cancelled = isinstance(result, Pending)
+                    if cancelled:
+                        self._stop_cancelled += 1
+                    self._done(doc, cancelled=cancelled)
+            self._notify()
 
     def _review_if_idle(self):
         with self.lock:
@@ -608,16 +780,17 @@ class Runner(object):
 
         threading.Thread(target=review, daemon=True).start()
 
-    def _run_one(self, doc, pdf, ids, clear, trigger, out_root=None, history_fp=None, field_review=False):
+    def _run_one(self, doc, pdf, ids, clear, trigger, out_root=None, history_fp=None, field_review=False,
+                 pending=None):
         out_root, history_fp = out_root or self.out_root, history_fp or self.history_fp
-        for ch in clear:
+        for ch in (() if pending else clear):
             for sub in (ch, ch + "_api"):
                 d = os.path.join(out_root, doc, "raw", sub)
                 if os.path.isdir(d):
                     shutil.rmtree(d, ignore_errors=True)
             if verbose_run_log():
                 self.log("[重取] %s 渠道 %s 缓存已清" % (doc, ch))
-        t0 = time.time()
+        t0 = pending.started if pending else time.time()
 
         # 一篇一子进程: 子进程里 stdout/stderr 全部经 queue 回流, 所以这里只需给日志加篇名,
         # 并发时才知道哪一行属于哪篇。pipeline.log 的猴补丁不再需要(全局状态不能跨进程)。
@@ -644,15 +817,21 @@ class Runner(object):
             elif line == "[阶段] %s layoutx 元数据 …" % stages.ACTIVE_METADATA_ID:
                 self.log("[元数据] %s · 开始抽取" % doc)
 
-        res = {"ok": False, "results": {}, "error": ""}
+        job = {"doc": doc, "ids": list(ids), "pdf": pdf, "field_review": field_review,
+               "workbench": bool(pdf), "review_scope": "binary", "force": doc in self._forced,
+               "ocr_scheduling": "independent"}
+        if pending:
+            pending.resume(job)
         try:
-            res = stages.run_one_child({"doc": doc, "ids": list(ids), "pdf": pdf,
-                                        "field_review": field_review, "workbench": bool(pdf),
-                                        "ocr_scheduling": "per_channel",
-                                        "force": doc in self._forced},
-                                       log=_hook, out_root=out_root)
+            res = stages.run_one_child(job, log=_hook, out_root=out_root)
         except Exception as e:   # stages.run_one_child 内部已兜异常; 这里兜它自己(如进程起不来)
             res = {"ok": False, "results": {}, "error": str(e)[:200]}
+        if pending:
+            pending.combine(res)
+        elif res.get("ocr_pending"):
+            args = (doc, pdf, ids, clear, trigger, out_root, history_fp, field_review)
+            res["ocr_pending"]["receipts"] = Book(out_root).receipt_times(doc).get(doc, {})
+            return Pending(args, t0, res)
         resumed = res.get("resumed", [])
         ok = bool(res.get("ok")) and not res.get("incomplete")
         stage_results = res.get("results") or {}
@@ -669,11 +848,12 @@ class Runner(object):
         with self.lock:
             self._timing_ocr += ocr_s
             self._timing_llm += llm_s
+            parallel = len(self.running) if self._automatic else self.parallel
             if stages.needs_signal_review(res):
                 self._review_docs.setdefault(out_root, set()).add(doc)
         rec = {"doc": doc, "trigger": trigger, "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t0)),
                "elapsed_s": int(time.time() - t0), "ok": ok, "err": res.get("error") or None,
-               "selected": list(ids), "resumed": resumed, "incomplete": res.get("incomplete", []), "parallel": self.parallel, "field_review": field_review,
+               "selected": list(ids), "resumed": resumed, "incomplete": res.get("incomplete", []), "parallel": parallel, "field_review": field_review,
                "ocr_s": ocr_s, "llm_s": llm_s, "stage_elapsed": stage_elapsed,
                "stages": {k: ("ok" if v.get("ok") else ("skip" if v.get("skipped") else "fail"))
                           for k, v in stage_results.items()},
@@ -706,13 +886,24 @@ class Runner(object):
         details = stage_results.get(stages.ACTIVE_METADATA_ID, {}).get("log_details") or {}
         gate = details.get("fieldgate")
         if gate:
-            parts.append("二分类命中 %d 项 · AI 送审 %d 项 · 采纳修改 %d 项" % (
+            language = gate.get("language", "韩文")
+            method = "二分类" if language == "韩文" else "OCR 证据筛查"
+            parts.append("%s · %s命中 %d 项 · AI 送审 %d 项 · 采纳修改 %d 项" % (
+                language, method,
                 len(gate.get("requested") or []), len(gate.get("sent") or []),
                 len(gate.get("changed") or [])))
-            outcome = {"local_only": "仅本地判分", "not_required": "无需 AI 复核",
+            outcome = {"local_only": "仅本地筛查", "not_required": "无需 AI 复核",
                        "unconfigured": "AI 未配置", "unavailable": "AI 调用失败",
                        "invalid_json": "AI 答复格式无效", "validation_failed": "复核校验失败",
-                       "gate_failed": "二分类失败"}.get(gate.get("status"))
+                       "gate_failed": "疑点筛查失败"}.get(gate.get("status"))
+            if gate.get("reason") == "no_profile":
+                outcome = "跳过 AI 复核，未匹配语种规则"
+            elif gate.get("reason") == "missing_korean_source":
+                outcome = "跳过韩语复核，缺少标准工作区的原刊 PDF"
+            elif gate.get("reason") == "no_verified_variant":
+                outcome = "未发现可交叉核实的 OCR 候选"
+            elif gate.get("manual"):
+                outcome = "保留原刊，待人工核对 " + "、".join(gate["manual"])
             if outcome:
                 parts.append(outcome)
         if odps_synced:
@@ -742,6 +933,7 @@ class Runner(object):
     def status(self, *, include_channels=True):
         with self.lock:
             docs = sorted(self.running)
+            cloud = len(self._remote_waits())
             stopping = self._stop_requested
             cancelled = self._stop_cancelled
             remaining = len(self.queued)
@@ -751,11 +943,11 @@ class Runner(object):
         if stopping:
             return "正在停止：等待当前 %d 篇跑完 · 已取消排队 %d 篇" % (len(docs), cancelled)
         if remaining:
-            text = "已结束 %d/%d 篇 · 运行 %d · 排队 %d" % (
-                finished, finished + remaining, len(docs), n)
-            text += " · 自动调度 %d 篇" % self.parallel
+            text = "已结束 %d/%d 篇 · 运行 %d · 本地排队 %d · 等待云端 %d" % (
+                finished, finished + remaining, len(docs) - cloud, n, cloud)
+            text += " · 分渠道自动调度" if self._automatic else " · 手动并发 %d 篇" % self.parallel
             if include_channels:
-                text += " · OCR 占用/限额 " + ocr_capacity.summary()
+                text += " · OCR 上传/当前并发 " + ocr_capacity.summary()
             if finished >= 3 and elapsed >= 10:
                 text += " · %.1f 篇/分 · 预计剩余 %s" % (
                     60 * finished / elapsed, fmt_duration(max(1, round(remaining * elapsed / finished))))
@@ -776,19 +968,20 @@ class Runner(object):
 
     def cur_doc(self):
         with self.lock:
-            docs = sorted(self.running)
+            docs = sorted(self.running.keys() - self._remote_waits().keys())
         return (", ".join(docs[:3]) + (" …" if len(docs) > 3 else "")) if docs else ""
 
 
 API_CONFIG_SCHEMA = [
     ("mineru_api", "MinerU 云端 API", [
-        ("token", "Token", "text"), ("model_version", "模型版本", ("pipeline", "vlm", "MinerU-HTML")),
-        ("language", "语言", "text"), ("is_ocr", "启用 OCR（默认关=非OCR）", "bool"),
+        ("token", "Token A", "text"), ("token_2", "Token B", "text"),
+        ("model_version", "模型版本", ("pipeline", "vlm", "MinerU-HTML")),
+        ("language", "识别语言", "text"), ("is_ocr", "启用 OCR（默认关=非OCR）", "bool"),
         ("enable_formula", "公式识别", "bool"), ("enable_table", "表格识别", "bool"),
         ("timeout", "超时（秒）", "int"),
     ]),
     ("paddle_api", "PaddleOCR 云端 API", [
-        ("token", "Token", "text"), ("model", "模型", "text"),
+        ("token", "Token A", "text"), ("token_2", "Token B", "text"), ("model", "模型", "text"),
         ("base", "API 地址", "text"), ("timeout", "超时（秒）", "int"),
     ]),
     ("dots_api", "dots.ocr 云端 API", [
@@ -799,7 +992,7 @@ API_CONFIG_SCHEMA = [
 
 
 def workbench_flow(ids, field_review=False):
-    """Show the actual Korean field-review route in execution order."""
+    """Show the local screening and optional review in execution order."""
     names = {"render": "渲染", "acquire": "OCR 取数", "merge": "合并",
              "unify": "归一化", "m3": "跨页拼接", "ner": "NER 实体抽取",
              "viewer": "查看器"}
@@ -808,7 +1001,7 @@ def workbench_flow(ids, field_review=False):
         if sid not in ids:
             continue
         if sid == stages.ACTIVE_METADATA_ID:
-            steps.extend(["字段抽取", "二分类"])
+            steps.extend(["字段抽取", "疑点筛查（韩语二分类，俄法葡核对 OCR）"])
             if field_review:
                 steps.append("AI 复核疑点")
         else:
@@ -823,17 +1016,20 @@ def workbench_flow(ids, field_review=False):
 def workbench_presets():
     for label, ids in stages.PRESETS:
         if list(ids) == list(stages.ORDER):
-            label = "全流程 · 含 OCR、NER、二分类和 AI 复核"
+            label = "全流程 · 含 OCR、NER 和 AI 复核"
         elif list(ids) == list(stages.LEAN_IDS):
-            label = "本地重提取 · 二分类，不调用 AI"
+            label = "本地重提取 · 筛查疑点，不调用 AI"
         elif list(ids) == list(stages.POST_IDS):
-            label = "NER 实体抽取 + 本地二分类"
+            label = "NER 实体抽取 + 本地筛查"
         yield label, ids, list(ids) == list(stages.ORDER)
-    yield "二分类 + AI 复核（复用 OCR）", stages.LEAN_IDS, True
+    yield "AI 复核（复用 OCR）", stages.LEAN_IDS, True
 
 
 
 class App(QMainWindow):
+    if __name__ != "__mp_main__":
+        reviewAvailabilityChanged = Signal(str)
+
     quality_text = staticmethod(qc_display)
     history_text = staticmethod(history_text)
     run_state = staticmethod(run_state)
@@ -857,6 +1053,10 @@ class App(QMainWindow):
         self.workspace = workspace or self._workspace(self._prefs.get("workspace", "main"))
         self._notes = load_notes(self.workspace.notes)
         self._runners = {}
+        self._receipt_scan = None
+        self._ocr_routes = ocr_credentials.route_names(pipeline_io.load_cfg())
+        self._channel_details = {}
+        self._cloud_waits = {}
         self._events = queue.SimpleQueue()
         self._log_buffer = _LogBuffer()
         self._log_views = {}
@@ -917,6 +1117,7 @@ class App(QMainWindow):
         self._filter_refresh.timeout.connect(self._apply_view)
         self._timers = []
         if autoload:
+            self._recover_receipts(spaces)
             for interval, slot in ((80, self._pump), (1000, self._tick_status), (31000, self._probe_webapp)):
                 timer = QTimer(self)
                 timer.timeout.connect(slot)
@@ -967,9 +1168,39 @@ class App(QMainWindow):
         if key not in self._runners:
             runner = Runner(lambda msg, root=key: self._log(msg, workspace_root=root),
                             out_root=workspace.out, history_fp=workspace.history)
+            runner.receipts_ready = self._receipt_scan
             runner.on_result = lambda doc, pdf, record: self._result_worker(workspace, doc, pdf, record)
             self._runners[key] = runner
         return self._runners[key]
+
+    def _recover_receipts(self, spaces):
+        # Reconcile existing receipts before the first new upload, off the UI thread.
+        roots = []
+        for name in spaces:
+            try:
+                roots.append(self._workspace(name).out)
+            except (ValueError, OSError):
+                continue
+        previous = self._receipt_scan
+        ready = self._receipt_scan = threading.Event()
+        for runner in self._runners.values():
+            runner.receipts_ready = ready
+
+        def restore():
+            try:
+                from desktop import ocr_http
+                if previous is not None:
+                    previous.wait()
+                ocr_http.recover_prefetch(roots)
+            finally:
+                ready.set()
+
+        def done(_, error):
+            if error:
+                self._log("[警告] OCR 历史排队统计未完成 · " + error)
+            self._refresh_activity()
+
+        self._background(restore, done)
 
     def _on_workspace(self, name):
         if not name or name == self.workspace.name:
@@ -998,6 +1229,7 @@ class App(QMainWindow):
         self._prefs["workspace"] = name
         save_prefs(self._prefs)
         self.docs, self.hist, self._qc_results, self._ent_cache = {}, {}, {}, {}
+        self.field_review = False
         self._entity_gen += 1
         self._entity_loading = False
         self.tree.clearSelection()
@@ -1036,6 +1268,7 @@ class App(QMainWindow):
         spaces = [self.workspace_box.itemText(i) for i in range(self.workspace_box.count())]
         name = self._register_workspace(ws, spaces)
         if name not in spaces:
+            self._recover_receipts([name])
             self.workspace_box.addItem(name, name)
         self.workspace_box.setCurrentText(name)
 
@@ -1084,6 +1317,10 @@ class App(QMainWindow):
     @staticmethod
     def _scan(ws):
         docs = scan_docs(ws.uploads, ws.out, ws.ner_root, include_archived=True, arch_root=ws.archive)
+        for doc, times in Book(ws.out).receipt_times().items():
+            if doc in docs:
+                docs[doc]["receipts"] = {ch: t for ch, t in times.items()
+                                         if ch in docs[doc].get("miss", ())}
         return docs, load_history(ws.history)
 
     def refresh(self):
@@ -1128,9 +1365,11 @@ class App(QMainWindow):
         self._qc_generation += 1
         self._qc_pending = sorted(doc for doc, data in self.docs.items() if data.get("state") != "未跑")
         self._qc_revised.clear()
+        self._notes = load_notes(self.workspace.notes)
         # Keep the last known language and quality while rechecking. Resetting these
         # would temporarily hide filtered rows and silently discard their selection.
-        self._qc_results = {doc: self._qc_results[doc] for doc in self._qc_pending if doc in self._qc_results}
+        self._qc_results = {doc: qc.with_manual_note(self._qc_results[doc], self._notes.get(doc))
+                            for doc in self._qc_pending if doc in self._qc_results}
         self._recount()
         self._apply_view()
         self._refresh_activity()
@@ -1176,12 +1415,14 @@ class App(QMainWindow):
                 self._qc_pending = []
                 continue
             previous = self._qc_results.get(doc)
+            result = qc.with_manual_note(result, self._notes.get(doc))
             self._qc_results[doc] = result
             self.qc_checked += int(previous is None)
             self.stats["未通过"] += int(result.get("level") == "bad") - int((previous or {}).get("level") == "bad")
             changed.append(doc)
         if changed:
             self.model.changed(changed)
+            self._sync_buttons()
             if self.filter_box.currentData() in ("异常", "未通过", "特殊") or self.lang_box.currentData() != "全部":
                 if not self._filter_refresh.isActive():
                     self._filter_refresh.start()
@@ -1211,11 +1452,12 @@ class App(QMainWindow):
             history.append(record)
         self._qc_revised.add(doc)
         if result:
-            self._qc_results[doc] = result
+            self._qc_results[doc] = qc.with_manual_note(result, self._notes.get(doc))
         else:
             self._qc_results.pop(doc, None)
         self._recount()
         self.model.changed([doc])
+        self._sync_buttons()
         if self.filter_box.currentData() != "全部" or self.lang_box.currentData() != "全部":
             if not self._filter_refresh.isActive():
                 self._filter_refresh.start()
@@ -1232,9 +1474,11 @@ class App(QMainWindow):
 
     def _display_state(self, doc):
         if doc in self.runner.running:
-            return "运行中"
+            return self._cloud_waits.get(doc, "运行中")
         if doc in self.runner.queued:
             return "排队"
+        if self.docs[doc].get("receipts"):
+            return "待续跑"
         history = self.hist.get(doc)
         if history and not history[-1].get("ok"):
             return run_state(history[-1])
@@ -1251,7 +1495,7 @@ class App(QMainWindow):
                 continue
             state = self._display_state(doc)
             if mode == "运行中":
-                match = state in ("运行中", "排队")
+                match = state in ("运行中", "已提交", "云端排队", "排队")
             elif mode == "异常":
                 match = state in ("失败", "待续跑", "缺渠道", "未完成", "无PDF") or qr.get("level") == "bad"
             elif mode == "缺渠道":
@@ -1342,17 +1586,47 @@ class App(QMainWindow):
         else:
             self.tree.selectAll()
 
+    def _review_block_reason(self, docs):
+        """Only a verified per-language classifier can enable desktop AI review."""
+        if not docs:
+            return "请选择有专属二分类模型的文献，目前仅支持韩语。"
+        if self.runner.is_stopping():
+            return "正在停止排队，暂时无法提交复核。"
+        from metapy.document_language import CODES
+        from localblocks.fieldgate import model_available
+        languages = set()
+        for doc in docs:
+            if not self.docs.get(doc, {}).get("pdf"):
+                return "选中文献缺少原稿 PDF，无法复核。"
+            language = (self._qc_results.get(doc) or {}).get("language")
+            languages.add(CODES.get(language, "unknown"))
+        if languages & {"unknown", "mixed"}:
+            return "选中文献含混合或未识别语种，无法匹配专属二分类模型。"
+        if not all(model_available(code) for code in languages):
+            if languages == {"ko"}:
+                return "韩语二分类模型缺失或校验失败，暂时无法复核。"
+            return "选中文献缺少专属二分类模型，目前仅支持韩语 AI 复核。"
+        return ""
+
     def _sync_buttons(self):
         docs = self._selected()
         n = len(docs)
         runnable = any(self.docs.get(d, {}).get("pdf") for d in docs) and not self.runner.is_stopping()
+        blocked = self._review_block_reason(docs)
+        if blocked and docs:
+            self.field_review = False
         self.btn_rerun.setEnabled(runnable)
         self.btn_rerun.setText(" 一键重跑" if self.stage_ids else " 选择阶段")
         self.btn_rerun.setToolTip(workbench_flow(self.stage_ids, self.field_review) +
                                   "\n默认续跑，按住 Shift 强制执行所选阶段。")
         self.btn_flow.setText(f" {len(self.stage_ids)} 段")
         self.btn_ner.setEnabled(runnable)
-        self.btn_review.setEnabled(runnable)
+        self.btn_review.setEnabled(not blocked)
+        self.btn_review.setToolTip(blocked or "复用 OCR，通过韩语二分类筛查疑点后送审，不执行 NER。")
+        self._sync_review_presets(self._review_actions, blocked)
+        if blocked != getattr(self, "_review_blocked", None):
+            self._review_blocked = blocked
+            self.reviewAvailabilityChanged.emit(blocked)
         self.btn_view.setEnabled(bool(n))
         self.btn_archive.setEnabled(bool(n))
         self.btn_ent_refresh.setEnabled(not self._entity_loading and not self._scanning)
@@ -1456,28 +1730,51 @@ class App(QMainWindow):
         menu.addAction(ui.icon("settings"), "自定义阶段…", self._edit_flow)
         menu.addAction(ui.icon("run"), "执行选中阶段", self._run_selected)
         menu.addSeparator()
-        self._presets(menu)
+        self._review_actions = self._presets(menu)
+
+    @staticmethod
+    def _sync_review_presets(actions, blocked):
+        for action, title, ids in actions:
+            full = list(ids) == list(stages.ORDER)
+            action.setEnabled(full or not blocked)
+            action.setData(not blocked)
+            action.setText("全流程 · 含 OCR、NER，无 AI 复核" if full and blocked else title)
+            action.setToolTip(blocked if blocked and not full else workbench_flow(ids, not blocked))
 
     def _presets(self, menu, doc=None):
-        def submit(ids, title, review):
+        def submit(ids, action):
+            if not action.isEnabled():
+                return
             if doc is not None:
                 # A context-menu preset targets the clicked paper, even when a
                 # whole batch is selected. The toolbar presets act on the batch.
                 self._select_docs([doc])
-            self._run_stages(ids, title, field_review=review)
+            self._run_stages(ids, action.text(), field_review=bool(action.data()))
 
+        actions = []
         for title, ids, review in workbench_presets():
             action = menu.addAction(title)
             action.setToolTip(workbench_flow(ids, review))
-            action.triggered.connect(lambda _, i=list(ids), n=title, r=review: submit(i, n, r))
+            action.triggered.connect(lambda _, i=list(ids), a=action: submit(i, a))
+            if review:
+                actions.append((action, title, ids))
+
+        def refresh():
+            docs = [doc] if doc is not None else self._selected()
+            self._sync_review_presets(actions, self._review_block_reason(docs))
+        refresh()
+        if doc is not None:
+            menu.aboutToShow.connect(refresh)
         menu.setToolTipsVisible(True)
+        return actions
 
     def _edit_flow(self):
         FlowWindow(self).exec()
 
     def _set_stages(self, ids, *, field_review=False):
         self.stage_ids = [sid for sid in stages.ORDER if sid in ids]
-        self.field_review = field_review and stages.ACTIVE_METADATA_ID in ids
+        self.field_review = (field_review and stages.ACTIVE_METADATA_ID in ids
+                             and not self._review_block_reason(self._selected()))
         self._sync_buttons()
 
     def _on_rerun_click(self):
@@ -1499,11 +1796,18 @@ class App(QMainWindow):
         if not ids:
             self._log("[阶段] 未选择任何阶段")
             return
+        docs = self._selected()
+        if field_review:
+            blocked = self._review_block_reason(docs)
+            if blocked:
+                self._sync_buttons()
+                self._log("[复核] " + blocked)
+                return
         self.runner.out_root = self.workspace.out
         self.runner.history_fp = self.workspace.history
         jobs = []
         skipped = []
-        for doc in self._selected():
+        for doc in docs:
             pdf = self.docs.get(doc, {}).get("pdf")
             if not pdf:
                 skipped.append(doc)
@@ -1519,10 +1823,11 @@ class App(QMainWindow):
             self._log("[批量] 跳过 %d 篇(无 PDF 源文件): %s" % (len(skipped), ", ".join(skipped[:5])))
 
     def _rerun_fast(self):
-        self._run_stages(list(stages.LEAN_IDS), "本地重提取 · 二分类")
+        self._run_stages(list(stages.LEAN_IDS), "本地重提取 · 筛查疑点")
 
     def _rerun_review(self):
-        self._run_stages(list(stages.LEAN_IDS), "二分类 + AI 复核", field_review=True)
+        if self.btn_review.isEnabled():
+            self._run_stages(list(stages.LEAN_IDS), "AI 复核", field_review=True)
 
     def _rerun_ner(self):
         self._run_stages(["ner", "viewer"], "NER 实体抽取")
@@ -1564,6 +1869,7 @@ class App(QMainWindow):
     def _display_note(self, doc, qr):
         special_type = (qr or {}).get("special_type")
         note = self._notes.get(doc, "")
+        note = " ｜ ".join(x for x in (note, (qr or {}).get("source_note")) if x)
         if special_type:
             return "特殊 · %s%s" % (special_type, " ｜ " + note if note else "")
         return note
@@ -1593,6 +1899,12 @@ class App(QMainWindow):
             QMessageBox.critical(self, "备注保存失败", str(exc))
             return
         self._notes = notes
+        current = self._qc_results.get(doc)
+        if doc in self.docs and current and "has_manual_note" in current:
+            self._qc_results[doc] = qc.with_manual_note(current, notes.get(doc))
+            self._recount()
+            self._apply_view()
+            self._refresh_activity()
         self.model.changed([doc])
         if win is not None:
             win.accept()
@@ -1690,6 +2002,8 @@ class App(QMainWindow):
 
     def _open_api_config(self):
         ApiConfigWindow(self).exec()
+        self._ocr_routes = ocr_credentials.route_names(pipeline_io.load_cfg())
+        self._refresh_activity()
 
 
     def _open_report(self):
@@ -1784,7 +2098,12 @@ class App(QMainWindow):
         self._exit_after_restart()
 
     def _exit_after_restart(self):
-        QTimer.singleShot(200, lambda: os._exit(0))
+        def exit_workbench():
+            try:
+                ocr_capacity.release_for_restart()
+            finally:
+                os._exit(0)
+        QTimer.singleShot(200, exit_workbench)
 
     @staticmethod
     def _terminate_children():
@@ -1850,7 +2169,7 @@ class App(QMainWindow):
         busy = [r for r in self._runners.values() if r.is_busy()]
         if busy:
             count = sum(r._active_count() for r in busy)
-            if not confirm(self, "任务仍在运行", f"已启动的 {count} 篇会继续跑完，所有工作区尚在排队的任务会被取消。\n确定退出吗？"):
+            if not confirm(self, "任务仍在运行", f"当前运行 {count} 篇。已提交的 OCR 请求会继续取回结果，尚未提交的请求和排队任务会取消。\n确定退出吗？"):
                 event.ignore()
                 return
             for runner in busy:
@@ -1863,7 +2182,7 @@ class App(QMainWindow):
             timer.stop()
         self._filter_refresh.stop()
         for runner in self._runners.values():
-            runner.q.put(None)
+            runner.close()
         super().closeEvent(event)
 
     def _log(self, s, workspace_root=None):
@@ -2000,7 +2319,9 @@ class App(QMainWindow):
         else:
             ocr_total, llm_total = self.runner.timing_totals()
             active = self.runner.cur_doc()
-            text = "正在处理  " + active if active else "自动调度已就绪"
+            text = "正在处理  " + active if active else ("等待渠道调度" if self.runner.is_busy() else "自动调度已就绪")
+            if not active and self._cloud_waits:
+                text = "等待云端处理  %d 篇" % len(self._cloud_waits)
             text += f"      ·      本次累计    OCR  {fmt_duration(ocr_total)}     LLM  {fmt_duration(llm_total)}"
             others = sum(r.is_busy() for r in self._runners.values() if r is not self.runner)
             if others:
@@ -2009,8 +2330,13 @@ class App(QMainWindow):
             self.status_lbl.setToolTip(text)
 
     def _refresh_activity(self):
+        self._cloud_waits = self.runner.cloud_waits()
+        previous, self._channel_details = self._channel_details, self.runner.channel_details()
+        if previous != self._channel_details and not self.entities:
+            self.model.changed(doc for doc in previous.keys() | self._channel_details.keys()
+                               if previous.get(doc) != self._channel_details.get(doc))
         self.activity.update_view(self.runner, self.runner.status(include_channels=False),
-                                  ocr_capacity.summary(), self._scanning)
+                                  self._ocr_routes, self._scanning)
 
     def _tick_status(self):
         self._tick_cost()

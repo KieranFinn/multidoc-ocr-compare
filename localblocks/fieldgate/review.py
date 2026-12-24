@@ -70,7 +70,7 @@ def system_prompt(payload, packed=False):
     return PROMPT + compact.GUIDE if packed else PROMPT
 
 
-def handoff(payload, *, cfg=None, packed=False, direct=False):
+def handoff(payload, *, cfg=None, packed=False, direct=False, system=None):
     """Reuse channel order, credentials, timeouts, retry and fallback from NER.
     Never change NER's global system prompt. Do not record URLs, keys or provider errors.
     """
@@ -82,7 +82,8 @@ def handoff(payload, *, cfg=None, packed=False, direct=False):
         cfg = pipeline.load_cfg().get("llm") or {}
     if not ner_lite.has_configured_channel(cfg):
         return None, dict(status="unconfigured")
-    system = system_prompt(payload, packed)
+    if system is None:
+        system = system_prompt(payload, packed)
     used = {}
     if system not in (PROMPT, PROMPT + compact.GUIDE):
         used["system_sha"] = hashlib.sha256(system.encode()).hexdigest()

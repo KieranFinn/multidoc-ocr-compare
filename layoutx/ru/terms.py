@@ -1,0 +1,216 @@
+"""Russian keywords and English keywords have independent evidence."""
+
+from __future__ import annotations
+
+import re
+from .source import clean, cyr, join, key
+
+KW = re.compile(
+    r"^\s*[*•#\[\]·]*\s*(ключев[ыь]е\s*[сc]лова|[kк][eе]y\s*[- ]?\s*words?)\s*[:：.\-—]*\s*", re.I
+)
+END = re.compile(
+    r"^(?:[0-9]{0,2}\.?\s*(?:введение|заключение|литература|методология|основная часть|introduction)\s*$|"
+    r"(?:для )?цитировани[яе]|citatio[n]|for citation|please cite|JEL\b|JEL[ -]?классификац|"
+    r"references|DOI\b|ORCID|УДК|ББК|Аннотация|Резюме|Abstract|Keywords|Ключевые слова|"
+    r"Благодарности|Статья (?:подготовлена|поступила|принята|выполнена)|"
+    r"Исследование выполнено|©|Acknowledg|Funding[:.]|Received\b|Сведения об автор|Научный руководитель|_{3,}|Автор благодарит|"
+    r"Адрес\b|(?:E[-–]?mail|Рецензия на)\b|(?:www\.|https?://)|Финансирование\s*[:.]|"
+    r"(?:[1-9]\d*)?\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+\s+[А-ЯЁ][а-яё]+(?:вич|вна)\s*[–—-])",
+    re.I,
+)
+
+
+def _clean_terms(raw):
+    s = re.split(
+        r"(?i)\s+(?:цитирование\s*:|для цитирования|for citation|citation\s*:|JEL\b|JEL[- ]?classification|"
+        r"DOI\s*[:.]|УДК\b|Abstract[:.]|аннотация[:.]|Введение\b|©|E-mail\s*:|"
+        r"благодарности[:.]|статья поступила|[1-9]\d*\s*https?:)",
+        raw,
+    )[0]
+    values = []
+    delimiter = ";" if ";" in s and max(map(len, s.split(";"))) <= 125 and s.count(",") <= 2 else ";,"
+    depth = begin = 0
+    parts = []
+    for pos, ch in enumerate(s):
+        if ch in "([«":
+            depth += 1
+        elif ch in ")]»":
+            depth = max(0, depth - 1)
+        elif ch in delimiter and not depth:
+            parts.append(s[begin:pos])
+            begin = pos + 1
+    parts.append(s[begin:])
+    for part in parts:
+        part = clean(part).strip(":.•*; ")
+        if not part or part.isnumeric() or key(part) in ("ключевыеслова", "keywords"):
+            continue
+        if len(part) > 180 or "@" in part or "http" in part.lower():
+            break
+        values.append(part)
+    return values
+
+
+def _candidate(rows, start):
+    line = rows[start]
+    text = line.text
+    index = start + 1
+    if text.lower() in ("ключевые", "key") and index < len(rows):
+        text += " " + rows[index].text
+        index += 1
+    label = KW.match(text)
+    if not label:
+        return
+    parts = [text[label.end() :]]
+    proof = rows[start:index]
+    for nxt in rows[index : index + 55]:
+        prev = proof[-1]
+        if END.search(nxt.text) or re.fullmatch(r"\d{1,4}", nxt.text) and len("".join(parts)) > 5:
+            break
+        if nxt.y < prev.y - 5 or nxt.y > prev.bottom + 23 or nxt.page != prev.page:
+            break
+        if (abs(nxt.size - prev.size) > 2.3 and any(parts)) or (parts[0] and nxt.size > line.size + 1):
+            break
+        if nxt.x > prev.end + 45 and nxt.y < prev.bottom - 3 and nxt.block != prev.block:
+            break
+        if (
+            len("".join(parts)) > 8
+            and (prev.text.endswith(".") and not re.search(r"[А-ЯЁA-Z]\.$", prev.text))
+            and nxt.text[:1].isupper()
+        ):
+            break
+        continued = bool(
+            prev.text.endswith((",", ";", "-"))
+            or (prev.italic and nxt.italic and nxt.text[:1].islower() and abs(prev.size - nxt.size) < 0.3)
+            or re.search(r"(?:^|\s)(?:о|в|по|на|для|of|in|and)$", prev.text, re.I)
+        )
+        if (
+            parts[0]
+            and nxt.size < prev.size - 0.8
+            and prev.size >= 9.8
+            and not (continued and nxt.size >= prev.size - 1.5)
+        ):
+            break
+        if len("".join(parts)) > 8 and nxt.block != prev.block:
+            if (
+                abs(prev.size - nxt.size) > 1.5
+                or nxt.y - prev.bottom > (10 if continued else 5)
+                or nxt.bold
+                and not prev.bold
+                or prev.italic
+                and not nxt.italic
+                or prev.text.endswith(("!", "?"))
+                or (prev.text.endswith(".") and not re.search(r"[А-ЯЁA-Z]\.$", prev.text))
+            ):
+                break
+        if sum(len(x) for x in parts) > 640:
+            break
+        if "@" in nxt.text:
+            break
+        parts.append(nxt.text)
+        proof.append(nxt)
+    raw = join(parts)
+    if line.block < 0:
+        raw = re.split(
+            r"(?<=[а-яё])\s+(?=[А-ЯЁ][а-яё]{2,}\s|По данным\b|В \d{4}\b)|"
+            r"(?<=[a-z])\s+(?=[A-Z][a-z]+,\s+[A-Z]\.)",
+            raw,
+        )[0]
+    values = _clean_terms(raw)
+    if not values:
+        return
+    target = "keywords" if re.search(r"[А-ЯЁа-яё]{2,}", " ".join(values)) else "keywords_en"
+    if target == "keywords_en" and label[1].lower().startswith("ключ") and all(v.isupper() for v in values):
+        # A labelled Russian list can contain exclusively international abbreviations.
+        target = "keywords"
+    return target, values, proof
+
+
+def find(a):
+    results = {}
+    head = range(a.start, min(a.count, a.start + (4 if a.profile == "media" else 2)) + 1)
+    tail = range(max(a.start, a.count - 4), a.count + 1)
+    pages = dict.fromkeys([*head, *tail])
+    for p in range(a.start, a.count + 1):
+        if p not in pages and (
+            len(a.pages[p - 1]["lines"]) < 8
+            or any(
+                re.match(r"^[\s*•#]*(?:ключев|[kк][eе]y\s*[- ]?\s*words?)", l[-1], re.I)
+                for l in a.pages[p - 1]["lines"]
+            )
+        ):
+            pages[p] = None
+    for p in pages:
+        rows = a.rows(p)
+        if len(rows) < 8 or max((len(l.text) for l in rows), default=0) > 1100:
+            rows = a.ocr_lines(p)
+        for index, l in enumerate(rows):
+            if not re.match(r"^[\s*•#]*(?:ключев|[kк][eе]y)", l.text, re.I):
+                continue
+            candidate = _candidate(rows, index)
+            if candidate:
+                field, values, proof = candidate
+                if field not in results or len(results[field][0]) < 2 and len(values) > 2:
+                    results[field] = values, proof
+    if "keywords" not in results:
+        for p in head:
+            for line in a.ocr_lines(p):
+                label = re.search(r"(?i)(?:\bключевые\s+[cс]лова\s*[:：.\-–—*]*\s*)", line.text)
+                if label:
+                    raw = re.split(
+                        r"(?<=[а-яё])\s+(?=[А-ЯЁ][а-яё]{2,}\s|В \d{4}\b)", line.text[label.end() :]
+                    )[0]
+                    items = _clean_terms(raw)
+                    if len(items) > 1 and any(map(cyr, items)) and len(raw) < 650:
+                        results["keywords"] = items, [line]
+                        return results
+    return results
+
+
+def apply(a, meta):
+    values = find(a)
+    if "keywords" in values:
+        items, proof = values["keywords"]
+        pair = re.search(r"\s*\(([a-zA-Z][a-zA-Z ,\-']{25,})\)$", items[-1])
+        if pair and pair[1].count(",") >= 2:
+            items[-1] = items[-1][: pair.start()]
+            values.setdefault("keywords_en", (_clean_terms(pair[1]), proof))
+    instructions = re.match("ПАМЯТКА ДЛЯ АВТОРОВ", (meta.get("title") or {}).get("value") or "", re.I)
+    if instructions:
+        values = {}
+        a.clear(meta, "keywords", "ru_guidelines_example")
+        a.clear(meta, "keywords_en", "ru_guidelines_example")
+    a.terms = values
+    for field in ("keywords", "keywords_en"):
+        if field in values:
+            items, rows = values[field]
+            if field == "keywords_en":
+                # A Cyrillic 'с' in an otherwise Latin word breaks exact search.
+                # The original spelling remains in keywords_lines and the audit quote.
+                items = [
+                    re.sub(r"\b[Сс](?=[a-z]{2,}\b)", lambda m: "C" if m[0] == "С" else "c", item)
+                    for item in items
+                ]
+            a.set(meta, field, items, rows, "ru_labeled_terms")
+        elif field == "keywords" and instructions:
+            a.absent(
+                meta,
+                field,
+                "投稿须知中的关键词字样是格式要求，原文未为本稿列出关键词。",
+                "ru_guidelines_example",
+            )
+        elif field == "keywords" and a.readable_front and not a.has_text(r"ключев[ыь]е\s*[сc]лова"):
+            reason = "核对全文及识别文本，未见俄文关键词表。"
+            if "keywords_en" in values:
+                reason += "单列的英文关键词已另存。"
+            a.absent(meta, field, reason, "ru_no_keyword_list")
+        elif field == "keywords":
+            a.clear(meta, field, "ru_unresolved_keywords")
+            a.flags[field] = "检测到关键词线索，尚未确认本篇俄文词表。"
+        elif cyr(str(meta.get(field))):
+            a.clear(meta, field, "ru_reject_wrong_language")
+    meta["keywords_lines"] = [
+        join([l.text for l in rows])
+        if all(l.block >= 0 for l in rows)
+        else ("Ключевые слова: " if field == "keywords" else "Keywords: ") + "; ".join(items)
+        for field, (items, rows) in values.items()
+    ]

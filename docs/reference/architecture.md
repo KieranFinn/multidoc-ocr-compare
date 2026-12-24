@@ -107,8 +107,8 @@ layoutx 复用 `metapy/` 的解析规则和校验。工作台首次发布前会�
 ## 并发
 
 - `pipeline.main` 用 `ThreadPoolExecutor(max_workers=3)` 并行取三渠道(网络等待为主, GIL 不碍事)。
-- 多篇之间用 `stages.run_batch()` 一篇一子进程并发(默认 5 篇), 日志经 `mp.Queue` 回流主进程。
-  子进程隔离是必要的: `pipeline.log` / `pipeline.CFG` 是模块级全局, 多线程跑不同文档会串台。
-- 共享且失败静默的外部资源由 `crossproc.py` 的跨进程名额限流: LLM 2 路、渠道 API 3 路。
+- 命令行批处理通过 stages.run_batch() 将不同文档放在独立子进程中。每个进程独立加载日志和渠道配置，日志和结果通过管道返回。
+- PySide6 工作台使用 desktop/ocr_dispatch.py 为每个工作区维护三条独立队列。渲染和合并在独立子进程中执行。取数阶段只把缺失的渠道交给 desktop/ocr_http.py。每个工作区运行一个异步事件循环，等待云端结果期间不持有上传名额或文档进程。缓存和任务编号由当前工作区管理，每篇文档只在收齐本轮成功或失败结果后继续一次。
+- ocr_capacity.py 在不同工作区间共享各渠道的上传并发状态。仅在明确设置 KCI_MINERU_PARALLEL、KCI_DOTS_PARALLEL、KCI_PADDLE_PARALLEL 或全局 KCI_API_PARALLEL 时遵守指定限额。默认从每路 3 个上传开始，有积压并且提交健康时增长，遇到限流、繁忙或持续变慢时退让。LLM 继续使用 crossproc.py 的原有调度。
 - `webapp.py` 仍用 `RUN_LOCK` 串行: 它的阶段可视化依赖 `pipeline.main` 的 ①②③ 日志格式,
   改成子进程需要先重做日志协议。

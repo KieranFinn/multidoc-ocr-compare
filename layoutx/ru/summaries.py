@@ -1,0 +1,545 @@
+"""Recover abstract spans between printed boundaries, including unlabeled leads."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import re
+from .source import join, cyr
+
+HEAD = re.compile(r"^[*#\s]*(?:[АA]ннотация|Резюме|Реферат)(?=$|[:.\s—])[*—.\s:]*", re.I)
+EN = re.compile(r"^[*#\s]*(?:Abst?ract\d?|Summary)(?=$|[:.\s—])[*—.\s:]*", re.I)
+STOP = re.compile(
+    r"^(?:(?:\d{1,2}\.?\s*)?(?:введение|вводная часть|литература|заключение|introduction)\s*$|"
+    r"ключевые\s+[cс]лова|key\s*words?\s*[:.]|JEL[:\s]|УДК\b|©|цитирование:|для цитирования|"
+    r"список (?:литературы|источников)|благодарности\b|сведения об авторах|(?:for )?citation[:.]|"
+    r"статья (?:поступила|принята)|references$|DOI\s*[:.]|E-mail\s*:|_{4,}|графическая аннотация|"
+    r"(?:исследование|статья|работа) (?:выполнен[ао]|подготовлен[ао]) (?:при поддержке|за сч[её]т|в рамках))",
+    re.I,
+)
+
+
+def assemble(rows):
+    """Keep PDF reading order inside each column, including printed drop caps."""
+    if not rows:
+        return ""
+    parts = [l.text for l in rows]
+    if len(parts) > 1 and len(parts[0]) == 1 and rows[0].size > 20:
+        # Drop caps can also be a one-character preposition.
+        second = parts[1].split()[0].lower()
+        if parts[0] in "ВСУИКОЯА" and re.match(
+            r"(?:стать|настоя|начале|мир|период|рамк|работ|связи|центр|услови|ходе|"
+            r"качеств|перв|целях|послед|результа|основе|середин|рассматр|нов|"
+            r"развит|контекст|связ|соврем|экономи|научн|област|данно|помощью|"
+            r"прошл|целом|итоге|отлич|сравн|исследован|течени|после|на|"
+            r"сфер|России|междунар|разны|различ|конце|одним|числе|кажд|противополож|"
+            r"эпоху|принятии|фокусе|кризисных)",
+            second,
+            re.I,
+        ):
+            pass
+        elif parts[0] == "A" and second in ("new", "number", "study", "growing", "key", "major", "large"):
+            pass
+        else:
+            parts = [parts[0] + parts[1]] + parts[2:]
+    text = join(parts)
+    text = re.sub(r"\s+([,.;:!?%])", r"\1", text)
+    return re.sub(r"^[:•. \-—]+", "", text).strip()
+
+
+def _ocr(a, page):
+    return len(a.pages[page - 1]["lines"]) < 8 or any(
+        len(row[-1]) > 1250 for row in a.pages[page - 1]["lines"]
+    )
+
+
+def _stream(a, page):
+    if _ocr(a, page):
+        return a.ocr_lines(page)
+    if a.profile == "informatics":
+        return a.lines(page)
+    return a.rows(page)
+
+
+def _between(a, start, end, allow):
+    selected = []
+    for p in range(start[0], end[0] + 1):
+        for l in _stream(a, p):
+            if not start <= (p, l.y) < end or not allow(l):
+                continue
+            if re.match(r"^(?:_+|©|Выпуск №|Issue №|DOI:|E-mail:)", l.text, re.I):
+                continue
+            if STOP.match(l.text) and selected:
+                return selected
+            if l.text.isdigit() and len(l.text) < 5 and (l.y < a.h * 0.13 or l.y > a.h * 0.88):
+                continue
+            selected.append(l)
+    return selected
+
+
+def _marked(a, head, stop, english=False):
+    profile = a.profile
+    prefix = EN if english else HEAD
+    rest = prefix.sub("", head.text)
+    proof = []
+    if rest:
+        proof.append(replace(head, text=rest))
+    start = (head.page, head.y + 1)
+    end = stop or (head.page, a.pages[head.page - 1]["h"] * 0.90)
+    if profile == "world":
+        end = (min(a.count, head.page + 1), a.h * 0.90)
+    if profile == "foresight":
+        end = (head.page, stop[1] - 2 if stop and stop[0] == head.page else a.h * 0.87)
+    sidebar = (
+        profile == "media"
+        and head.x >= 145
+        and head.size == 10
+        and (not stop or a.terms["keywords_en" if english else "keywords"][1][0].x < 140)
+    )
+    if sidebar:
+        end = (head.page, a.h * 0.9)
+    if end < start:
+        end = (head.page, a.h * 0.9)
+
+    def allow(l):
+        info = a.pages[l.page - 1]
+        if l.y > info["h"] * 0.92 or l.y < info["h"] * 0.051:
+            return False
+        if l.block < 0:
+            return (
+                l.y > 116
+                and "©" not in l.text[:3]
+                and not l.text.isdigit()
+                and not l.text.startswith("The image contains")
+            )
+        if profile == "world":
+            return l.size >= 10 and l.x >= 48 and l.y > 55 and not l.text.isdigit()
+        if profile == "informatics":
+            return (
+                l.size >= (8.8 if english else 9.3)
+                and 49 < l.y < info["h"] - 62
+                and l.size < 12
+                and l.x >= 48
+                and not re.search(r"БИЗНЕС-ИНФОРМАТИКА|BUSINESS INFORMATICS", l.text)
+            )
+        if profile == "media":
+            if l.y > 700 and l.size <= 10 and head.size >= 11:
+                return False
+            if l.y > 690 and (
+                l.size > 20 or re.search("Коммуникации.{1,3}Медиа|Communications.{1,3}Media|©", l.text, re.I)
+            ):
+                return False
+            return (
+                (l.page == head.page or l.y > 112)
+                and l.size >= 9.8
+                and (head.x < 150 or l.x > 136)
+                and l.y < 765
+            )
+        if profile == "foresight":
+            return (9.3 <= l.size <= 12.2 or l.size > 19 and len(l.text) == 1) and "@" not in l.text
+        if profile == "corporate":
+            return 11.5 <= l.size <= 12.5 and l.x > 45 and l.bottom - l.y < 24
+        if profile == "sociology":
+            return (
+                (l.x > 140 or l.y > 400 or l.page > head.page)
+                and l.y >= 57
+                and 11.8 <= l.size <= 12.5
+                and l.y < 792
+                and "@" not in l.text
+                and not re.search(r"^(?:gmail\.com|[\w.]+\.ru)$", l.text)
+            )
+        return True
+
+    rows = _between(a, start, end, allow)
+    if profile == "foresight":
+        caps = [l for l in rows if l.size > 20 and len(l.text) == 1]
+        if caps:
+            rows = [caps[0]] + [l for l in rows if l not in caps]
+    for l in rows:
+        if l.page == head.page and l.block == head.block and l.text == head.text:
+            continue
+        if profile == "world" and (l.size > 11.3 or (l.y < 60 and l.page != head.page)):
+            break
+        if profile == "media" and (l.size >= 13 or l.text.startswith("[") and l.y < 120):
+            break
+        if (
+            profile == "media"
+            and (not stop or sidebar)
+            and proof
+            and l.page == proof[-1].page
+            and l.y - proof[-1].bottom > 9
+        ):
+            break
+        if profile == "media" and l.size == 10 and l.bold and len(l.text) < 80 and proof:
+            break
+        if profile == "media" and "@" in l.text or "©" in l.text[:3]:
+            continue
+        if STOP.match(l.text):
+            break
+        if proof and l.page == proof[-1].page and l.block == proof[-1].block and l.text == proof[-1].text:
+            continue
+        if l.block < 0:
+            clean_text = re.split(
+                r"(?i)(?:ключевые\s+[cс]лова|key\s*words?\s*[:.]|для цитирования:)", l.text
+            )[0].strip()
+            if clean_text:
+                proof.append(replace(l, text=clean_text))
+            if len(clean_text) < len(l.text):
+                break
+        else:
+            proof.append(l)
+    return proof
+
+
+def _unmarked(a, stop):
+    profile = a.profile
+    y = max([l.bottom for l in a.title_rows + a.byline_rows if l.page == a.start] or [100])
+    if profile == "school":
+        if not a.title_rows:
+            return []
+        # The signatories of an editorial may occur below its introductory note.
+        y = max(l.bottom for l in a.title_rows)
+        y = max([l.bottom for l in a.byline_rows if l.page == a.start and l.y < y + 25] + [y])
+        first = [l for l in a.first if l.y > y - 1 and l.size >= 9.5]
+        first = first[next((i for i, l in enumerate(first) if len(l.text) > 12), len(first)) :]
+        if (
+            not first
+            or not first[0].italic
+            or re.match(
+                r"^(?:\d+\W|тест|вариант|задани[ея]|задач[аи]|изучив материал|выберите|организаторы|психологический тест)",
+                first[0].text,
+                re.I,
+            )
+        ):
+            return []
+        lead = []
+        for l in first:
+            if not l.italic or l.y > a.h * 0.935:
+                break
+            lead.append(l)
+        if "�" in assemble(lead):
+            for line in a.ocr_lines(a.start):
+                if abs(line.y - lead[0].y) < 12 and (m := re.match(r"\*([^*]{100,})\*", line.text)):
+                    return [replace(line, text=m[1])]
+            return []
+        return lead if len(assemble(lead)) >= 110 else []
+    if profile == "demography" and not stop:
+        stop = (a.start, a.h * 0.84)
+    if profile == "corporate" and not stop:
+        intro = next((l for l in a.first if l.size >= 13 and l.y > y + 90 and l.x > 50 and cyr(l.text)), None)
+        if intro:
+            stop = (intro.page, intro.y)
+    if profile == "foresight" and stop:
+        # Earlier editions use an unlabelled left-hand abstract opposite
+        # the author profiles and a separate, right-hand keywords column.
+        return [
+            l
+            for l in a.rows(1)
+            if 10.7 <= l.size <= 12.3
+            and l.x < a.w * 0.46
+            and l.end < a.w * 0.56
+            and 260 < l.y < a.h * 0.90
+            and not "@" in l.text
+        ]
+    if not stop or stop < (a.start, y) or stop[0] > a.start + 2:
+        return []
+    if profile == "society":
+        return _between(
+            a,
+            (a.start, y - 2),
+            stop,
+            lambda l: (
+                l.size >= 10.9
+                and l.size <= 20
+                and l.y > 43
+                and l.y < a.h * 0.93
+                and not (l.bold and re.match(r"^[А-ЯЁ]\.\s*[А-ЯЁ]\.\d+", l.text))
+                and not l.text.startswith("ЖУРНАЛ «")
+            ),
+        )
+    if profile == "hse":
+        rows = _between(
+            a, (a.start, y - 3), stop, lambda l: 9.7 <= l.size <= 10.4 and l.y >= 115 and l.x > 65
+        )
+        if rows and not rows[-1].text.endswith((".", "!", "?")):
+            last = rows[-1]
+            formula = [
+                l
+                for l in a.rows(last.page)
+                if l.block == last.block
+                and 0 < l.x - last.end < 22
+                and abs(l.y - last.y) < 5
+                and re.fullmatch(r"[A-Za-zА-Яа-я]{1,3}\s*\.?", l.text)
+            ]
+            if len(formula) == 2:
+                base, sub = sorted(formula, key=lambda l: l.x)
+                if sub.size < base.size and base.text.endswith("."):
+                    rows.append(replace(base, text=base.text.rstrip(" .") + "_" + sub.text + "."))
+        return rows
+    if profile == "corporate":
+        credits = [
+            l
+            for l in a.first
+            if l.y > y - 2
+            and l.italic
+            and re.match(r"^(?:Признательность|Статья подготовлена при|Благодарности)", l.text, re.I)
+        ]
+        if credits:
+            y = max(l.bottom for l in credits)
+        return _between(
+            a,
+            (a.start, y - 2),
+            stop,
+            lambda l: (
+                11.8 <= l.size <= 12.1
+                and l.y >= 24
+                and l.x > 45
+                and l.y < 745
+                and l.bottom - l.y < 24
+                and "©" not in l.text
+            ),
+        )
+    if profile == "sociology":
+        # Side biographies can extend over multiple pages but never into the
+        # italic synopsis column. Do not treat their bottom edge as the title.
+        start = max([l.y for l in a.title_rows] or [80]) + 1
+        return _between(
+            a,
+            (a.start, start),
+            stop,
+            lambda l: l.y >= 57 and (l.x > 145 or l.page > a.start) and 11.8 <= l.size <= 12.5 and l.y < 792,
+        )
+    if profile == "demography":
+        lead = _between(a, (a.start, y - 1), stop, lambda l: 9.6 <= l.size <= 10.5 and l.italic)
+        for i, l in enumerate(lead):
+            if re.match(r"^В Круглом столе", l.text) and i > 0:
+                return lead[:i]
+        return lead
+    return []
+
+
+def _continued_ocr(a, line, text):
+    """Separate a repeated running title and copyright from a merged OCR block."""
+    headers = [l.text for l in a.ocr_lines(1) if l.text.startswith("[") and l.y < 106]
+    footer = re.search(r"©\s*Коммуникации\.\s*Медиа\.\s*Дизайн", text)
+    if not headers or not footer:
+        return [replace(line, text=text)]
+    first = replace(line, text=text[: footer.start()].strip())
+    for l in a.ocr_lines(2) if a.count > 1 else []:
+        title = headers[0]
+        if (
+            len(title) > 30
+            and len(l.text) > len(title)
+            and l.text[len(title)] == " "
+            and sum(a != b for a, b in zip(title, l.text)) <= 2
+        ):
+            continuation = l.text[len(headers[0]) :].strip()
+            if continuation:
+                return [first, replace(l, text=continuation)]
+    return [first]
+
+
+def _english_intro(a, until):
+    """Unlabelled translations set between the English byline and its own word list."""
+    if not until or a.profile not in ("society", "hse", "demography"):
+        return []
+    pages = range(max(a.start, until.page - 1), until.page + 1)
+    rows = [l for p in pages for l in a.lines(p) if (p, l.y) < (until.page, until.y - 2)]
+    if a.profile == "demography":
+        band = []
+        for l in reversed(rows):
+            if l.y < 55 or l.y > a.h * 0.92 or l.text.isdigit():
+                continue
+            if 9.6 <= l.size <= 10.5 and l.italic:
+                band.append(l)
+            elif band or len(l.text) > 10:
+                break
+        return list(reversed(band))
+    low, high = (9.65, 10.45) if a.profile == "hse" else (11.6, 20.2)
+    rows = [
+        l
+        for l in rows
+        if l.y > 45
+        and l.y < a.h * 0.94
+        and not l.text.isdigit()
+        and not re.match(r"(?i)^key\s*words?\s*[:.]", l.text)
+        and (low <= l.size <= high or "@" in l.text)
+    ]
+    starts = []
+    for n, l in enumerate(rows):
+        if "@" in l.text or not re.match(r"^[A-Z0-9«“(]", l.text) or len(l.text) < 9:
+            continue
+        if a.profile == "society" and (l.x < 48 or l.x > 100):
+            continue
+        if a.profile == "hse" and l.x > 172:
+            continue
+        prev = rows[n - 1] if n else None
+        if not prev or prev.page != l.page or l.y - prev.bottom > 5 or "@" in prev.text:
+            starts.append(n)
+    email = max((i for i, l in enumerate(rows) if "@" in l.text), default=-1)
+    for n in starts:
+        if n <= email:
+            continue
+        band = rows[n:]
+        text = assemble(band)
+        if text[:25].isupper() or re.search(r"(?i)\b(?:ph\.?d\b|supervisor\b)", text[:80]):
+            continue
+        if (
+            re.search("[А-Яа-яЁё]{3}", text[:110])
+            or re.search(r"https?://", text[:200])
+            or re.match(r"^[A-Z][a-z-]+ [A-Z][a-z-]+ ?[-–—]", text)
+        ):
+            continue
+        if re.search(
+            r"(?i)(?:\b(?:Faculty|Department) of\b|^.{0,50}\b(?:student|professor|associate|postgraduate)\b|^.{0,38}\bUniversity\b)",
+            text[:130],
+        ):
+            continue
+        if appropriate(text, True) and len(text) <= 5600:
+            return band
+    return []
+
+
+def find(a, english=False):
+    values = a.terms.get("keywords_en" if english else "keywords")
+    until = values[1][0] if values else None
+    stop = (until.page, until.y - 2) if until else None
+    pattern = EN if english else HEAD
+    if english:
+        if a.profile in ("hse", "demography", "society"):
+            return _english_intro(a, until)
+        if a.profile == "media":
+            pattern = re.compile(r"^(?:[АA]ннотация|Abstract|Summary)(?=$|[:.\s—])[*—.\s:]*", re.I)
+            if until and _ocr(a, until.page):
+                # OCR can place "Abstract" at the end of a merged biography/text box.
+                for p in range(max(1, until.page - 1), until.page + 1):
+                    for l in a.ocr_lines(p):
+                        if (p, l.y) >= stop:
+                            continue
+                        m = re.search(r"(?:\S+@\S+\s+|^)(The (?:article|paper|study) .{90,})", l.text, re.I)
+                        if m:
+                            raw = re.split(r"\s+(?:##\s*)?Abstract\s*:", m[1], flags=re.I)[0]
+                            return _continued_ocr(a, l, raw)
+        if not until:
+            if a.profile != "media":
+                return []
+            pages = range(max(a.start, a.count - 5), a.count + 1)
+        else:
+            pages = range(max(a.start, until.page - 2), until.page + 1)
+    else:
+        pages = range(a.start, min(a.count, a.start + 4 if a.profile == "media" else a.start + 1) + 1)
+    if a.profile == "society" and not english and not until:
+        return []
+    if not english and a.profile == "media":
+        if _ocr(a, 1):
+            for l in a.ocr_lines(1):
+                label = re.search(r"(?i)аннотаци[яи]\s*[:.]\s*", l.text)
+                if label and len(l.text) > 300:
+                    s = re.split("Ключевые слова", l.text[label.end() :], flags=re.I)[0]
+                    if len(s) > 100:
+                        return _continued_ocr(a, l, s.strip())
+                if l.y < 105 and l.text.startswith("Статья посвящена") and "аннотация" in a.full.lower():
+                    return _continued_ocr(a, l, l.text)
+        pattern = re.compile(
+            r"^(?:[АA]ннотация|Резюме|Реферат|ОТ РЕДАКЦИИ|Abstract)(?=$|[:.\s—])[*—.\s:]*", re.I
+        )
+    if not english and a.profile in ("school", "society", "hse", "corporate", "sociology", "demography"):
+        return _unmarked(a, stop)
+    for p in pages:
+        for line in _stream(a, p):
+            if pattern.match(line.text) and (
+                not english
+                or not stop
+                or (p, line.y) < stop
+                or (a.profile == "media" and line.x > 145 and until.x < 140 and p == until.page)
+            ):
+                if english and stop and p < until.page and a.profile == "foresight":
+                    continue
+                if a.profile == "society" and not english:
+                    continue
+                proof = _marked(a, replace(line, text=pattern.sub("", line.text)), stop, english)
+                if not english and EN.match(line.text) and not cyr(assemble(proof)):
+                    continue
+                if english and not appropriate(assemble(proof), True):
+                    continue
+                if len(assemble(proof)) >= 44:
+                    return proof
+    if english and a.profile == "sociology" and until:
+        rows = _stream(a, until.page)
+        intro = next(
+            (
+                l
+                for l in rows
+                if l.x > 145 and l.y < until.y and re.match("This (?:review|article|paper) ", l.text)
+            ),
+            None,
+        )
+        if intro:
+            return _between(
+                a, (intro.page, intro.y), stop, lambda l: 11.8 <= l.size <= 12.5 and (l.x > 145 or l.y > 400)
+            )
+    if not english:
+        return _unmarked(a, stop)
+    return []
+
+
+def appropriate(s, english):
+    letters = sum(ch.isalpha() for ch in s)
+    ratio = len(re.findall("[А-ЯЁа-яё]", s)) / max(1, letters)
+    return (
+        len(s) >= 45
+        and len(s) < 8000
+        and (ratio < 0.07 if english else ratio > 0.42 or s.startswith("Рецензия на:"))
+        and not re.search(r"[\w.]+@[\w.-]+\.[a-z]{2,}", s, re.I)
+        and len(re.findall(r"\w+", s)) > 6
+    )
+
+
+def _absence(a, meta):
+    """Require an independently readable opening plus a negative full-text check."""
+    title = (meta.get("title") or {}).get("value") or ""
+    if not a.readable_front:
+        return
+    if re.match("ПАМЯТКА ДЛЯ АВТОРОВ", title, re.I):
+        return "投稿须知中的摘要字样是格式要求，原文未为本稿单列摘要。"
+    if a.has_text(r"\b(?:[аa]ннотация|резюме|реферат)\s*[:.]|\b[аa]ннотация\b"):
+        return
+    if a.profile == "school":
+        return "教学或栏目材料，核对篇首和全文后未见独立的俄文摘要或提要。"
+    if a.profile == "media" and re.search("РАСШИФРОВКА ВЫСТУПЛЕНИЯ", a.full, re.I):
+        return "发言实录在署名后直接进入讲话，未单列俄文摘要。"
+    if a.terms.get("keywords"):
+        return
+    if a.profile == "media" and a.has_text(r"\bAbstract\s*[:.]"):
+        return "原刊另附英文摘要，俄文部分直接进入正文，未单列俄文摘要。"
+    if a.profile in ("society", "media", "foresight", "hse", "world", "corporate", "sociology", "demography"):
+        return "核对题名、署名后的正文起点及全文，未见单列的俄文摘要。"
+
+
+def apply(a, meta):
+    for english in (False, True):
+        field = "abstract_en" if english else "abstract"
+        proof = find(a, english)
+        value = assemble(proof)
+        if appropriate(value, english):
+            rule = "ru_abstract_en" if english else "ru_abstract"
+            if not english and a.profile in (
+                "school",
+                "hse",
+                "society",
+                "corporate",
+                "sociology",
+                "demography",
+            ):
+                rule = "ru_printed_lead"
+            a.set(meta, field, value, proof, rule)
+            meta[field]["from_tail"] = proof[0].page > a.start + 2
+        elif not english:
+            non_russian = not proof or len(re.findall("[А-Яа-яЁё]", value)) < len(value) * 0.08
+            reason = _absence(a, meta) if non_russian else None
+            if reason:
+                a.absent(meta, field, reason, "ru_no_abstract_band")
+            else:
+                a.clear(meta, field, "ru_unresolved_abstract")
+                a.flags[field] = "摘要区内容或版面需核对。"
+        else:
+            a.clear(meta, field, "ru_reject_wrong_summary")

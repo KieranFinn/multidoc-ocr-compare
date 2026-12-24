@@ -17,7 +17,7 @@
   "y_off": 8,
   "_calib_note": "API content_list_v2 的 bbox 空间(与历史桌面版 1034x1012 差~1.6%, 故单列); 偏移为150dpi页图像素",
   "model_version": "vlm",
-  "language": "korean",
+  "language": "auto",
   "is_ocr": false,
   "timeout": 1800,
   "_note": "MinerU 云端 API(file-urls/batch 签名上传 -> 裸PUT -> 轮询 -> zip)。这是 MinerU 唯一获取方式(桌面版 CDP 驱动 2026-11-13 移除); raw\\mineru_api 有 content_list_v2 则优先复用。token 失效(A0202)时更新。",
@@ -50,7 +50,7 @@
  "paddle_api": {
   "token": "",
   "run_timeout": 300,
-  "model": "PaddleOCR-VL-1.6",
+  "model": "PaddleOCR-VL-1.8",
   "timeout": 900,
   "_note": "PaddleOCR 云端 API(异步jobs)。inbox 有 <doc>__paddle 产物时优先用产物, 否则自动走API。token 失效(401)时更新此处。",
   "queue_timeout": 7200

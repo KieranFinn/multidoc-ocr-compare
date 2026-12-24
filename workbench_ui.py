@@ -1,6 +1,7 @@
 """PySide6 layout and status widgets for the multilingual document workbench."""
 import re
 import time
+from math import ceil
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat
@@ -13,6 +14,7 @@ from desktop.table import DocumentTable, Documents, PROVIDERS
 from desktop.theme import (application, apply_theme, colors,
                            box, button, icon, label, rule)
 from metapy.langid import LABELS
+import ocr_capacity
 
 
 def combo(choices, width=None):
@@ -74,20 +76,24 @@ class Sidebar(QFrame):
         self._nav("ODPS 差异报告", "report", app._open_report)
         self._nav("浏览器工作台", "web", app._open_webapp)
         layout.addStretch(1)
-        meters, stack = box(margins=(7, 0, 7, 12), gap=7)
+        meters, stack = box(margins=(7, 0, 7, 12), gap=5)
         title, line = box(horizontal=True)
         line.addWidget(label("OCR 渠道", "sideTitle"))
         line.addStretch()
-        line.addWidget(label("占用 / 限额", "sideSmall"))
+        self.prefetch_label = label("", "sideSmall")
+        line.addWidget(self.prefetch_label)
         stack.addWidget(title)
         self.providers = []
+        self.provider_names = {}
+        self.queue_labels = {}
         for key, _, name, tone, _ in PROVIDERS:
             item, line = box(horizontal=True, gap=6)
             dot = label("", "dot")
             dot.setFixedSize(7, 7)
             dot.setProperty("tone", tone)
             line.addWidget(dot)
-            line.addWidget(label(name, "provider"))
+            self.provider_names[key] = label(name, "provider")
+            line.addWidget(self.provider_names[key])
             value = label("—", "provider")
             line.addStretch()
             line.addWidget(value)
@@ -97,6 +103,11 @@ class Sidebar(QFrame):
             meter.setFixedHeight(4)
             meter.setProperty("tone", tone)
             stack.addWidget(meter)
+            detail = label("", "sideSmall")
+            detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            detail.hide()
+            stack.addWidget(detail)
+            self.queue_labels[key] = detail
             self.providers.append((key, value, meter))
         self.wide.append(meters)
         layout.addWidget(meters)
@@ -160,15 +171,86 @@ class Sidebar(QFrame):
         QToolTip.showText(self.ocr_button.mapToGlobal(self.ocr_button.rect().topRight()),
                           self.ocr_button.toolTip(), self.ocr_button)
 
-    def set_capacity(self, summary):
-        values = {k: (int(a), int(b)) for k, a, b in re.findall(r"(\w+) (\d+)/(\d+)", summary)}
+    def set_capacity(self, routes, stats):
+        snapshot = ocr_capacity.cloud_snapshot()
+        if snapshot is None:
+            snapshot = getattr(self, "_last_cloud", {})
+        self._last_cloud = snapshot
+        total = sum(row.get(state, 0) for row in snapshot.values()
+                    for state in ("upload", "unconfirmed", "queued"))
+        lines = []
+        names = {key: name for key, _, name, _, _ in PROVIDERS}
         for key, value, meter in self.providers:
-            active, cap = values.get(key, (0, 0))
-            value.setText(f"{active} / {cap}" if cap else "—")
-            meter.setRange(0, max(1, cap))
-            meter.setValue(min(active, cap))
-            meter.setToolTip(f"{key}  已占用 {active}，限额 {cap}" if cap else summary)
-        self.ocr_button.setToolTip("OCR 渠道占用\n" + summary.replace(" · ", "\n"))
+            pair = (key, key + ":B")
+            active, unknown, queued, processing = (
+                sum(snapshot.get(lane, {}).get(state, 0) for lane in pair)
+                for state in ("upload", "unconfirmed", "queued", "running"))
+            used = active + unknown + queued
+            cap = ocr_capacity.PREFETCH_PER_CHANNEL
+            waiting = sum(s[key].waiting for s in stats)
+            cloud = sum(s[key].cloud for s in stats)
+            unmonitored = max(0, unknown + queued + processing - cloud)
+            downloads = sum(s[key].downloads for s in stats)
+            wait = max((s[key].wait_seconds for s in stats), default=0)
+            runtime = max((s[key].elapsed for s in stats), default=0)
+            lanes = {"A" if lane == key else "B": lane for lane in routes.get(key, ())}
+            if tuple(lanes) == ("A",):
+                lanes = {}
+            self.provider_names[key].setText(names[key] + (" ×2" if len(lanes) == 2 else ""))
+            pauses = {letter: ceil(ocr_capacity.delay(lane)) for letter, lane in lanes.items()}
+            pause = min(pauses.values()) if lanes else ceil(ocr_capacity.delay(key))
+            value.setText(f"{used} / {cap}")
+            meter.setRange(0, cap)
+            meter.setValue(min(used, cap))
+            detail = self.queue_labels[key]
+            counts = (("本地", waiting), ("解析中", processing), ("下载", downloads))
+            choices = (
+                "  ·  ".join(f"{name} {n}" for name, n in counts if n or (name == "解析中" and used)),
+                "  ".join(f"{name}{n}" for name, n in counts if n),
+                " ".join(f"{name}{n}" for name, n in counts if n and name != "下载"),
+            )
+            width = meter.width()
+            shown = next((s for s in choices if detail.fontMetrics().horizontalAdvance(s) <= width),
+                         detail.fontMetrics().elidedText(choices[-1], Qt.ElideRight, width))
+            if pause and waiting:
+                shown = f"本地 {waiting} · 暂缓 {self.app.duration(pause)}"
+            if used >= cap and unmonitored and key != "dots":
+                shown = f"待续查 {unmonitored} · 解析中 {processing}"
+            elif waiting and total >= ocr_capacity.PREFETCH_TOTAL and used < cap:
+                shown = f"预排已满 · 解析中 {processing}"
+            detail.setText(detail.fontMetrics().elidedText(shown, Qt.ElideRight, width))
+            detail.setVisible(bool(shown))
+            tip = f"{names[key]}  提前排队 {used} / {cap}  ·  解析中 {processing}"
+            tip += f"\n上传中 {active}  ·  待确认 {unknown}  ·  云端排队 {queued}"
+            if unmonitored and key != "dots":
+                tip += f"\n待续查 {unmonitored} 篇。选中对应工作区的待续跑文献，重新取数可续查原任务。"
+            if used >= cap or total >= ocr_capacity.PREFETCH_TOTAL:
+                tip += "\n预排已满，暂停新增上传。查询、解析和下载继续。"
+            for letter, lane in lanes.items():
+                row = snapshot.get(lane, {})
+                tip += (f"\n{letter} 路  上传 {row.get('upload', 0)}  ·  待确认 {row.get('unconfirmed', 0)}"
+                        f"  ·  云端排队 {row.get('queued', 0)}  ·  解析中 {row.get('running', 0)}")
+                if pauses[letter]:
+                    tip += f"  ·  暂缓 {self.app.duration(pauses[letter])}"
+            tip += f"\n本次云端等待结果 {cloud} 篇 · 下载 {downloads} 篇"
+            if runtime:
+                tip += f" · 最久运行 {self.app.duration(runtime)}"
+            tip += f"\n本地排队 {waiting} 篇"
+            if waiting:
+                tip += f" · 最久等待 {self.app.duration(wait)}"
+            if pause:
+                tip += f"\n服务繁忙或限流，{self.app.duration(pause)} 后恢复提交"
+            lines.append(tip)
+            detail.setToolTip(tip)
+            self.provider_names[key].setToolTip(tip)
+            value.parentWidget().setToolTip(tip)
+            value.setToolTip(tip)
+            meter.setToolTip(tip)
+        self.prefetch_label.setText(f"预排 {total}/{ocr_capacity.PREFETCH_TOTAL}")
+        description = (f"全部工作区提前排队 {total} / {ocr_capacity.PREFETCH_TOTAL}\n"
+                       "上传中、待确认和云端排队占位。开始解析后立即腾出名额，下载也不占位。")
+        self.prefetch_label.setToolTip(description)
+        self.ocr_button.setToolTip(description + "\n\n" + "\n\n".join(lines))
 
     def adapt(self, compact):
         if self.compact == compact:
@@ -240,11 +322,13 @@ class Activity(QFrame):
             self.metrics.append((image, text, number))
         self._mode = None
 
-    def update_view(self, runner, report, summary, scanning):
-        self.app.sidebar.set_capacity(summary)
+    def update_view(self, runner, report, routes, scanning):
+        stats = {r: r.ocr_waits() for r in self.app._runners.values()}
+        self.app.sidebar.set_capacity(routes, stats.values())
         with runner.lock:
             pending, finished = len(runner.queued), runner._batch_finished
-            running = len(runner.running)
+            remote = self.app._cloud_waits
+            running = len(runner.running.keys() - remote.keys())
             stopping = runner._stop_requested
             start = runner._batch_start
         busy = bool(pending or stopping)
@@ -259,7 +343,23 @@ class Activity(QFrame):
                        ("clock", "warning", "预计剩余", duration)]
             title = "正在停止" if stopping else "本批进度"
             done, total = finished, pending + finished
-            caption = f"已取消排队 {runner._stop_cancelled} 篇" if stopping else f"自动调度  ·  并发上限 {runner.parallel} 篇"
+            caption = "分渠道自动调度"
+            if stopping:
+                caption = f"已取消排队 {runner._stop_cancelled} 篇"
+            elif runner in stats:
+                queue = stats[runner]
+                channel, _, name, _, _ = max(PROVIDERS, key=lambda p: (
+                    queue[p[0]].wait_seconds, queue[p[0]].waiting, queue[p[0]].elapsed))
+                state = queue[channel]
+                if state.waiting:
+                    caption = f"{name} 排队 {state.waiting} 篇  ·  最久等待 {self.app.duration(state.wait_seconds)}"
+                elif state.cloud:
+                    caption = f"{name} 云端 {state.cloud} 篇  ·  最久运行 {self.app.duration(state.elapsed)}"
+                if remote:
+                    unconfirmed = sum(v == "已提交" for v in remote.values())
+                    waits = (("本地排队", pending-running-len(remote)), ("已提交待确认", unconfirmed),
+                             ("云端排队", len(remote)-unconfirmed))
+                    caption = "  ·  ".join(f"{text} {count}" for text, count in waits if count > 0)
             tip = report
         else:
             total = len(self.app.docs)
@@ -370,7 +470,7 @@ def navigation(app, spaces):
     line.addLayout(app.header_details)
     line.addStretch()
     app.btn_stop = button(" 停止排队", app._stop_batch, "stop", role="danger",
-                          tip="取消尚未开始的任务，正在执行的文档会正常跑完")
+                          tip="取消本地排队的请求，已提交的 OCR 继续取回结果并保存缓存")
     app.btn_retry = button(" 一键重试缺失渠道", app._retry_missing, "retry", role="retry",
                            tip="重试整个工作区缺失的 OCR 渠道，保留已有产物。无需选中文档，提交前会列出各渠道篇数。")
     app.btn_retry.setAccessibleName("一键重试缺失渠道")
@@ -447,7 +547,7 @@ def navigation(app, spaces):
     app.btn_rerun.setMenu(app.stage_menu)
     app.btn_rerun.clicked.connect(app._on_rerun_click)
     app.btn_ner = button(" NER 抽取", app._rerun_ner, "ner", tip="只运行实体抽取和查看器，调用外部模型")
-    app.btn_review = button(" AI 复核", app._rerun_review, "ai", tip="复用 OCR，重提取字段并复核二分类疑点，不执行 NER")
+    app.btn_review = button(" AI 复核", app._rerun_review, "ai")
     app.btn_view = button(" 查看器", app._open_viewer, "eye", tip="打开对照查看器  Enter")
     app.btn_archive = button(" 归档", app._archive_selected, "archive", tip="归档选中文档")
     app.sel_lbl = label("未选中", "muted")

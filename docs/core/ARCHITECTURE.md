@@ -13,7 +13,7 @@ PDF
   → unify        unified/
   → m3           必要的跨页拼接
   → ner          可选，独立从正文抽取实体
-  → layoutx_live 抽取元数据、韩文字段二分类与复核、发布、同步实体
+  → layoutx_live 抽取元数据、按语种筛查及复核、发布、同步实体
   → viewer       viewer_compare.html
 ```
 
@@ -37,7 +37,7 @@ PDF
 - 根目录只保留入口与共享基础模块（18 个 `.py`）：`stages.py` 调度阶段，`pipeline.py` 负责取数与归并，`gui.py` / `webapp.py` 为工作台，`corpus_health.py` 为全库巡检，其余为归档、查看器、归一化、并发与 IO 等公共能力。
 - `printed/`：印刷流程规则模块（98 个），按前缀分为 `complete_*`（字段补全）、`reference_*`（参考文献规则）、`dual_*` / `physical_*` / `print_*`（离线择优与二次证据）。其中 `complete_*` 由 `localblocks/providers.py` 通过 `importlib` 和 `NAMES` 清单动态加载，不能仅凭静态 import 判断为未使用；新增或改名提供者时必须同步该清单。
 - `localblocks/`：本地块级抽取流水线，包含 `engine.py`、`providers.py` 与块、段落、引文、书目等模块。
-- 桌面、命令行和网页共用 `stages.py` 的执行顺序。`ner` 单独读取拼接后的正文，完成实体抽取后，`layoutx_live` 再从原刊与 OCR 抽取字段。`localblocks/fieldgate/` 对韩文字段判分，将选中的字段交给本次 NER 配置的同一大模型校核。实体列表不参与判分。两种请求使用独立的输入和提示，实体抽取失败时仍继续处理字段并报告失败。详见[二分类与字段复核](../reference/fieldgate.md)。
+- 桌面、命令行和网页共用 `stages.py` 的执行顺序。`ner` 单独读取拼接后的正文，完成实体抽取后，`layoutx_live` 再从原刊与 OCR 抽取字段。复核按正文语种分派，韩语沿用二分类，俄法葡核对同一区块的 OCR 读法。两条路径共用模型渠道、审计和回滚校验。实体列表不参与判分。两种请求使用独立的输入和提示，实体抽取失败时仍继续处理字段并报告失败。详见[二分类与字段复核](../reference/fieldgate.md)。
 - `layoutx/`：版面画像、几何与印刷边界等 `layoutx_live` 候选能力；`metapy/`：元数据解析与期刊注册；`odps/`：报告生成；`web/`：前端静态资源；`tests/`：单元测试。
 - `out/`、`archive/`、`uploads/`、`inbox/` 为运行数据目录，不随版本控制；历史记录与已退役实现仍保留在 `docs/history/`。
 

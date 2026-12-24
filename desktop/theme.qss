@@ -37,6 +37,7 @@ QPushButton#quiet, QPushButton#link, QPushButton#log {
     border: 1px solid transparent; padding: 0 7px; color: @text; background: transparent;
 }
 QPushButton#link { color: @accent; }
+QPushButton#link:disabled { color: @disabled; background: transparent; border-color: transparent; }
 QPushButton#quiet:hover, QPushButton#link:hover, QPushButton#log:hover { background: @hover; }
 QPushButton#quiet:focus, QPushButton#link:focus, QPushButton#log:focus { border-color: @focus; }
 QPushButton#log { font-weight: bold; color: @ink; }
@@ -75,6 +76,7 @@ QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid @check; bord
 QCheckBox::indicator:hover { border-color: @accent; }
 QCheckBox::indicator:checked { background: @accent; border-color: @accent; image: url("@assets/tick-@mode.svg"); }
 QCheckBox:disabled { color: @disabled; }
+QCheckBox::indicator:disabled { background: @disabledBg; border-color: @rule; }
 QFrame#sidebar { background: @panel; border-right: 1px solid @border; }
 QFrame#sidebar[scheme="dark"] { background: #101318; border-right-color: #272c34; }
 QFrame#sidebar QLabel { color: @bright; }

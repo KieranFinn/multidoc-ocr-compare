@@ -62,7 +62,7 @@ padding:4px 9px;cursor:pointer;font-size:12px;display:inline-flex;align-items:ce
 .rf i{width:7px;height:7px;border-radius:50%;background:var(--muted)}
 .rf.bug i{background:var(--red)}.rf.format i{background:var(--muted)}.rf.caliber i{background:var(--blue)}
 .rf b{color:var(--muted);font-weight:400}
-.grp-sub{padding:10px 18px;border-bottom:1px solid var(--line);display:flex;gap:6px;flex-wrap:wrap}
+.grp-sub{padding:9px 18px;border-bottom:1px solid var(--line);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .subfilter{background:transparent;color:var(--muted);border:1px solid var(--line);border-radius:5px;
 padding:3px 9px;cursor:pointer;font-size:11px}
 .subfilter:hover{color:var(--text)}
@@ -149,8 +149,17 @@ color:var(--blue);font:10px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-
 .remarks .detail-link{margin-top:2px}
 .detail-link{border:0;padding:0;background:none;color:var(--blue);font:inherit;cursor:pointer}
 .detail-link:hover{text-decoration:underline}
-.pager{padding:7px 18px;display:flex;gap:8px;align-items:center;justify-content:flex-end;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
-.pager .btn{padding:3px 9px}
+.pager{margin:0 0 0 auto;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;
+color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.pager .btn,.pager input{box-sizing:border-box;height:26px;white-space:nowrap}
+.pager .btn{padding:3px 8px}
+.pager .page-count{white-space:nowrap;color:var(--text);text-align:center}
+.pager input{width:54px;padding:2px 4px;color:var(--text);background:var(--bg);border:1px solid var(--line);
+border-radius:5px;font:inherit;text-align:center}
+.pager input::placeholder{color:var(--muted)}
+.pager input:invalid{border-color:var(--red)}
+.pager .jump{color:var(--blue)}
+.pager .jump:hover{border-color:var(--blue)}
 .empty-state{padding:18px;border:1px solid var(--line);border-radius:6px;color:var(--muted)}
 .source-panel{margin:0 0 10px;border:1px solid var(--line);border-radius:7px;background:var(--surface);padding:8px 12px}
 .source-panel>summary{cursor:pointer;color:var(--blue)}
@@ -507,6 +516,53 @@ function groupData(entries, key, toolbarStatus, lang) {
   const chosen = available.filter(e => (!opt.status || e.state === opt.status) && (!opt.shape || e.shape === opt.shape));
   return {key, labels, opt, chosen, stateCount, shapeCount, stateKeys, shapekeys, isGap};
 }
+function pageControls(key, opt, maxPage, showPage) {
+  const pager = el("form", undefined, "pager");
+  pager.setAttribute("aria-label", fieldLabel(key) + "分页");
+  const prev = button("上一页", "btn", () => go(opt.page - 1));
+  const next = button("下一页", "btn", () => go(opt.page + 1));
+  const count = el("span", undefined, "page-count");
+  count.setAttribute("aria-live", "polite");
+  const input = el("input");
+  input.inputMode = "numeric";
+  input.autocomplete = "off";
+  input.placeholder = "页码";
+  input.setAttribute("aria-label", fieldLabel(key) + "目标页码");
+  input.title = "请输入 1 到 " + maxPage + " 之间的整数";
+  input.addEventListener("input", () => input.setCustomValidity(""));
+  const jump = el("button", "跳转", "btn jump");
+  jump.type = "submit";
+  pager.append(prev, count, next, input, jump);
+  function refresh() {
+    count.textContent = fmt(opt.page) + " / " + fmt(maxPage) + " 页";
+    prev.disabled = opt.page === 1;
+    next.disabled = opt.page === maxPage;
+    input.setCustomValidity("");
+    input.value = "";
+  }
+  function go(page) {
+    if (page < 1 || page > maxPage) return;
+    if (page !== opt.page) {
+      opt.page = page;
+      showPage();
+    }
+    refresh();
+  }
+  pager.addEventListener("submit", event => {
+    event.preventDefault();
+    const value = input.value.trim().normalize("NFKC");
+    const page = Number(value);
+    if (!/^\d+$/.test(value) || page < 1 || page > maxPage) {
+      input.setCustomValidity(input.title);
+      input.reportValidity();
+      input.select();
+      return;
+    }
+    go(page);
+  });
+  refresh();
+  return pager;
+}
 function renderGroup(g, nScope, replace) {
   const {chosen,key,opt,labels,isGap} = g;
   const section = el("section", undefined, "grp");
@@ -556,7 +612,7 @@ function renderGroup(g, nScope, replace) {
     chips.forEach((item,i)=>pressed(item,opt.status===keys[i]));
     sub.append(...chips);
     body.replaceChildren(summary);
-    if (chips.length) body.append(sub);
+    if (chips.length || chosen.length) body.append(sub);
     if (!chosen.length) {
       const empty = el("div","没有符合当前条件的记录。","analysis");
       body.append(empty);
@@ -565,17 +621,16 @@ function renderGroup(g, nScope, replace) {
     const size=25;
     const maxPage=Math.max(1,Math.ceil(chosen.length/size));
     opt.page=Math.min(opt.page,maxPage);
-    const from=(opt.page-1)*size;
-    body.append(resultTable(chosen.slice(from,from+size),from));
-    if(maxPage>1){
-      const pager=el("div",undefined,"pager");
-      const prev=button("上一页","btn",()=>{opt.page--;drawContent();});
-      const next=button("下一页","btn",()=>{opt.page++;drawContent();});
-      prev.disabled=opt.page===1;
-      next.disabled=opt.page===maxPage;
-      pager.append(prev,el("span",fmt(opt.page)+" / "+fmt(maxPage)+" 页"),next);
-      body.append(pager);
+    let table;
+    function showPage() {
+      const from = (opt.page - 1) * size;
+      const updated = resultTable(chosen.slice(from, from + size), from);
+      if (table) table.replaceWith(updated);
+      else body.append(updated);
+      table = updated;
     }
+    if (maxPage > 1) sub.append(pageControls(key, opt, maxPage, showPage));
+    showPage();
   }
   drawContent();
   return section;
@@ -715,7 +770,13 @@ function render(){
   updateCount();
   renderInventory();
 }
-$("q").addEventListener("input",()=>{clearTimeout(searchTimer);searchTimer=setTimeout(render,100);});
+$("q").addEventListener("input",()=>{
+  clearTimeout(searchTimer);
+  searchTimer=setTimeout(()=>{
+    groupOptions.forEach(item=>{item.page=1;});
+    render();
+  },100);
+});
 for(const option of [statusSelect,languageSelect])option.addEventListener("change",()=>{
   groupOptions.forEach(item=>{item.page=1;item.shape="";item.status="";});
   render();

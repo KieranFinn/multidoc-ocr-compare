@@ -29,6 +29,7 @@
 import csv
 import datetime
 import difflib
+import functools
 import hashlib
 import io
 import json
@@ -42,7 +43,8 @@ from docid import doc_of
 
 __all__ = ["ARCH_DIR", "INDEX_FP", "norm_doc", "load_index", "save_index",
            "archived_set", "is_archived", "check_pdf", "archive_docs",
-           "restore_doc", "list_items", "export_markdown", "export_csv", "item_of"]
+           "restore_doc", "list_items", "export_markdown", "export_csv", "item_of",
+           "quality_label", "display_note"]
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 ARCH_DIR = os.path.join(ROOT, "archive")
@@ -157,7 +159,8 @@ def is_archived(doc, arch_root=None):
 
 
 def item_of(doc, arch_root=None):
-    return load_index(arch_root)["items"].get(norm_doc(doc))
+    item = load_index(arch_root)["items"].get(norm_doc(doc))
+    return _display_record(item, arch_root) if item else item
 
 
 # ---------------------------------------------------------------- 判重
@@ -265,7 +268,7 @@ def _snapshot(doc, dd):
     affs = [str(x) for x in (m.get("affiliations") or []) if x]
 
     q = qc.qc_of(doc, out_dir=os.path.dirname(dd.rstrip("/\\")))
-    return {
+    snapshot = {
         "title": val("title"), "title_en": val("title_en"),
         "journal": val("journal"), "year": val("year"),
         "volume": val("volume"), "issue": val("issue"), "pages": val("pages"),
@@ -273,6 +276,122 @@ def _snapshot(doc, dd):
         "qc_level": q.get("level") or "", "qc_issues": list(q.get("issues") or []),
         "language": q.get("language"),
     }
+    if q.get("field_status") or m.get("ru_extraction") or _russian(dict(snapshot, doc=doc)):
+        snapshot.update({k: q[k] for k in _QC_ANNOTATIONS if k in q})
+        snapshot["qc_with_annotations"] = True
+    return snapshot
+
+
+_QC_ANNOTATIONS = ("source_absent", "source_warnings", "source_note", "field_status",
+                   "has_manual_note", "special_type")
+_REVIEW = "有标注待核对"
+
+
+def _russian(item):
+    return bool(item.get("qc_with_annotations") or item.get("field_status")
+                or item.get("source_absent") or item.get("source_warnings") or item.get("source_note")
+                or item.get("language") == "俄语" or str(item.get("doc", "")).startswith("RU_"))
+
+
+def _archive_issues(item):
+    issues = list(item.get("qc_issues") or [])
+    if not _russian(item):
+        return issues
+    states = item.get("field_status") or {}
+    for key, label in qc.QC_GROUPS:
+        if states.get(key) in ("not_printed", "missing", "review") and label not in issues:
+            issues.append(label)
+    for label in item.get("source_absent") or {}:
+        if label not in issues:
+            issues.append(label)
+    if item.get("has_out") is False and not issues:
+        issues.append("无 metadata.json")
+    marked = (str(item.get("note") or "").strip() or item.get("has_manual_note")
+              or item.get("source_note") or item.get("source_warnings") or item.get("special_type"))
+    if not issues and (marked or item.get("qc_level") == "bad"):
+        issues.append(_REVIEW)
+    return issues
+
+
+def _file_stamp(path):
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+@functools.lru_cache(maxsize=4096)
+def _legacy_checks(doc, root, stamp):
+    """Cache only the compact QC details. The archive filter runs per keystroke."""
+    from layoutx.ru.review import has_note
+
+    out = os.path.join(os.path.dirname(root), "out")
+    dd = os.path.join(root, doc, "out")
+    details = {}
+    if stamp[0] is not None:
+        with io.open(os.path.join(dd, "metadata.json"), encoding="utf-8-sig") as fh:
+            meta = json.load(fh)
+        details = qc.source_status(meta, out_dir=out)
+        blocks = qc._first_page_blocks(dd)
+        special = qc._special_type(blocks, meta, qc._book_review(blocks))
+        if special:
+            details["special_type"] = special
+    if "has_manual_note" not in details:
+        details["has_manual_note"] = has_note(doc, out)
+    return details
+
+
+def _display_record(item, arch_root):
+    """Recover old archive annotations without rewriting the authoritative index."""
+    if not _russian(item):
+        return item
+    record = dict(item)
+    if not record.get("qc_with_annotations"):
+        root = os.path.abspath(_arch_root(arch_root))
+        workspace = os.path.dirname(root)
+        doc = record.get("doc") or ""
+        if doc and os.path.basename(doc) == doc and doc not in (".", ".."):
+            try:
+                stamp = (_file_stamp(os.path.join(root, doc, "out", "metadata.json")),
+                         _file_stamp(os.path.join(root, doc, "out", "unified", "page_0.json")),
+                         _file_stamp(os.path.join(workspace, "gui_notes.json")),
+                         _file_stamp(os.path.join(workspace, "manifest.csv")))
+                details = _legacy_checks(doc, root, stamp)
+                record.update({k: v for k, v in details.items() if v and not record.get(k)})
+            except (OSError, ValueError, TypeError, AttributeError):
+                record["qc_issues"] = [*(record.get("qc_issues") or []), "归档记录读取失败"]
+    if str(record.get("note") or "").strip():
+        record["has_manual_note"] = True
+    issues = _archive_issues(record)
+    record.update(qc_issues=issues, qc_level="bad" if issues else "")
+    return record
+
+
+def quality_label(item, *, counts=False):
+    """One decision for the archive dialog, CLI and exported lists."""
+    issues = _archive_issues(item)
+    if not issues:
+        return "通过"
+    if _russian(item):
+        return "未通过 · " + "/".join(issues)
+    return (f"缺 {len(issues)} 项  " if counts else "缺 ") + "/".join(issues)
+
+
+def display_note(item):
+    """Keep user-entered text separate from automatic annotations when restoring."""
+    note = item.get("note") or ""
+    if not _russian(item):
+        return note
+    parts = [note or ("有人工备注" if item.get("has_manual_note") else "")]
+    if item.get("special_type"):
+        parts.append("特殊 · " + str(item["special_type"]))
+    parts.extend("原文未列%s（%s）" % (label, reason)
+                 for label, reason in (item.get("source_absent") or {}).items())
+    parts.extend(item.get("source_warnings") or [])
+    if not item.get("source_absent") and not item.get("source_warnings"):
+        parts.append(item.get("source_note"))
+    return " ｜ ".join(dict.fromkeys(str(x) for x in parts if x))
 
 
 def _move_path(src, dst):
@@ -341,7 +460,7 @@ def archive_docs(docs, note="", reason="", out_root=None, up_root=None, arch_roo
             res["skipped"].append((doc, "archive/%s 已存在(残留目录, 需手工处理)" % doc))
             continue
 
-        snap = _snapshot(doc, dd) if has_out else {}
+        snap = _snapshot(doc, dd) if has_out or doc.startswith("RU_") else {}
         digest = None
         for p in pdfs:
             try:
@@ -387,6 +506,11 @@ def archive_docs(docs, note="", reason="", out_root=None, up_root=None, arch_roo
             "has_out": has_out,
         }
         items[doc].update(snap)
+        if _russian(items[doc]):
+            if str(items[doc].get("note") or "").strip():
+                items[doc]["has_manual_note"] = True
+            issues = _archive_issues(items[doc])
+            items[doc].update(qc_issues=issues, qc_level="bad" if issues else "")
         res["ok"].append(doc)
 
     if res["ok"]:
@@ -436,14 +560,14 @@ def restore_doc(doc, out_root=None, up_root=None, arch_root=None, keep_note=Fals
 # ---------------------------------------------------------------- 展示/导出
 def list_items(arch_root=None, q=""):
     """按归档时间倒序; q 在 doc/标题/刊名/作者里做子串匹配。"""
-    items = list(load_index(arch_root)["items"].values())
+    items = [_display_record(item, arch_root) for item in load_index(arch_root)["items"].values()]
     if q:
         fq = _fold(q)
 
         def hit(it):
             blob = " ".join(str(it.get(k) or "") for k in
                             ("doc", "title", "title_en", "journal", "note", "reason"))
-            blob += " " + " ".join(it.get("authors") or [])
+            blob += " " + " ".join(it.get("authors") or []) + " " + display_note(it)
             return fq in _fold(blob)
         items = [it for it in items if hit(it)]
     items.sort(key=lambda it: it.get("archived_at") or "", reverse=True)
@@ -452,10 +576,11 @@ def list_items(arch_root=None, q=""):
 
 def export_markdown(items):
     """已确认文献清单: 可直接贴进交付文档/参考文献附录。"""
+    include_qc = any(_russian(it) for it in items)
     L = ["# 已归档文献清单", "",
          "共 %d 篇 · 导出 %s" % (len(items), datetime.datetime.now().strftime("%Y-%m-%d %H:%M")), "",
-         "| # | 标题 | 作者 | 刊名 | 年 | 卷(期) | 页码 | 归档时间 | 归档原因 | 备注 |",
-         "|---|---|---|---|---|---|---|---|---|---|"]
+         "| # | 标题 | 作者 | 刊名 | 年 | 卷(期) | 页码 | 归档时间 | 归档原因 | 备注 |" + (" 质检 |" if include_qc else ""),
+         "|---|---|---|---|---|---|---|---|---|---|" + ("---|" if include_qc else "")]
     for i, it in enumerate(items, 1):
         def c(v):
             return str(v or "").replace("|", "\\|").replace("\n", " ")
@@ -466,7 +591,7 @@ def export_markdown(items):
             i, c(it.get("title")), c(", ".join(it.get("authors") or [])),
             c(it.get("journal")), c(it.get("year")), vol, c(it.get("pages")),
             c((it.get("archived_at") or "").replace("T", " ")[:16]),
-            c(it.get("reason")), c(it.get("note"))))
+            c(it.get("reason")), c(display_note(it))) + (" %s |" % c(quality_label(it)) if include_qc else ""))
     return "\n".join(L) + "\n"
 
 
@@ -479,10 +604,10 @@ def export_csv(items):
         w.writerow([it.get("doc"), it.get("title"), ", ".join(it.get("authors") or []),
                     it.get("journal"), it.get("year"), it.get("volume"), it.get("issue"),
                     it.get("pages"),
-                    "通过" if not it.get("qc_issues") else "缺 " + "/".join(it.get("qc_issues") or []),
-                    "/".join(it.get("qc_issues") or []),
+                    quality_label(it),
+                    "/".join(s for s in _archive_issues(it) if s != _REVIEW),
                     (it.get("archived_at") or "").replace("T", " "),
-                    it.get("reason"), it.get("note"), it.get("sha256")])
+                    it.get("reason"), display_note(it), it.get("sha256")])
     return buf.getvalue()
 
 
@@ -663,7 +788,7 @@ def _cli(argv, *, out_root=None, up_root=None, arch_root=None):
         return 0
     print("%-28s %-6s %-22s %s" % ("doc", "质检", "归档时间", "标题"))
     for it in items:
-        q = "通过" if not it.get("qc_issues") else "缺 " + "/".join(it.get("qc_issues") or [])
+        q = quality_label(it)
         print("%-28s %-6s %-22s %s" % (
             it.get("doc"), q, (it.get("archived_at") or "").replace("T", " ")[:16],
             (it.get("title") or "")[:52]))

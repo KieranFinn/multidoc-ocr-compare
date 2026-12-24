@@ -26,8 +26,8 @@ class WorkbenchLayout(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.ws = gui.workspaces.custom_workspace(str(self.root / "sample")).ensure()
+        stack.enter_context(patch.object(gui.ocr_capacity.crossproc, "LOCK_ROOT", str(self.root / "locks")))
         stack.enter_context(patch.object(gui, "PREFS_FP", str(self.root / "prefs.json")))
-        stack.enter_context(patch.object(gui.ocr_capacity, "summary", return_value="mineru 1/3 · dots 2/6 · paddle 0/4"))
         stack.enter_context(patch.object(gui, "webapp_alive", return_value=None))
         with patch.object(gui.threading.Thread, "start"):
             self.app = a = gui.App(self.ws, autoload=False)
@@ -134,9 +134,11 @@ class WorkbenchLayout(unittest.TestCase):
         self.assertIsInstance(a, QMainWindow)
         self.assertIsInstance(a.tree, QTableView)
         self.assertEqual(a.windowTitle(), "多语种文献解析工作台")
+        a._qc_results["sample"] = {"language": "韩文"}
+        a._sync_buttons()
         with patch.object(a, "_run_stages") as run:
             a.btn_review.click()
-            run.assert_called_once_with(list(gui.stages.LEAN_IDS), "二分类 + AI 复核", field_review=True)
+            run.assert_called_once_with(list(gui.stages.LEAN_IDS), "AI 复核", field_review=True)
         for width, height in ((1240, 820), (800, 580), (980, 640), (800, 670), (1280, 800)):
             a.resize(width, height)
             a.application.processEvents()
@@ -260,6 +262,71 @@ class WorkbenchLayout(unittest.TestCase):
                         if meter.value():
                             self.assertEqual(pixel(meter, .1, .5), colors[tone])
 
+    def test_upload_and_remote_progress_are_distinct_for_all_workspaces(self):
+        from desktop.ocr_dispatch import Activity
+        a = self.app
+        a.runner.queued.add("sample")
+        a.runner.running["sample"] = ("batch", time.time())
+        other = Mock()
+        local = dict.fromkeys(gui.CH, Activity(0, 0, 0, 0, 0))
+        local["mineru"] = Activity(0, 0, 963, 64, 0)
+        other.ocr_waits.return_value = dict.fromkeys(gui.CH, Activity(12, 93, 250, 17, 2))
+        a._runners["second"] = other
+        self.addCleanup(a._runners.pop, "second")
+        snapshot = {"mineru": {"upload": 1, "running": 80, "queued": 1},
+                    "dots": {"upload": 2}, "paddle": {"unconfirmed": 3}}
+        with (patch.object(a.runner, "ocr_waits", return_value=local),
+              patch.object(gui.ocr_capacity, "cloud_snapshot", return_value=snapshot)):
+            for width, height in ((1240, 820), (1160, 652), (900, 580)):
+                a.resize(width, height)
+                a._refresh_activity()
+                a.application.processEvents()
+                sidebar = a.sidebar
+                self.assertIn("云端 64 篇", a.activity.caption.text())
+                self.assertIn("16m03s", a.activity.caption.text())
+                self.assertIn("云端等待结果 81 篇", sidebar.ocr_button.toolTip())
+                self.assertIn("最久等待 1m33s", sidebar.ocr_button.toolTip())
+                self.assertEqual(sidebar.providers[0][1].text(), "2 / 8")
+                self.assertEqual(sidebar.prefetch_label.text(), "预排 7/24")
+                self.assertIn("解析中 80", sidebar.ocr_button.toolTip())
+                if not sidebar.compact:
+                    self.assertIn("解析中80", sidebar.queue_labels["mineru"].text().replace(" ", ""))
+                    for label in sidebar.queue_labels.values():
+                        self.assertTrue(label.isVisible())
+                        self.assertGreaterEqual(label.width(), label.fontMetrics().horizontalAdvance(label.text()))
+                    self.assertLessEqual(sidebar.theme_switch.geometry().bottom(), sidebar.height())
+
+    def test_live_channel_markers_and_tooltip_do_not_change_saved_history(self):
+        from desktop.ocr_dispatch import Pending
+        a = self.app
+        item = Pending(("sample",), time.time(), dict(ocr_pending={
+            "channels": ["mineru", "dots"], "sources": {"paddle": "API缓存"}}))
+        lanes = a.runner._lanes
+        lanes.park(item)
+        for channel, pending in lanes.claims():
+            lanes.start(channel, pending)
+        item.phases["mineru"] = "cloud"
+        a._refresh_activity()
+        self.assertEqual(a.model.value("sample", "channels").split(), ["—", "—", "P"])
+        lanes.finish("dots", item, "API新获取")
+        a._refresh_activity()
+        self.assertEqual(a.model.value("sample", "channels").split(), ["—", "D", "P"])
+        index = a.model.index(0, [c[0] for c in a.model.columns].index("channels"))
+        self.assertIn("MinerU    已上传，等待云端结果", a.model.data(index, Qt.ToolTipRole))
+        self.assertNotIn("sample", a.hist)
+        self.assertTrue(all(a.docs["sample"]["ch"].values()))
+
+    def test_backoff_reason_is_visible_for_the_affected_provider(self):
+        from desktop.ocr_dispatch import Activity
+        a = self.app
+        queues = dict.fromkeys(gui.CH, Activity(2, 15, 0, 0, 0))
+        with patch.object(a.runner, "ocr_waits", return_value=queues), patch.object(
+                gui.ocr_capacity, "delay", side_effect=lambda ch: 12 if ch == "dots" else 0):
+            a._refresh_activity()
+            self.assertIn("暂缓 12s", a.sidebar.queue_labels["dots"].text())
+            self.assertIn("限流", a.sidebar.queue_labels["dots"].toolTip())
+            self.assertNotIn("暂缓", a.sidebar.queue_labels["mineru"].text())
+
     def test_retry_button_scope_includes_failed_papers_and_survives_filters(self):
         a = self.app
         a.docs = {"complete": paper(), "failed": dict(paper("缺渠道"), miss=["paddle"]),
@@ -333,8 +400,102 @@ class WorkbenchLayout(unittest.TestCase):
             a.stage_menu.actions()[3].trigger()
             self.assertEqual([job[0] for job in submit.call_args.args[0]], ["one", "two"])
 
+    def test_review_requires_a_known_language_and_a_valid_binary_model(self):
+        import localblocks.fieldgate as gate
+        a = self.app
+        self.assertFalse(a.btn_review.isEnabled())
+        with patch.object(a.runner, "submit_many", return_value=0) as submit:
+            for language in ("俄语", "法语", "葡萄牙语", "未知", "混合", "中文", "英文"):
+                with self.subTest(language=language):
+                    a._qc_results["sample"] = {"language": language}
+                    a._sync_buttons()
+                    self.assertFalse(a.btn_review.isEnabled())
+                    self.assertIn("二分类模型", a.btn_review.toolTip())
+                    self.assertTrue(a.btn_ner.isEnabled())
+                    self.assertTrue(a.btn_rerun.isEnabled())
+                    self.assertFalse(a.stage_menu.actions()[-1].isEnabled())
+                    a.btn_review.click()
+                    a.stage_menu.actions()[-1].trigger()
+                    a._run_stages(gui.stages.LEAN_IDS, field_review=True)
+                    submit.assert_not_called()
+            a._qc_results["sample"] = {"language": "韩文"}
+            with patch.object(gate, "MODEL_SHA256", "invalid"):
+                a._sync_buttons()
+                self.assertFalse(a.btn_review.isEnabled())
+                self.assertIn("校验失败", a.btn_review.toolTip())
+            with patch.object(gate, "__file__", str(self.root / "absent" / "__init__.py")):
+                a._sync_buttons()
+                self.assertFalse(a.btn_review.isEnabled())
+            a._sync_buttons()
+            self.assertTrue(a.btn_review.isEnabled())
+            self.assertTrue(a.stage_menu.actions()[-1].isEnabled())
+            a.btn_review.click()
+            self.assertTrue(submit.call_args.args[0][0][-1])
+            a.tree.clearSelection()
+            self.assertFalse(a.btn_review.isEnabled())
+
+    def test_review_gate_updates_after_background_detection_and_prevents_select_all(self):
+        a = self.app
+        dialog = gui.FlowWindow(a)
+        self.addCleanup(dialog.close)
+        self.assertFalse(dialog.review.isEnabled())
+        self.assertFalse(dialog.review_only.isEnabled())
+        dialog._set(gui.stages.ORDER, True)
+        self.assertFalse(dialog.review.isChecked())
+        self.assertEqual(dialog.ids, gui.stages.ORDER)
+        a._qc_queue.put((a._qc_generation, "sample", {"language": "韩文", "level": ""}))
+        a._drain_qc()
+        self.assertTrue(a.btn_review.isEnabled())
+        self.assertTrue(dialog.review.isEnabled())
+        self.assertTrue(dialog.review_only.isEnabled())
+        dialog.review_only.click()
+        self.assertTrue(dialog.review.isChecked())
+        a._accept_result((self.ws.root, "sample", paper(), {"language": "俄语", "level": ""}, {}), None)
+        self.assertFalse(a.btn_review.isEnabled())
+        self.assertFalse(dialog.review.isChecked())
+        self.assertFalse(dialog.review_only.isEnabled())
+        dialog.review.setChecked(True)
+        self.assertFalse(dialog.review.isChecked())
+        dialog._apply()
+        self.assertFalse(a.field_review)
+
+    def test_mixed_selection_row_menu_and_full_preset_respect_document_language(self):
+        a = self.app
+        a.docs = {"one": paper(), "two": paper()}
+        a._qc_results = {"one": {"language": "韩文"}, "two": {"language": "俄语"}}
+        a._apply_view()
+        a._select_docs(["one"])
+        a._set_stages(gui.stages.LEAN_IDS, field_review=True)
+        self.assertTrue(a.field_review)
+        a.tree.selectAll()
+        self.assertFalse(a.btn_review.isEnabled())
+        self.assertFalse(a.field_review)
+        self.assertFalse(a.stage_menu.actions()[-1].isEnabled())
+        a._set_theme("light")
+        self.assertFalse(a.stage_menu.actions()[-1].isEnabled())
+        with patch.object(a.runner, "submit_many", return_value=0) as submit:
+            full = a.stage_menu.actions()[3]
+            self.assertTrue(full.isEnabled())
+            self.assertIn("无 AI 复核", full.text())
+            full.trigger()
+            jobs = submit.call_args.args[0]
+            self.assertEqual(len(jobs), 2)
+            self.assertTrue(all(job[2] == gui.stages.ORDER and not job[-1] for job in jobs))
+            for doc in ("two", "one"):
+                menu = gui.QMenu(a)
+                a._presets(menu, doc)
+                action = menu.actions()[-1]
+                self.assertEqual(action.isEnabled(), doc == "one")
+                action.trigger()
+            self.assertEqual(submit.call_count, 2)
+            jobs = submit.call_args.args[0]
+            self.assertEqual([job[0] for job in jobs], ["one"])
+            self.assertTrue(jobs[0][-1])
+
     def test_stage_menu_default_force_and_custom_flow(self):
         a = self.app
+        a._qc_results["sample"] = {"language": "韩文"}
+        a._sync_buttons()
         self.assertIs(a.btn_rerun.menu(), a.stage_menu)
         self.assertNotIn("ner", a.stage_ids)
         self.assertFalse(a.field_review)
@@ -400,9 +561,74 @@ class WorkbenchLayout(unittest.TestCase):
                 window.tabs.setCurrentIndex(i)
                 self.assertEqual(set(window.fields[service]), {r[0] for r in fields})
             self.assertEqual(window.fields["mineru_api"]["token"].echoMode(), QLineEdit.Password)
+            for channel in ("mineru_api", "paddle_api"):
+                self.assertEqual(window.fields[channel]["token_2"].echoMode(), QLineEdit.Password)
             window.fields["paddle_api"]["timeout"].setText("300")
             window._save()
             save.assert_called_once_with({"paddle_api": {"timeout": "300"}})
+
+    def test_dual_lane_hover_and_one_lane_cooling(self):
+        from desktop.ocr_dispatch import Activity
+        side = self.app.sidebar
+        queues = dict.fromkeys(gui.CH, Activity(2, 15, 0, 0, 0))
+        routes = {key: (key, key + ":B") for key in ("mineru", "paddle")}
+        ticket = gui.ocr_capacity.CloudJob("mineru:B", lambda state: None)
+        self.addCleanup(ticket.close)
+        ticket.observe("pending")
+        snapshot = gui.ocr_capacity.cloud_snapshot()
+        snapshot["mineru:B"]["upload"] = 2
+        with (patch.object(gui.ocr_capacity, "delay", side_effect=lambda ch: 20 if ch == "mineru" else 0),
+              patch.object(gui.ocr_capacity, "cloud_snapshot", return_value=snapshot)):
+            side.set_capacity(routes, [queues])
+            self.assertIn("×2", side.provider_names["mineru"].text())
+            self.assertNotIn("×2", side.provider_names["dots"].text())
+            self.assertEqual(side.providers[0][1].text(), "3 / 8")
+            self.assertNotIn("暂缓", side.queue_labels["mineru"].text())
+            tip = side.queue_labels["mineru"].toolTip()
+            self.assertIn("A 路  上传 0  ·  待确认 0  ·  云端排队 0  ·  解析中 0  ·  暂缓 20s",tip)
+            self.assertIn("B 路  上传 2  ·  待确认 0  ·  云端排队 1",tip)
+        ticket.close()
+        self.assertEqual(gui.ocr_capacity.cloud_count("mineru:B"), 0)
+
+    def test_old_backlog_distinguishes_receipt_checks_from_upload_and_processing(self):
+        from desktop.ocr_dispatch import Activity
+        side = self.app.sidebar
+        stats = dict.fromkeys(gui.CH, Activity(125, 15, 0, 0, 0))
+        stats["mineru"] = Activity(1233, 15, 60, 47, 0)
+        snapshot = {"mineru": {"unconfirmed": 300, "queued": 36, "running": 11}}
+        with patch.object(gui.ocr_capacity, "cloud_snapshot", return_value=snapshot):
+            side.set_capacity({}, [stats])
+            self.assertEqual(side.prefetch_label.text(), "预排 336/24")
+            self.assertEqual(side.providers[0][1].text(), "336 / 8")
+            self.assertIn("待续查 300", side.queue_labels["mineru"].toolTip())
+            self.assertIn("解析中 11", side.queue_labels["mineru"].toolTip())
+            self.assertIn("预排已满", side.queue_labels["paddle"].toolTip())
+            side.set_capacity({}, [stats])
+            self.assertEqual(side.providers[0][2].value(), 8)
+
+    def test_mineru_autodetection_and_manual_pack_roundtrip(self):
+        for old, selection, expected in [("", "east_slavic", "east_slavic"),
+                                         ("korean", "auto", "auto"),
+                                         ("japan", "latin", "latin"),
+                                         ("auto", None, "custom_pack")]:
+            config = {"mineru_api": {"language": old, "token": "not copied"}}
+            with self.subTest(old=old), patch("pipeline.load_cfg", return_value=config), \
+                    patch("webapp._save_cfg") as save:
+                window = gui.ApiConfigWindow(self.app)
+                selector = window.fields["mineru_api"]["language"]
+                self.assertEqual(selector.currentData(), old or "auto")
+                version = window.fields["mineru_api"]["model_version"]
+                original = version.currentIndex()
+                version.setCurrentText("MinerU-HTML")
+                self.assertFalse(selector.isEnabled())
+                version.setCurrentIndex(original)
+                self.assertTrue(selector.isEnabled())
+                if selection is None:
+                    selector.setEditText("custom_pack")
+                else:
+                    selector.setCurrentIndex(selector.findData(selection))
+                window._save()
+                save.assert_called_once_with({"mineru_api": {"language": expected}})
 
     def test_background_scan_language_filter_and_stale_results(self):
         a = self.app
@@ -437,6 +663,40 @@ class WorkbenchLayout(unittest.TestCase):
         a._drain_qc()
         self.assertEqual(a.stats["未通过"], 1)
         self.assertEqual(a.qc_checked, 1)
+
+    def test_ru_note_immediately_changes_filter_and_survives_late_worker_results(self):
+        a = self.app
+        clean = dict(language="俄语", level="", label="✔", issues=[], has_manual_note=False,
+                     field_status={"volume": "extracted"}, source_note="", source_warnings=[])
+        a._qc_results["sample"] = clean
+        a._recount()
+        a.filter_box.setCurrentIndex(a.filter_box.findData("未通过"))
+        self.assertFalse(a.model.rows)
+        a._save_note("sample", "核对作者")
+        self.assertEqual(a.stats["未通过"], 1)
+        self.assertEqual(a.model.rows, ("sample",))
+        self.assertEqual(a.model.value("sample", "qc"), "未通过")
+        self.assertEqual(qc_color(a._qc_results["sample"]), "error")
+        a._qc_queue.put((a._qc_generation, "sample", clean))
+        a._drain_qc()
+        self.assertEqual(a.stats["未通过"], 1)
+        a._accept_result((self.ws.root, "sample", paper(), clean, {"ok": True}), None)
+        marked = a._qc_results["sample"]
+        self.assertTrue(marked["has_manual_note"])
+        self.assertEqual(a.stats["未通过"], 1)
+        self.assertFalse(clean["issues"])
+        a._save_note("sample", "")
+        self.assertFalse(a.model.rows)
+        self.assertEqual(a.stats["未通过"], 0)
+        a._accept_result((self.ws.root, "sample", paper(), marked, {"ok": True}), None)
+        self.assertEqual(a._qc_results["sample"]["label"], "✔")
+        self.assertEqual(a.stats["未通过"], 0)
+        a._qc_results["sample"] = dict(clean, source_note="刊载信息需核对", source_warnings=["页码冲突"])
+        a._save_note("sample", "复核刊头")
+        a._save_note("sample", "")
+        self.assertEqual(a.stats["未通过"], 1)
+        self.assertEqual(a.model.value("sample", "qc"), "未通过")
+        self.assertEqual(a.model.value("sample", "note"), "刊载信息需核对")
 
     def test_during_batch_only_completed_document_is_reloaded(self):
         a = self.app
@@ -476,6 +736,20 @@ class WorkbenchLayout(unittest.TestCase):
             self.assertEqual(gui.load_notes(self.ws.notes), {"sample": "人工备注"})
             self.assertEqual(win.items, [])
             win.close()
+
+    def test_ru_archive_dialog_uses_the_same_count_and_tooltip(self):
+        index = gui.archive.load_index(self.ws.archive)
+        index["items"]["RU_Tagged"] = dict(doc="RU_Tagged", note="请复核", qc_issues=[])
+        index["items"]["KCI_Test"] = dict(doc="KCI_Test", language="韩文", note="已处理", qc_issues=[])
+        gui.archive.save_index(index, self.ws.archive)
+        window = gui.ArchiveWindow(self.app)
+        try:
+            self.assertIn("1 篇质检未通过", window.count.text())
+            row = next(i for i, item in enumerate(window.items) if item["doc"] == "RU_Tagged")
+            self.assertIn("未通过", window.tree.item(row, 5).text())
+            self.assertEqual(window.items[row]["note"], window.tree.item(row, 8).toolTip())
+        finally:
+            window.close()
 
     def test_same_name_workspace_switch_keeps_paths_and_runners_distinct(self):
         a = self.app

@@ -82,6 +82,9 @@ def _save_cfg(updates):
                     v = str(v)
             except (TypeError, ValueError):
                 continue
+            if k == "token_2" and sec in ("mineru_api", "paddle_api"):
+                from ocr_credentials import protect
+                v = protect(v.strip())
             cur[k] = v
     tmp = path + ".tmp"
     with io.open(tmp, "w", encoding="utf-8") as fh:

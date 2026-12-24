@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 import re
 
 from layoutx.reference_roles import compact
+from metapy.reference_text import reference_text
 
 _SUMMARY = re.compile(r"^(?:국문)?(?:초록|요약|요지)")
 _NUMBER = re.compile(r"^(\d{1,3})\.\s+")
@@ -234,6 +235,7 @@ def changes(meta, page, lines):
 def _parsed(row, raw):
     """Reuse the existing bibliography grammar after changing a printed span."""
     from metapy import refs as grammar
+    raw = reference_text(raw)
     fields = grammar._extract_fields(raw, tailflow=grammar._manual_like(raw))
     if any(k in grammar._validate_fields(fields) for k in grammar.T_NULL_KEYS):
         fields["title"] = None
@@ -270,6 +272,16 @@ def _trailing_summary(meta, page, count):
     return None
 
 
+def _abstract_heading(unit):
+    labels = {"abstract", "영문초록", "abstracts"}
+    if compact(unit.get("main_text") or "") in labels:
+        return True
+    # An intra-page join can attach the byline to the heading. Only count
+    # channels which still have a separate, leading heading member.
+    return sum(bool(parts) and compact(parts[0].get("text") or "") in labels
+               for parts in (unit.get("members") or {}).values()) >= 2
+
+
 def english_summary(meta, page):
     """A full prose occurrence on the English summary page, never a shared citation alone."""
     summary = meta.get("abstract_en") or {}
@@ -282,7 +294,7 @@ def english_summary(meta, page):
     for i, row in enumerate(meta.get("references") or []):
         if row.get("page") != pg or row.get("num") is not None or row.get("style") == "footnote":
             continue
-        raw = row.get("raw") or ""
+        raw = reference_text(row.get("raw") or "")
         if len(raw) < 140 or len(re.findall(r"\b[a-zA-Z]{4,}", raw)) < 10:
             continue
         key = compact(raw)
@@ -292,8 +304,7 @@ def english_summary(meta, page):
                                     and _overlap(raw, text) == (0, len(key))):
             continue
         units = page(pg)["unified"]
-        heads = [u for u in units if compact(u.get("main_text") or "") in
-                 ("abstract", "영문초록", "abstracts")]
+        heads = [u for u in units if _abstract_heading(u)]
         u = next((b for b in units if b["uid"] == row.get("uid")), None)
         if not heads or not u:
             continue
@@ -301,7 +312,7 @@ def english_summary(meta, page):
                 key in compact(v.get("text") or "") for v in u.get("readings") or ()) < 2:
             continue
         out.append(dict(index=i, page=pg, uid=row["uid"], reason="english_summary",
-                        heading=heads[0]["uid"], action="drop", before=raw))
+                        heading=heads[0]["uid"], action="drop", before=row["raw"]))
     return out
 
 
@@ -403,6 +414,10 @@ def reconcile(meta, audit, page, pdf):
     _apply_changes(meta, audit, reference_profiles.changes(meta.get("references") or [], page, pdf))
     from . import reference_brackets
     _apply_changes(meta, audit, reference_brackets.changes(meta.get("references") or [], page, pdf))
+    from . import reference_flow
+    reference_flow.reconcile(meta, audit, page, pdf, _parsed)
+    from . import reference_coverage
+    reference_coverage.reconcile(meta, audit, page, pdf, _parsed)
 
 
 def _apply_changes(meta, audit, edits):

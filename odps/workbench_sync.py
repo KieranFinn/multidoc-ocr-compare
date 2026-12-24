@@ -115,7 +115,15 @@ def _refresh_cell(field, old, local, odps, meta, states):
                      and not old_detail.get("sourceAudit"))
     refresh_english = (field == "journal_en" and "alias" in states and old[0] in ("diff", "alias")
                        and not old_detail.get("sourceAudit"))
-    if [left, right] == old[3:5] and not old_detail.get("sourceRepair") and not (refresh_order or refresh_english):
+    # A single OCR row with embedded newlines can have the same rendered
+    # text as several independent works. Re-evaluate their actual boundaries.
+    refresh_references = (field == "references" and isinstance(local[field], br.ReferenceList)
+                          and ((len(old) > 5 and old[5] and len(local[field]) != old[5][0])
+                               or (old_detail.get("entries") and
+                                   [v["raw"] for v in old_detail["entries"] if v.get("side") == "本地"]
+                                   != list(local[field]))))
+    if ([left, right] == old[3:5] and not old_detail.get("sourceRepair")
+            and not (refresh_order or refresh_english or refresh_references)):
         cell = list(old)
         cell[2] = br.language_flags(field, left, right, meta)
         return cell

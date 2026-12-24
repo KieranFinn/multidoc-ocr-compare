@@ -117,15 +117,43 @@ def _st_render(ctx):
 
 def _st_acquire(ctx):
     import pipeline
+    from workbench_jobs import current
+    session = current.get()
+    job = session.job if session else {}
     pipeline.CFG = pipeline.ensure_cfg() if pipeline.CFG is None else pipeline.CFG
     pages_dir = os.path.join(ctx["doc_dir"], "pages")
     n_pages = len([f for f in os.listdir(pages_dir)
                    if f.startswith("page_") and f.endswith(".jpg")]) if os.path.isdir(pages_dir) else 0
-    chans, src = pipeline.fetch_channels(ctx["doc"], ctx["pdf"], ctx["doc_dir"],
-                                         {"mineru": None, "dots": None, "paddle": None},
-                                         echo=ctx["log"],
-                                         workspace_root=os.path.dirname(os.path.abspath(ctx["out_root"])),
-                                         n_pages=n_pages)
+    if "ocr_resume" in job:
+        resume = job["ocr_resume"]
+        if not session.pdf or session.pdf != resume["pdf_stamp"]:
+            raise RuntimeError("取数期间原稿已变更，未执行后续阶段")
+        src = dict(resume["sources"])
+        for channel, source in list(src.items()):
+            if source in ("API缓存", "API新获取") and not pipeline._cached_channel_dir(ctx["doc_dir"], channel, n_pages):
+                ctx["log"]("[警告] %s 缓存已变更，标记待续跑" % channel)
+                del src[channel]
+        chans = dict(src)
+        ctx["ocr_elapsed"] = resume["elapsed"]
+    else:
+        split = job.get("ocr_scheduling") == "independent"
+        resolve = pipeline.local_channels if split else pipeline.fetch_channels
+        chans, src = resolve(ctx["doc"], ctx["pdf"], ctx["doc_dir"], dict.fromkeys(CH), echo=ctx["log"],
+                             workspace_root=os.path.dirname(os.path.abspath(ctx["out_root"])), n_pages=n_pages)
+        if split:
+            missing = [c for c in CH if not chans.get(c) and pipeline.provider_enabled(c)]
+            if missing:
+                if not session.pdf:
+                    raise RuntimeError("未找到待取数原稿 PDF")
+                pending = dict(channels=missing, n_pages=n_pages, sources=src, pdf_stamp=session.pdf)
+                if "mineru" in missing:
+                    # Native PDF readers stay in the isolated preparation process.
+                    from metapy.document_language import mineru_language
+                    meta = pipeline.CFG.get("mineru_api") or {}
+                    if str(meta.get("model_version")).lower() != "mineru-html":
+                        pending["language"] = mineru_language(ctx["pdf"], meta.get("language"))
+                ctx["ocr_pending"] = pending
+                return
     got = [c for c in CH if chans.get(c)]
     ctx["chans"] = chans
     ctx["log_details"] = {"ocr_sources": {c: src.get(c) for c in got}}
@@ -227,7 +255,7 @@ STAGES = [
     ("unify",   "② 归一", "归一化层",     "merged/ → unified/",            ("merged",), False),
     ("m3",      "③ 提取", "跨页拼接", "unified 跨页块拼接(会写回)", ("unified",), False),
     ("ner",     "③ 提取", "实体抽取", "先从正文单独提取实体，需配置大模型", ("unified",), False),
-    ("layoutx_live", "③ 提取", "layoutx 元数据", "韩文字段二分类，可独立启用 AI 复核", ("unified", "merged"), False),
+    ("layoutx_live", "③ 提取", "layoutx 元数据", "按语种筛查字段疑点，可独立启用 AI 复核", ("unified", "merged"), False),
     ("viewer",  "④ 呈现", "对照查看器", "viewer_compare.html 重建",     ("merged",), False),
 ]
 
@@ -247,7 +275,8 @@ def _stage_missing(sid, dd, have, pdf=None):
         miss.append("uploads/%s.pdf" % os.path.basename(dd))
     return miss
 
-def extract_layoutx_candidate(doc, out_root, dest, *, field_review=None, review_llm=None):
+def extract_layoutx_candidate(doc, out_root, dest, *, field_review=None, review_llm=None,
+                              classifier_only=False):
     """Compute the workbench candidate from current OCR without activating it."""
     import layoutx.compare  # Sets the direct-script imports used by layoutx.extract.
     import layoutx.extract as lx
@@ -259,24 +288,33 @@ def extract_layoutx_candidate(doc, out_root, dest, *, field_review=None, review_
     # Route using the same body-language test as the workbench, in the current
     # document's OCR directory. Do not consult the evaluation or document list.
     import qc
+    from metapy.document_language import CODES
     root = os.path.dirname(os.path.abspath(out_root))
     article = os.path.join(out_root, doc)
+    pdf_path = os.path.join(root, "uploads", doc + ".pdf")
+    language = CODES.get(qc._body_stats(doc, article, cache=False)[1], "unknown")
+    if classifier_only and field_review is not None:
+        # Recheck the actual OCR after stitching. A selection can be stale or
+        # originate from a desktop version that did not yet gate the button.
+        from localblocks.fieldgate import model_available
+        if not model_available(language):
+            field_review = None if language == "ko" else False
     if (os.path.basename(os.path.abspath(out_root)).lower() == "out"
-            and os.path.isfile(os.path.join(root, "uploads", doc + ".pdf"))
-            and qc._body_stats(doc, article, cache=False)[1] == "韩文"):
+            and os.path.isfile(pdf_path) and language == "ko"):
         from localblocks.engine import extract_one
         # Direct comparisons stay offline. The publishing stage supplies the job's explicit LLM choice.
         capture = None
         if field_review is not None:
             from localblocks.fieldgate.review import Review
             # Separate headings, summary spans and reference checks in the efficient review path.
-            capture = Review(enabled=field_review, llm=review_llm, profile="efficient",
-                             pdf_path=os.path.join(root, "uploads", doc + ".pdf"))
+            capture = Review(enabled=field_review, llm=review_llm, profile="efficient", pdf_path=pdf_path)
         meta, decision, _, audit = extract_one(
             root, doc, workspace=True, include_input=True,
             on_evidence=capture.capture if capture is not None else None)
         if capture is not None:
             meta = capture.finish(meta, audit)
+            if "fieldgate" in audit:
+                audit["fieldgate"]["language"] = language
         audit["source_only"] = {"inputs": ["pdf", "ocr"], "sha256": decision["source"],
                                 "version": decision["version"]}
         audit["localblocks"] = decision
@@ -298,19 +336,35 @@ def extract_layoutx_candidate(doc, out_root, dest, *, field_review=None, review_
     with io.open(os.path.join(HERE, "layoutx", "clusters.json"), encoding="utf-8") as fh:
         clusters = json.load(fh)["cluster_list"]
     meta = lx.extract(fp, clusters)
-    return fp, lx_extended.complete_metadata(doc, dest, meta, out_root, workbench=True)
+    options = {}
+    if field_review is not None:
+        from functools import partial
+        from localblocks.fieldgate.multilingual import finish
+        options["field_reviewer"] = partial(finish, article=article, pdf_path=pdf_path,
+                                            language=language, llm=review_llm,
+                                            enabled=field_review is True)
+    return fp, lx_extended.complete_metadata(doc, dest, meta, out_root, workbench=True, **options)
 
 
 def _st_layoutx(ctx):
     import layoutx.extended as lx_extended
+    from workbench_jobs import signature
 
     doc = ctx["doc"]
     out_root = os.path.abspath(ctx["out_root"])
     ws_root = os.path.dirname(out_root)
     dest = workspaces.layout_mirror(out_root)
     online = ctx["field_review"]
+    # An editor can save an authoritative correction while the external model runs.
+    # Do not publish a candidate derived from an older OCR or review snapshot.
+    def source_state():
+        return tuple(signature(os.path.join(out_root, doc, name))
+                     for name in ("metadata.json", "metadata_audit.json", "unified"))
+
+    original = source_state() if online else None
     _, meta = extract_layoutx_candidate(doc, out_root, dest, field_review=online,
-                                       review_llm=_job_llm(ctx) if online else None)
+                                       review_llm=_job_llm(ctx) if online else None,
+                                       classifier_only=ctx.get("classifier_only", False))
     audit = lx_extended.load_audit(os.path.join(dest, doc))
     guard = audit.get("ref_yield_guard") or {}
     if guard.get("state") in ("RED", "AMBER"):
@@ -318,8 +372,13 @@ def _st_layoutx(ctx):
 
     review = audit.get("fieldgate")
     if review:
+        from metapy.document_language import LABELS
         info = {k: review.get(k, []) for k in ("requested", "sent", "changed")}
         info["status"] = review["status"]
+        info["language"] = LABELS.get(review.get("language"), "未知")
+        info["reason"] = review.get("reason")
+        info["manual"] = [f for f, row in review.get("log", {}).items()
+                          if row.get("reason") == "printed_conflict"]
         parts = review.get("transport", {}).get("parts", [])
         if parts:
             info["requests"] = len(parts)
@@ -329,8 +388,9 @@ def _st_layoutx(ctx):
                             if v["status"] in ("rejected", "partial", "no_response", "defer")
                             or v.get("relation_error")]
         ctx.setdefault("log_details", {})["fieldgate"] = info
-        ctx["log"]("字段复核 %s · 待审 %d · 送审 %d · 修改 %d" %
-                   (info["status"], len(info["requested"]), len(info["sent"]), len(info["changed"])))
+        ctx["log"]("字段复核 %s · %s · 待审 %d · 送审 %d · 修改 %d" %
+                   (info["language"], info["status"], len(info["requested"]), len(info["sent"]),
+                    len(info["changed"])))
         if parts:
             ctx["log"]("独立复核共 %d 次请求 · 使用局部题头 %d 项" % (len(parts), len(info["heading"])))
         if info["printed_byline"]:
@@ -338,8 +398,13 @@ def _st_layoutx(ctx):
         if info["status"] not in ("received", "not_required", "local_only") or (
                 info["status"] == "received" and info["rejected"]):
             failure = ", ".join(info["rejected"]) or info["status"]
-            notice = "字段复核未完成，未采纳未通过的 AI 答复（%s）" % failure
+            if info["manual"]:
+                notice = "原刊与 OCR 有分歧，已保留原值，请人工核对（%s）" % failure
+            else:
+                notice = "字段复核未完成，未采纳未通过的 AI 答复（%s）" % failure
             ctx["warn"] = " · ".join(filter(None, (ctx.get("warn"), notice)))
+    if online and original != source_state():
+        raise RuntimeError("复核期间原文或元数据已更新，本次候选未发布")
     lx_extended.publish_active(doc, out_root, dest, meta)
     import final_output
     final_output.sync_metadata(doc, out_root)
@@ -465,10 +530,12 @@ def run(doc, ids, pdf=None, out_root=None, log=print, *, review_llm=None, field_
             return {"doc": doc, "results": {}, "ok": True}
     pdf = pdf or _find_pdf(doc, out_root)
     # Legacy callers may omit the option. Freeze it before NER loads any shared configuration.
+    # Desktop jobs and automatic NER never opt in to unclassified review.
+    classifier_only = field_review is None or session is not None
     if field_review is None:
         field_review = review_llm is not None or "ner" in todo
     ctx = {"doc": doc, "doc_dir": dd, "out_root": out_root, "pdf": pdf,
-           "field_review": field_review is True,
+           "field_review": field_review is True, "classifier_only": classifier_only,
            "log": log, "sizes": _sizes(dd) if ARTIFACTS["pages"](dd) else [],
            "requested_stages": todo, "review_llm": review_llm}
     for pos, sid in enumerate(todo):
@@ -490,9 +557,15 @@ def run(doc, ids, pdf=None, out_root=None, log=print, *, review_llm=None, field_
             if session:
                 session.stage = sid
             msg = RUNNERS[sid](ctx) or ""
+            if sid == "acquire" and "ocr_pending" in ctx:
+                # No checkpoint, merge or user-visible completion until all providers have settled.
+                pending = dict(ctx["ocr_pending"], remaining=todo[pos:], started=t0)
+                return {"doc": doc, "results": results, "ok": True, "ocr_pending": pending}
             if session:
                 session.mark(sid, ctx)
             el = int(time.time() - t0)
+            if sid == "acquire":
+                el += ctx.get("ocr_elapsed", 0)
             results[sid] = {"ok": True, "skipped": False, "msg": msg, "elapsed": el}
             if ctx.get("log_details"):
                 results[sid]["log_details"] = ctx["log_details"]

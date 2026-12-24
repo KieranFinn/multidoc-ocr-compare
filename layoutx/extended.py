@@ -360,10 +360,16 @@ def _apply_source_review(meta, source_dir, work_dir):
         meta.update(abstain=False, abstain_reason=None)
     audit = load_audit(work_dir)
     audit["source_review"] = review
+    if meta.get("ru_extraction"):
+        for detail in (meta["ru_extraction"], audit.get("ru_extraction") or {}):
+            for key in fields:
+                for section in ("absent", "flags", "evidence", "changes"):
+                    (detail.get(section) or {}).pop(key, None)
     save_audit(work_dir, audit)
 
 
-def complete_metadata(doc, out_root, layout_meta, source_root, *, workbench=False, disabled_boundaries=()):
+def complete_metadata(doc, out_root, layout_meta, source_root, *, workbench=False, disabled_boundaries=(),
+                      field_reviewer=None):
     """在独立输出根中计算完整字段，工作台链路启用有来源的补充证据。"""
     dest_dir = os.path.join(out_root, doc)
     with tempfile.TemporaryDirectory(prefix="layoutx_extended_") as work_root:
@@ -434,7 +440,18 @@ def complete_metadata(doc, out_root, layout_meta, source_root, *, workbench=Fals
             merged, source_dir, source_pdf, disabled=disabled_boundaries)
         save_audit(work_dir, audit)
         if workbench:
+            # Keep manual, hash-verified source reviews as the final authority.
+            if __package__:
+                from . import ru
+            else:
+                import ru
+            if ru.enrich(merged, audit, source_dir, source_pdf, protected=carried) or "ru_source_error" in audit:
+                save_audit(work_dir, audit)
             _apply_source_review(merged, source_dir, work_dir)
+            if field_reviewer is not None:
+                audit = load_audit(work_dir)
+                merged = field_reviewer(merged, audit)
+                save_audit(work_dir, audit)
         merged["generated"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         audit = os.path.join(work_dir, "metadata_audit.json")
         audit_dest = os.path.join(dest_dir, "metadata_audit.json")

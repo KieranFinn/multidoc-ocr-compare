@@ -1,0 +1,177 @@
+"""Synthetic, source-only regression cases for Russian print layouts."""
+
+import unittest
+
+from layoutx.ru import headings, imprint
+from layoutx.ru.source import Article
+
+
+def line(text, y, size=10, x=50, bold=False, height=None):
+    return [x, y, x + 190, y + (height or size), size, 16 if bold else 0, 0, text]
+
+
+def article(*pages):
+    data = {"sha256": "", "pages": [{"w": 600, "h": 800, "lines": rows} for rows in pages]}
+    a = Article(data, ".")
+    a._ocr = {p: {} for p in range(1, a.count + 1)}
+    return a
+
+
+class RussianHeadingTests(unittest.TestCase):
+    def test_school_explicit_issue_and_no_false_volume(self):
+        a = article(
+            [
+                line("Экономика в школе", 25),
+                line("История образования", 130, 24, bold=True),
+                line("Школа № 13 в 1997 году", 180),
+                line("2006.", 744),
+                line("45", 776),
+            ],
+            [
+                line("Экономика в школе", 25),
+                line("№ 3, 2012", 40),
+                line("46", 776),
+            ],
+        )
+        meta = {}
+        self.assertTrue(imprint.apply(a, meta))
+        self.assertEqual(meta["year"]["value"], 2012)
+        self.assertEqual(meta["issue"]["value"], 3)
+        self.assertEqual(meta["pages"]["value"], "45-46")
+        self.assertEqual(set(a.absences), {"volume"})
+
+    def test_school_parent_title_and_no_issue_from_body(self):
+        a = article(
+            [
+                line("Финансовое приложение", 25),
+                line("Деньги и сбережения", 130, 24, bold=True),
+                line("Совместный проект журнала «Экономика", 240),
+                line("в школе» и образовательного центра.", 252),
+                line("См. предыдущий выпуск № 4, 2009.", 350),
+                line("2006.", 735),
+            ]
+        )
+        meta = {"year": {"value": 2009}}
+        imprint.apply(a, meta)
+        self.assertEqual(meta["journal"]["value"], "Экономика в школе")
+        for field in ("volume", "year", "issue"):
+            self.assertIsNone(meta[field]["value"])
+            self.assertIn(field, a.absences)
+        # No OCR and no trustworthy folio. This stays unresolved.
+        self.assertNotIn("pages", a.absences)
+
+    def test_vertical_imprints_on_all_pages(self):
+        pages = []
+        for p in range(9):
+            issue, year = (4, 2015) if p < 3 else (1, 2016)
+            pages.append(
+                [
+                    line(
+                        f"выпуск №{issue}(36), {year} © корпоративные финансы, {year}", 130, 11.8, height=270
+                    ),
+                    line(str(20 + p), 770),
+                ]
+            )
+        a = article(*pages)
+        meta = {}
+        self.assertTrue(imprint.apply(a, meta))
+        self.assertEqual(meta["year"]["value"], 2016)
+        self.assertEqual(meta["issue"]["value"], 1)
+        self.assertIn("volume", a.absences)
+        self.assertIn("imprint_year", a.flags)
+
+    def test_russian_title_after_preceding_article(self):
+        a = article(
+            [line("Конец предыдущей статьи.", 130)],
+            [
+                line("БИЗНЕС И ВЛАСТЬ", 65, 24, bold=True),
+                line("РАЗВИТИЕ ТОРГОВЛИ", 190, 18),
+                line("55", 760),
+            ],
+            [line("56", 760)],
+        )
+        a.profile = "society"
+        meta = {}
+        headings.apply(a, meta)
+        self.assertEqual(a.start, 2)
+        self.assertEqual(meta["title"]["value"], "РАЗВИТИЕ ТОРГОВЛИ")
+        self.assertEqual(meta["title"]["page"], 2)
+        self.assertEqual(meta["pages"]["value"], "55-56")
+
+    def test_ocr_title_skips_overlaid_note(self):
+        a = article([line("Краткая аннотация", 310)])
+        a.profile = "foresight"
+        a._ocr[1] = {
+            "w": 600,
+            "h": 800,
+            "unified": [
+                {"box": [10, 37, 580, 530], "main_text": "* Решением министерства"},
+                {"box": [20, 38, 580, 98], "main_text": "Вклад компаний в развитие науки"},
+            ],
+        }
+        meta = {}
+        headings.apply(a, meta)
+        self.assertEqual(meta["title"]["value"], "Вклад компаний в развитие науки")
+        self.assertEqual(meta["title"]["evidence"]["source"], "unified")
+
+    def test_conference_strapline_and_main_title(self):
+        a = article(
+            [
+                line("СОЦИОЛОГИЯ МЕДИА", 50),
+                line("Всероссийская конференция", 95, 16, bold=True),
+                line("СОЦИОЛОГИЯ МЕДИА", 170, 16, bold=True),
+                line("Материалы круглого стола", 187, 14, bold=True),
+                *[line("Строка текста", y) for y in range(240, 325, 15)],
+            ]
+        )
+        a.profile = "media"
+        meta = {}
+        headings.apply(a, meta)
+        self.assertEqual(meta["title"]["value"], "СОЦИОЛОГИЯ МЕДИА Материалы круглого стола")
+
+    def test_english_citation_keeps_its_column(self):
+        a = article(
+            [
+                line("Управление исследованиями", 65, 22),
+                line("Ключевые слова", 580),
+                line("Цитирование: Poe A. (2020) Science", 580, x=300),
+                line("Управление, исследования", 592),
+                line("and Innovation. Foresight and STI", 592, x=300),
+                line("Governance, 14(1), 5–13.", 604, x=300),
+                line("Форсайт Т. 14 № 1 2020", 755),
+            ]
+        )
+        meta = {"title_en": {"value": "Управление исследованиями"}}
+        imprint.apply(a, meta)
+        headings.apply(a, meta)
+        self.assertEqual(meta["title_en"]["value"], "Science and Innovation")
+        self.assertEqual(meta["journal_en"]["value"], "Foresight and STI Governance")
+
+    def test_no_english_title_from_references(self):
+        a = article(
+            [line("Анализ данных", 190, 14)],
+            [
+                line("References", 86, 14, bold=True),
+                line("Poe A. (2020) An article. E-journal Corporate Finance.", 105, 11),
+            ],
+        )
+        a.profile = "corporate"
+        meta = {"title_en": {"value": "References"}, "journal_en": {"value": "Poe A."}}
+        imprint._english_journal(a, meta)
+        headings.apply(a, meta)
+        self.assertIsNone(meta["title_en"]["value"])
+        self.assertIsNone(meta["journal_en"]["value"])
+
+    def test_translation_begins_on_same_line_as_label(self):
+        a = article(
+            [
+                line("Перевод статьи: Levin A.B., Petrov K.N. An algorithm", 24),
+                line("for models of transportation //", 36),
+                line("Business Informatics. 2020. No. 2 (50). P. 3–12.", 48),
+                line("Алгоритм моделирования перевозок", 84, 18),
+            ]
+        )
+        a.profile = "informatics"
+        meta = {}
+        headings.apply(a, meta)
+        self.assertEqual(meta["title_en"]["value"], "An algorithm for models of transportation")

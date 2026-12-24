@@ -117,6 +117,23 @@ MODEL_SHA256 = "3ddb6e251203bc16de68d1f4439824cf759e752d860e379e4d1a994855903535
 
 
 @lru_cache(maxsize=1)
+def _matches_model(path, stamp, expected):
+    """The UI can verify the pinned file without compiling the trees on the Qt thread."""
+    return hashlib.sha256(path.read_bytes()).hexdigest() == expected
+
+
+def model_available(language):
+    if language != "ko":
+        return False
+    path = Path(__file__).with_name("model.json")
+    try:
+        info = path.stat()
+        return _matches_model(path, (info.st_mtime_ns, info.st_size, info.st_ino), MODEL_SHA256)
+    except OSError:
+        return False
+
+
+@lru_cache(maxsize=1)
 def load_model():
     gate = Gate(Path(__file__).with_name("model.json"))
     if gate.digest != MODEL_SHA256:

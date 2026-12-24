@@ -62,7 +62,7 @@ def error_kind(exc):
         return "error"
     if code == 429 or re.search(r"\b429\b|too many requests|rate limit|限流", text):
         return "limit"
-    if isinstance(exc, (TimeoutError, ConnectionError)) or code == 408 or re.search(
+    if isinstance(exc, (TimeoutError, ConnectionError)) or type(exc).__name__.endswith("Timeout") or code == 408 or re.search(
             r"timed? ?out|timeout|超时|connection reset|temporarily unavailable", text):
         return "timeout"
     if code in (500, 502, 503, 504) or re.search(r"\b50[0234]\b", text):
@@ -99,16 +99,86 @@ class Book:
 
     def initialize(self):
         with self.connect() as db:
-            db.execute("PRAGMA journal_mode=WAL")
+            # Switching a new database to WAL can return SQLITE_BUSY immediately
+            # despite busy_timeout when several spawned workers open it together.
+            deadline = time.monotonic() + 1
+            for attempt in range(8):
+                try:
+                    db.execute("PRAGMA journal_mode=WAL").fetchone()
+                    break
+                except sqlite3.OperationalError as exc:
+                    if ("locked" not in str(exc).lower() or attempt == 7
+                            or time.monotonic() >= deadline):
+                        raise
+                    time.sleep(.02 * (attempt + 1))
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS checkpoints (
                     doc TEXT, stage TEXT, stamp TEXT, PRIMARY KEY(doc,stage));
                 CREATE TABLE IF NOT EXISTS requests (
                     doc TEXT, ts REAL, stage TEXT, channel TEXT, model TEXT,
                     seconds REAL, status TEXT, input INTEGER, output INTEGER, total INTEGER, pages INTEGER);
+                CREATE INDEX IF NOT EXISTS requests_ocr_success ON requests(doc,ts,channel)
+                    WHERE stage='acquire' AND status='ok';
                 CREATE TABLE IF NOT EXISTS rates (
                     channel TEXT, model TEXT, a REAL, b REAL, PRIMARY KEY(channel, model));
             """)
+
+    def completed_ocr(self, starts):
+        """One entry per successful document/provider in these active runs only."""
+        if not starts or not self.path.is_file():
+            return set()
+        # Do not count cache hits, old runs, failed requests or duplicate successes.
+        values = ",".join("(?,?)" for _ in starts)
+        args = [x for pair in starts.items() for x in pair]
+        try:
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=.02)) as db:
+                return set(db.execute(f"""
+                    WITH running(doc,started) AS (VALUES {values})
+                    SELECT r.doc,r.channel FROM running JOIN requests r ON r.doc=running.doc
+                    WHERE r.ts>=running.started AND r.stage='acquire' AND r.status='ok'""", args))
+        except sqlite3.Error:
+            # A busy or not-yet-initialized ledger must not stop dispatch.
+            return set()
+
+    def pending_remote(self, doc, channel):
+        """Return the receipt signature and opaque job ID, never credentials or URLs."""
+        with self.connect() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS remote_ocr(
+                doc TEXT, channel TEXT, stamp TEXT, job TEXT, sent REAL, PRIMARY KEY(doc,channel))""")
+            return db.execute("SELECT stamp,job,sent FROM remote_ocr WHERE doc=? AND channel=?",
+                              (doc, channel)).fetchone()
+
+    def receipt_times(self, doc=None):
+        """Read-only hints for the UI and queue. The HTTP layer verifies each receipt."""
+        if not self.path.is_file():
+            return {}
+        sql = "SELECT doc,channel,sent FROM remote_ocr"
+        args = ()
+        if doc is not None:
+            sql += " WHERE doc=?"
+            args = (doc,)
+        result = {}
+        try:
+            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=.2)) as db:
+                for name, channel, sent in db.execute(sql, args):
+                    result.setdefault(name, {})[channel] = sent
+        except sqlite3.OperationalError:
+            # A workspace without any remote jobs has no remote_ocr table yet.
+            return {}
+        return result
+
+    def remote_job(self, doc, channel, stamp):
+        row = self.pending_remote(doc, channel)
+        return row[1:] if row and row[0] == stamp else None
+
+    def remember_remote(self, doc, channel, stamp, job, sent):
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO remote_ocr VALUES (?,?,?,?,?)",
+                       (doc, channel, stamp, job, sent))
+
+    def forget_remote(self, doc, channel, stamp):
+        with self.connect() as db:
+            db.execute("DELETE FROM remote_ocr WHERE doc=? AND channel=? AND stamp=?", (doc, channel, stamp))
 
     def rates(self, values):
         self.initialize()
@@ -125,10 +195,12 @@ class Book:
             return db.execute("""
               SELECT stage,channel,model,count(*),sum(input),sum(output),sum(total),sum(pages),
                      sum(charge),count(*)-count(charge),a,b
-              FROM (SELECT r.*,p.a,p.b,
-                 CASE WHEN stage='acquire' THEN pages*p.a
+              FROM (SELECT r.*,coalesce(p.a,legacy.a) AS a,p.b,
+                 CASE WHEN stage='acquire' THEN pages*coalesce(p.a,legacy.a)
                       ELSE (input*p.a+output*p.b)/1000000.0 END AS charge
-                 FROM requests r LEFT JOIN rates p USING(channel,model))
+                 FROM requests r LEFT JOIN rates p USING(channel,model)
+                 LEFT JOIN rates legacy ON r.stage='acquire' AND r.channel=legacy.channel
+                       AND r.model<>'' AND legacy.model='' AND p.model IS NULL)
               GROUP BY stage,channel,model ORDER BY stage,channel,model
             """).fetchall()
 
@@ -173,6 +245,10 @@ class Session:
                 return None
             gate = self.sources/"localblocks"/"fieldgate"
             stamps.append(self.job.get("field_review"))
+            if self.job.get("field_review"):
+                stamps.append(self.job.get("review_scope"))
+            stamps.extend(signature(p) for p in (gate/"multilingual.py", self.sources/"metapy"/"document_language.py",
+                                                  self.sources/"metapy"/"langid.py", self.sources/"qc.py"))
             stamps.extend(signature(self.sources/"localblocks"/p) for p in ("workbench.py", "reference_sections.py", "hanging_references.py", "reference_margins.py", "reference_numbers.py"))
             stamps.extend(signature(self.sources/"layoutx"/p) for p in ("references.py", "reference_roles.py"))
             stamps.extend(signature(gate/p) for p in (

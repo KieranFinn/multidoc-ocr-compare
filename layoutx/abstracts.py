@@ -1438,7 +1438,8 @@ def extract_abstracts(doc, out_root, *, source_pdf=None):
         pdata, result["abstract_en"], (meta.get("title_en") or {}).get("value"))
     result["abstract_en"] = _repair_printed_english_affixes(pdata, result["abstract_en"], source_pdf)
     latin_lines = []
-    if langid.classify_page(pdata[0]) in ("ru", "pt", "fr"):
+    language = langid.classify_page(pdata[0])
+    if language in ("ru", "pt", "fr"):
         latin = _latin_abs_res(pdata, pages)
         if latin["abstract"].get("value"):
             result["abstract"] = latin["abstract"]
@@ -1448,7 +1449,7 @@ def extract_abstracts(doc, out_root, *, source_pdf=None):
         for field in ("keywords", "keywords_en"):
             if not meta.get(field) and latin[field]:
                 meta[field] = latin[field]
-    if not result["abstract"].get("value") and result["abstract_en"].get("value"):
+    if language != "ru" and not result["abstract"].get("value") and result["abstract_en"].get("value"):
         result["abstract"] = dict(result["abstract_en"], confidence=dict(
             result["abstract_en"].get("confidence") or {}, fallback_from="abstract_en"))
     meta.update(result)

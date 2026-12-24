@@ -3755,7 +3755,7 @@ def extract(fp, clusters, *, restore_keyword_byline=True, restore_keyword_bullet
         bracket_ko, bracket_en = bracket_keywords(ps)
         ko_kw = bracket_ko if ko_dirty and bracket_ko else (ko_kw or bracket_ko)
         en_kw = en_kw or bracket_en
-    if en_kw and (not ko_kw or keyword_dirty(ko_kw)):
+    if en_kw and (not ko_kw or keyword_dirty(ko_kw)) and langid.classify_page(p0) != "ru":
         ko_kw = en_kw
     blocked = set(fold(x) for x in ko_kw + en_kw)
     blocked |= {fold(x) for x in re.split(r"[\s:：;；,，·•\-–—<>《》『』「」()（）]+", title or "") if len(fold(x)) >= 2}

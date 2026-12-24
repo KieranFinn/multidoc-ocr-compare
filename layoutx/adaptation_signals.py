@@ -69,18 +69,18 @@ def _signal(signals, kind, field, reason):
         signals.append(item)
 
 
-def _heuristics(meta, fp, signals):
+def _heuristics(meta, fp, signals, states):
     title = _field(meta, "title") or ""
     title_en = _field(meta, "title_en") or ""
     authors = meta.get("authors") or []
-    if not title:
+    if not title and states.get("title") != "not_printed":
         _signal(signals, "missing_title", "title", "题名仍为空")
-    elif len(title) > 250 or re.match(r"^(?:본\s*연구는|본고는|In conclusion\b)", title, re.I):
+    elif title and (len(title) > 250 or re.match(r"^(?:본\s*연구는|본고는|In conclusion\b)", title, re.I)):
         _signal(signals, "suspect_title_content", "title", "题名疑似正文或异常长文本")
     if re.match(r"^(?:keywords?\b|in conclusion\b|(?:senior|principal)\s+researcher\b)",
                 title_en, re.I) or len(title_en) > 400:
         _signal(signals, "suspect_english_title_zone", "title_en", "英题疑似关键词、结论或署名区域")
-    if meta.get("abstain"):
+    if meta.get("abstain") and states.get("authors") != "not_printed":
         _signal(signals, "author_abstain", "authors", meta.get("abstain_reason") or "作者弃权")
     normalized = [re.sub(r"\s+", "", str(a.get("name") or "")).casefold()
                   for a in authors if isinstance(a, dict) and a.get("name")]
@@ -89,7 +89,7 @@ def _heuristics(meta, fp, signals):
         _signal(signals, "duplicate_authors", "authors", "重复作者: " + ",".join(duplicates[:4]))
     key = fp.get("cluster_key") or []
     keyword_location = key[6] if len(key) > 6 else "none"
-    if keyword_location != "none" and not _field(meta, "keywords"):
+    if keyword_location != "none" and not _field(meta, "keywords") and states.get("keywords") != "not_printed":
         _signal(signals, "keyword_label_without_output", "keywords",
                 "画像存在关键词位置 %s，但字段为空" % keyword_location)
     for field in ("keywords", "keywords_en"):
@@ -99,11 +99,15 @@ def _heuristics(meta, fp, signals):
             _signal(signals, "suspect_keyword_prose", field, "关键词疑似混入正文")
 
 
-def build_record(doc, fp, old, new, verdict, root, *, qc_issues=()):
+def build_record(doc, fp, old, new, verdict, root, *, qc_issues=(), field_status=None):
     """抽取结束后生成一条信号；没有可行动信号时返回 None。"""
     signals = []
     comparisons = {}
+    states = field_status if field_status is not None else qc.source_status(new).get("field_status", {})
     for field in FIELDS if old else ():
+        # A verified omission can legitimately remove an older false positive.
+        if states.get(field) == "not_printed":
+            continue
         rec = (verdict.get("fields") or {}).get(field) or {}
         assessment = rec.get("assessment")
         if not rec.get("same") and assessment in ("new_worse", "different_unresolved"):
@@ -111,9 +115,16 @@ def build_record(doc, fp, old, new, verdict, root, *, qc_issues=()):
         if rec.get("evidence"):
             comparisons[field] = [{k: _brief(e.get(k)) for k in ("value", "channel_supported", "excerpt")}
                                   for e in rec["evidence"][:3]]
-    _heuristics(new, fp, signals)
+    _heuristics(new, fp, signals, states)
     for label in qc_issues:
-        _signal(signals, "missing_required", QC_FIELDS[label], "质检缺项：%s" % label)
+        field = QC_FIELDS.get(label)
+        # Manual notes and editorial warnings affect publication QC only.
+        if not field or states.get(field) in ("not_printed", "extracted"):
+            continue
+        if states.get(field) == "review":
+            _signal(signals, "review_required", field, "字段需核对：%s" % label)
+        else:
+            _signal(signals, "missing_required", field, "质检缺项：%s" % label)
     if not signals:
         return None
 
@@ -133,7 +144,7 @@ def build_record(doc, fp, old, new, verdict, root, *, qc_issues=()):
         "keyword_pos": labels.get("keyword_pos"),
     }
     signal_fields = sorted({x["field"] for x in signals})
-    old_values = {f: _brief(_field(old, f)) for f in signal_fields}
+    old_values = {f: _brief(_field(old or {}, f)) for f in signal_fields}
     new_values = {f: _brief(_field(new, f)) for f in signal_fields}
     return {
         "doc": doc,
@@ -374,8 +385,9 @@ def review_batch(out_root, docs, *, path=None):
                 old = extended.read_baseline(dd)
                 verdict = compare.verdict(doc, old, meta) if old else {}
                 fp = {"cluster_key": (meta.get("layout") or {}).get("fingerprint")}
-                issues = qc.qc_of(doc, out_dir=out_root, ner_root=ner_root, meta=meta)["issues"]
-                record = build_record(doc, fp, old, meta, verdict, out_root, qc_issues=issues)
+                quality = qc.qc_of(doc, out_dir=out_root, ner_root=ner_root, meta=meta)
+                record = build_record(doc, fp, old, meta, verdict, out_root,
+                                      qc_issues=quality["issues"], field_status=quality.get("field_status"))
                 if record is not None:
                     record["input_stamp"] = json.dumps(stamp)
                 updates[doc], stamps[doc] = record, stamp

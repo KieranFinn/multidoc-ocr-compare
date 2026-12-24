@@ -13,6 +13,8 @@ import re
 from collections import Counter
 from difflib import SequenceMatcher
 
+from metapy.reference_text import reference_text
+
 from .candidates.core import FIELDS, LISTS, NUM, norm, plain
 from .context import CHANNELS
 from .risk import ordinal
@@ -388,6 +390,9 @@ def book(answer, task, ix, original, risks, sources):
         try:
             require(counts[i] == 1, "conflicting_edits")
             x = book_edit(e, ix, task["pages"], visible, original, risks, cache)
+            x = [reference_text(item) for item in x]
+            for item in x:
+                content(item)
             if e["op"] == "insert":
                 inserted[i] = x
                 cache.update(map(key, x))

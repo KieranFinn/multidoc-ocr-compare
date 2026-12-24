@@ -154,8 +154,10 @@ def byline(meta, review, new, answers, links, changed):
 
 def parse_entry(text, review, proof, previous):
     from metapy import refs as grammar
+    from metapy.reference_text import reference_text
 
     location_data = location(review, proof, text)
+    text = reference_text(text)
     fields = grammar._extract_fields(text, tailflow=grammar._manual_like(text))
     if any(k in grammar._validate_fields(fields) for k in grammar.T_NULL_KEYS):
         fields["title"] = None

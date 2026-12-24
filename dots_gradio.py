@@ -90,6 +90,24 @@ def _result(message, name):
     return message["data"]
 
 
+def event_result(line, event_id, name):
+    if not line.startswith(b"data:"):
+        return None
+    try:
+        event = json.loads(line[5:].strip())
+    except ValueError:
+        return None
+    if not isinstance(event, dict) or event.get("event_id") not in (None, event_id):
+        return None
+    kind = event.get("msg")
+    if kind in ("unexpected_error", "queue_full", "close_stream"):
+        raise RuntimeError("dots %s 队列提前结束 (%s)" % (name, kind))
+    if kind == "process_completed" and event.get("event_id") == event_id:
+        if not event.get("success"):
+            raise RuntimeError("dots %s 执行失败" % name)
+        return _result(event.get("output"), name)
+
+
 def _events(opener, url, event_id, name, timeout, log):
     """Read this job's final event. A reconnect must never re-submit a job."""
     start = last = time.monotonic()
@@ -107,21 +125,9 @@ def _events(opener, url, event_id, name, timeout, log):
                     if now - last > 30:
                         log("   dots %s 已等待 %.0fs" % (name, now - start))
                         last = now
-                    if not line.startswith(b"data:"):
-                        continue
-                    try:
-                        event = json.loads(line[5:].strip())
-                    except ValueError:
-                        continue
-                    if not isinstance(event, dict) or event.get("event_id") not in (None, event_id):
-                        continue
-                    kind = event.get("msg")
-                    if kind in ("unexpected_error", "queue_full", "close_stream"):
-                        raise RuntimeError("dots %s 队列提前结束 (%s)" % (name, kind))
-                    if kind == "process_completed" and event.get("event_id") == event_id:
-                        if not event.get("success"):
-                            raise RuntimeError("dots %s 执行失败" % name)
-                        return _result(event.get("output"), name)
+                    result = event_result(line, event_id, name)
+                    if result is not None:
+                        return result
         except urllib.error.HTTPError:
             raise
         except (OSError, http.client.IncompleteRead):
@@ -150,6 +156,41 @@ def _zip_url(data, base, prefix):
     raise RuntimeError("dots 输出里没有结果 zip")
 
 
+def api_prefix(cfg):
+    prefix = cfg.get("api_prefix") or "/gradio_api"
+    if not re.fullmatch(r"/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*", prefix):
+        raise RuntimeError("dots 接口前缀无效，未上传")
+    return prefix
+
+
+def file_input(uploaded, pdf_path):
+    if (
+        not isinstance(uploaded, list)
+        or not uploaded
+        or not isinstance(uploaded[0], str)
+        or not uploaded[0]
+    ):
+        raise RuntimeError("dots 上传未返回有效文件路径")
+    return {
+        "path": uploaded[0],
+        "orig_name": os.path.basename(pdf_path),
+        "meta": {"_type": "gradio.FileData"},
+    }
+
+
+def apply_update(deps, ids, data, name, result):
+    state, text = ids[0], ids[-1]
+    out = dict(zip(deps[name][1]["outputs"], result))
+    new_state = out.get(state)
+    if isinstance(new_state, dict) and "__type__" not in new_state:
+        data[state] = new_state
+    prompt = out.get(text)
+    if isinstance(prompt, dict):
+        prompt = prompt.get("value")
+    if isinstance(prompt, str) and prompt:
+        data[text] = prompt
+
+
 def fetch_zip(pdf_path, meta, multipart, retry, log):
     base = (meta.get("base") or OFFICIAL).rstrip("/")
     timeout = int(meta.get("timeout", 1800))
@@ -162,9 +203,7 @@ def fetch_zip(pdf_path, meta, multipart, retry, log):
             return r.read()
 
     cfg = retry("dots /config", lambda: json.loads(request(base + "/config", wait=min(timeout, 60))))
-    prefix = cfg.get("api_prefix") or "/gradio_api"
-    if not re.fullmatch(r"/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*", prefix):
-        raise RuntimeError("dots 接口前缀无效，未上传")
+    prefix = api_prefix(cfg)
     deps, preview, ids, data = _plan(cfg, meta, base, log)
     state, example, file, key, model, _, _, _, text = ids
     limit = cfg.get("max_file_size")
@@ -194,15 +233,7 @@ def fetch_zip(pdf_path, meta, multipart, retry, log):
         )
 
     def update(name):
-        out = dict(zip(deps[name][1]["outputs"], call(name)))
-        new_state = out.get(state)
-        if isinstance(new_state, dict) and "__type__" not in new_state:
-            data[state] = new_state
-        prompt = out.get(text)
-        if isinstance(prompt, dict):
-            prompt = prompt.get("value")
-        if isinstance(prompt, str) and prompt:
-            data[text] = prompt
+        apply_update(deps, ids, data, name, call(name))
 
     # The new preview takes prompt text as an input. The old one sets state first.
     if preview == PREVIEW:
@@ -214,18 +245,7 @@ def fetch_zip(pdf_path, meta, multipart, retry, log):
             "Content-Length": str(length),
         }
         uploaded = json.loads(request(root + "/upload", body, headers))
-    if (
-        not isinstance(uploaded, list)
-        or not uploaded
-        or not isinstance(uploaded[0], str)
-        or not uploaded[0]
-    ):
-        raise RuntimeError("dots 上传未返回有效文件路径")
-    data[file] = {
-        "path": uploaded[0],
-        "orig_name": os.path.basename(pdf_path),
-        "meta": {"_type": "gradio.FileData"},
-    }
+    data[file] = file_input(uploaded, pdf_path)
     update(preview)
     if preview == LEGACY:
         update(PROMPT)

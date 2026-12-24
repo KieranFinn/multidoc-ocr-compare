@@ -12,6 +12,7 @@ if __package__:
 else:
     import reference_roles
 from metapy import langid, refs as grammar
+from metapy.reference_text import reference_text
 from metapy.common import (CONTENT_TYPES, channel_blocks, channel_lines, load_audit,
                            read_unified, save_audit)
 
@@ -751,14 +752,15 @@ def _field_entries(entries, style, doc_dir, pdata):
     uid_count = collections.Counter(e["uid"] for e in entries)
     refs, audits = [], []
     for e in entries:
-        fields = grammar._extract_fields(e["text"], tailflow=grammar._manual_like(e["text"]))
+        raw = reference_text(e["text"])
+        fields = grammar._extract_fields(raw, tailflow=grammar._manual_like(raw))
         issues = grammar._validate_fields(fields)
         if any(k in issues for k in grammar.T_NULL_KEYS):
             fields["title"] = None
         agree = grammar._field_agree(fields, umap[e["uid"]], probe_suspect=uid_count[e["uid"]] >= 3)
         level, basis, review = grammar._grade_entry(fields, agree, e["block_review"],
                                                     e["block_level"], umap.get(e["uid"]), issues)
-        refs.append({"num": e["num"], "style": style, "raw": e["text"], "page": e["page"],
+        refs.append({"num": e["num"], "style": style, "raw": raw, "page": e["page"],
                      "box": e["box"], "uid": e["uid"], "authors": fields["authors"],
                      "authors_raw": fields["authors_raw"], "et_al": fields.get("et_al"),
                      "year": fields["year"], "title": fields["title"], "source": fields["source"],
@@ -769,6 +771,8 @@ def _field_entries(entries, style, doc_dir, pdata):
                      "editor": fields.get("editor"), "confidence": {"level": level, "source": "layoutx_region"}})
         audits.append({"num": e["num"], "uid": e["uid"], "page": e["page"], "basis": basis,
                        "ch_agree": agree, "review_comment": review})
+        if raw != e["text"]:
+            audits[-1]["ocr_raw"] = e["text"]
     return refs, audits
 
 
@@ -1113,6 +1117,11 @@ def extract_references(doc, out_root, *, split_printed=True, reader=None):
                  "container_title": x.get("container_title"), "publisher": x.get("publisher"),
                  "editor": x.get("editor"), "confidence": {"level": "mid", "source": "layoutx_footnote_biblio"}}
                 for x in notes if grammar._fref_has_biblio_evidence(x.get("raw") or "")]
+        # Only normalise the bibliography copy, not the source footnote.
+        for ref in refs:
+            for name in ("raw", "title", "authors_raw", "source"):
+                ref[name] = reference_text(ref[name])
+            ref["authors"] = [reference_text(author) for author in ref["authors"]]
     meta["references"] = refs
     _write_meta(doc_dir, meta)
     validation = {"entry_count": len(refs), "region_pages": sorted(p + 1 for p in ref_pages),

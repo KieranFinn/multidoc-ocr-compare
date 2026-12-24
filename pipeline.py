@@ -140,16 +140,8 @@ def _cached_channel_dir(out, ch, n_pages=None):
     return cached if _channel_cache_ready(cached, ch, n_pages) else None
 
 
-def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n_pages=None):
-    """② 渠道获取(独立可跑, stages.py 与 main 共用一份实现)。
-
-    返回 (chans, SRC_KIND)。chans_in 里已给的渠道(命令行/inbox 指定)原样保留不再获取;
-    其余依次查 inbox、自动命令、缓存和已启用的 API。无 PDF 就无法重取。
-
-    MinerU 只走云端 API(2026-11-13 移除桌面版 CDP 驱动): API 失败就是这一路失败,
-    不再回落到驱动本地 App。理由见 README「渠道获取」——桌面驱动的成功依赖窗口焦点、
-    依赖 App 版本, 且失败方式是"卡住"而不是"报错", 与并发调度天然冲突。
-    """
+def local_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n_pages=None):
+    """Resolve explicit inputs, inbox, local commands and complete caches once per document."""
     log_ = echo or log
     chans = dict(chans_in)
     SRC_KIND = {k: "命令行参数" for k, v in chans.items() if v}  # 渠道来源标注, 末尾汇总一目了然
@@ -175,6 +167,50 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
             chans[ch] = hit
             SRC_KIND[ch] = "API缓存"
             log_("② 渠道[%s] 复用缓存(预检, 不占名额): %s" % (ch, hit))
+    return chans, SRC_KIND
+
+
+def provider_enabled(channel):
+    return (CFG.get(channel + "_api") or {}).get("enabled", True)
+
+
+def fetch_provider(channel, pdf, out, n_pages, session, echo):
+    """Resolve a single missing channel after waiting. Return its directory and source."""
+    fetch = {"mineru": fetch_mineru_api, "dots": fetch_dots_api, "paddle": fetch_paddle_api}[channel]
+    if not provider_enabled(channel):
+        return None, "API禁用"
+    hit = _cached_channel_dir(out, channel, n_pages)
+    if hit:
+        return hit, "API缓存"
+    dest = os.path.join(out, "raw", channel + "_api")
+
+    def request():
+        if session:
+            return session.request(channel, "", lambda _: fetch(pdf, dest), pages=n_pages)
+        return fetch(pdf, dest)
+
+    if session and session.job.get("ocr_scheduling") == "per_channel":
+        # Compatibility with already-running desktop versions that acquire inside a document.
+        import ocr_capacity
+        value = ocr_capacity.run(channel, n_pages, echo, request)
+    else:
+        value = request()
+    return (value, "API新获取") if value else (None, None)
+
+
+def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n_pages=None):
+    """② 渠道获取(独立可跑, stages.py 与 main 共用一份实现)。
+
+    返回 (chans, SRC_KIND)。chans_in 里已给的渠道(命令行/inbox 指定)原样保留不再获取;
+    其余依次查 inbox、自动命令、缓存和已启用的 API。无 PDF 就无法重取。
+
+    MinerU 只走云端 API(2026-11-13 移除桌面版 CDP 驱动): API 失败就是这一路失败,
+    不再回落到驱动本地 App。理由见 README「渠道获取」——桌面驱动的成功依赖窗口焦点、
+    依赖 App 版本, 且失败方式是"卡住"而不是"报错", 与并发调度天然冲突。
+    """
+    log_ = echo or log
+    chans, SRC_KIND = local_channels(doc, pdf, out, chans_in, echo,
+                                    workspace_root=workspace_root, n_pages=n_pages)
     if all(chans.get(c) for c in ("mineru", "dots", "paddle")):
         log_("② 三路缓存齐全, 跳过 ocr_api 名额(无需调 API)")
         return chans, SRC_KIND
@@ -188,70 +224,6 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
     session = current.get()
     independent = session and session.job.get("ocr_scheduling") == "per_channel"
 
-    def fetch_api(channel, fetch, cached):
-        def request():
-            if session:
-                return session.request(channel, "", lambda _: fetch(pdf, cached), pages=n_pages)
-            return fetch(pdf, cached)
-
-        if independent:
-            import ocr_capacity
-            return ocr_capacity.run(channel, n_pages, log_, request)
-        return request()
-
-    def _resolve_mineru():
-        if not (CFG.get("mineru_api") or {}).get("enabled", True):
-            SRC_KIND["mineru"] = "API禁用"
-            return None
-        cached = os.path.join(out, "raw", "mineru_api")
-        if any(x.endswith("_content_list_v2.json") for _, _, fs in os.walk(cached) for x in fs):
-            log_("② 渠道[mineru] 复用缓存: %s" % cached)   # 强制重跑请删除 raw\mineru_api
-            SRC_KIND["mineru"] = "API缓存"
-            return cached
-        try:
-            api_dir = fetch_api("mineru", fetch_mineru_api, cached)
-            if api_dir:
-                log_("② 渠道[mineru] 经云端 API 获取 -> %s" % api_dir)
-                SRC_KIND["mineru"] = "API新获取"
-                return api_dir
-        except Exception as e:
-            log_("② mineru 云端 API 失败(该路留空, 不回落桌面版): %s" % e)
-        return None
-    def _resolve_dots():
-        if not (CFG.get("dots_api") or {}).get("enabled", True):
-            return None
-        cached = os.path.join(out, "raw", "dots_api")
-        if _channel_cache_ready(cached, "dots", n_pages):
-            log_("② 渠道[dots] 复用缓存: %s" % cached)   # 复用已有 API 结果; 强制重跑请删除 raw\dots_api
-            SRC_KIND["dots"] = "API缓存"
-            return cached
-        try:
-            api_dir = fetch_api("dots", fetch_dots_api, cached)
-            if api_dir:
-                log_("② 渠道[dots] 经云端 API 获取 -> %s" % api_dir)
-                SRC_KIND["dots"] = "API新获取"
-                return api_dir
-        except Exception as e:
-            log_("② dots 云端 API 失败: %s" % e)
-        return None
-    def _resolve_paddle():
-        if not (CFG.get("paddle_api") or {}).get("enabled", True):
-            return None
-        cached = os.path.join(out, "raw", "paddle_api")
-        if _channel_cache_ready(cached, "paddle", n_pages):
-            log_("② 渠道[paddle] 复用缓存: %s" % cached)  # 复用已有 API 结果, 省配额; 强制重跑请删除 raw\paddle_api
-            SRC_KIND["paddle"] = "API缓存"
-            return cached
-        try:
-            api_dir = fetch_api("paddle", fetch_paddle_api, cached)
-            if api_dir:
-                log_("② 渠道[paddle] 经云端 API 获取 -> %s" % api_dir)
-                SRC_KIND["paddle"] = "API新获取"
-                return api_dir
-        except Exception as e:
-            log_("② paddle 云端 API 失败: %s" % e)
-        return None
-
     _t_fetch = time.time()
     if independent:
         _slot = nullcontext()
@@ -262,17 +234,19 @@ def fetch_channels(doc, pdf, out, chans_in, echo=None, *, workspace_root=None, n
         if not independent and _slot.waited > 1:
             log_("② 渠道获取排队 %.0fs (并发名额 %d 已满)" % (_slot.waited, _api_n))
         with ThreadPoolExecutor(max_workers=3) as ex:
-            futs = {}
-            if not chans.get("mineru"):
-                futs["mineru"] = ex.submit(_resolve_mineru)
-            if not chans.get("dots"):
-                futs["dots"] = ex.submit(_resolve_dots)
-            if not chans.get("paddle"):
-                futs["paddle"] = ex.submit(_resolve_paddle)
-            for k, f in futs.items():
-                v = f.result()
-                if v:
-                    chans[k] = v
+            futs = {ch: ex.submit(fetch_provider, ch, pdf, out, n_pages, session, log_)
+                    for ch in ("mineru", "dots", "paddle") if not chans.get(ch)}
+            for ch, future in futs.items():
+                try:
+                    path, source = future.result()
+                except Exception as exc:
+                    log_("② %s 云端 API 失败: %s" % (ch, exc))
+                    continue
+                if source:
+                    SRC_KIND[ch] = source
+                if path:
+                    chans[ch] = path
+                    log_("② 渠道[%s] %s -> %s" % (ch, source, path))
     log_("② 三路并行获取结束, 共 %.1fs (墙钟)" % (time.time() - _t_fetch))
     log_("② 渠道来源汇总: " + " ｜ ".join("%s=%s" % (k, SRC_KIND.get(k, "无")) for k in ("mineru", "dots", "paddle")))
     return chans, SRC_KIND
@@ -347,7 +321,7 @@ def _run(a):
         ("mineru", "MinerU（云端 API·非OCR）", lambda s: adapt_mineru(s, sizes, mineru_calib_key(s),
                                                   (_out_rel(s, out),))),
         ("dots",   "dots.ocr（小红书）",    lambda s: adapt_dots(s, sizes)),
-        ("paddle", "PaddleOCR-VL-1.6（在线）", lambda s: adapt_paddle(s, sizes)),
+        ("paddle", _io.paddle_result_title(chans.get("paddle")), lambda s: adapt_paddle(s, sizes)),
     ]
     report = []
     per_ch = {}

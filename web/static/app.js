@@ -176,7 +176,7 @@ var SCHEMA = [
         sec: 'mineru_api', label: 'MinerU 云端 API（唯一获取方式）', fields: [
             { k: 'token', label: 'Token', ph: 'sk-...' },
             { k: 'model_version', label: '模型版本', sel: ['pipeline', 'vlm', 'MinerU-HTML'] },
-            { k: 'language', label: '语言', ph: 'korean（韩文）/ ch（中英）' },
+            { k: 'language', label: '语言包', ph: 'auto 按篇检测 / korean / east_slavic / latin' },
             { k: 'is_ocr', label: '启用 OCR（默认关=非OCR）', bool: 1 },
             { k: 'enable_formula', label: '公式识别', bool: 1 },
             { k: 'enable_table', label: '表格识别', bool: 1 },
@@ -186,7 +186,7 @@ var SCHEMA = [
     {
         sec: 'paddle_api', label: 'PaddleOCR 云端 API', fields: [
             { k: 'token', label: 'Token', ph: 'aistudio token' },
-            { k: 'model', label: '模型', ph: 'PaddleOCR-VL-1.6' },
+            { k: 'model', label: '模型', ph: 'PaddleOCR-VL-1.8' },
             { k: 'base', label: 'API 地址', ph: 'https://paddleocr.aistudio-app.com' },
             { k: 'timeout', label: '超时（秒）', num: 1 }
         ]

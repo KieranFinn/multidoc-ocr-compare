@@ -130,8 +130,15 @@ def _extra_indices(rows, groups):
     return indices
 
 
-def _duplicate_peers(rows):
+def _duplicate_peers(rows, views=None):
     """A markup-heavy reading can duplicate a clean row several positions away."""
+    # Raw OCR, unlike the published text, still has the placement markup.
+    # Require the same anchored line so unrelated rows in a large block
+    # cannot inherit this cue.
+    marked = {(p, b["uid"], key(line))
+              for p, view in (views or {}).items() for b in view["blocks"]
+              for text in b["readings"].values() if "<sub>" in text
+              for line in text.splitlines() if line.count("<sub>") >= 2}
     by_page = defaultdict(list)
     for i, row in rows.items():
         if ordinal(row["text"]) is None:
@@ -141,7 +148,7 @@ def _duplicate_peers(rows):
         suspect = []
         for i in indices:
             text = rows[i]["text"]
-            if text.count("<sub>") >= 2:
+            if text.count("<sub>") >= 2 or (marked and (rows[i]["page"], rows[i].get("uid"), key(text)) in marked):
                 suspect.append(i)
             else:
                 clean[len(key(text))].append(i)
@@ -254,7 +261,7 @@ def focus(prepared, task, views):
     rows = {r["index"]: r for r in task["current"]}
     if not rows:
         return {FIELD: task}, views
-    peers = dict(_duplicate_peers(rows))
+    peers = dict(_duplicate_peers(rows, views))
     exclusions = set()
     targets = _targets(prepared, rows, views, exclusions)
     if not exclusions:

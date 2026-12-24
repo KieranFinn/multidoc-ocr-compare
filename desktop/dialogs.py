@@ -62,7 +62,24 @@ class ApiConfigWindow(Editor):
             for key, caption, kind in fields:
                 value = cfg.get(section, {}).get(key)
                 text = "" if value is None else str(value)
-                if kind == "bool":
+                if section == "mineru_api" and key == "language":
+                    field = QComboBox()
+                    field.setEditable(True)
+                    field.setInsertPolicy(QComboBox.NoInsert)
+                    for code, title in (("auto", "自动检测 · 按篇选择"), ("korean", "韩语 · korean"),
+                                        ("east_slavic", "俄语 · east_slavic"), ("latin", "法语 / 葡萄牙语 · latin"),
+                                        ("en", "英语 · en"), ("ch", "中文 · ch")):
+                        field.addItem(title, code)
+                    code = text.strip() or "auto"
+                    if field.findData(code) < 0:
+                        field.addItem(code, code)
+                    field.setCurrentIndex(field.findData(code))
+                    field.setToolTip("先读 PDF 文本层。扫描件或语种不明时使用服务端默认值。也可输入其他 MinerU 语言包代码。")
+                    model = self.fields[section]["model_version"]
+                    field.setEnabled(model.currentText() != "MinerU-HTML")
+                    model.currentTextChanged.connect(
+                        lambda version, selector=field: selector.setEnabled(version != "MinerU-HTML"))
+                elif kind == "bool":
                     field = QCheckBox()
                     field.setChecked(bool(value))
                 elif isinstance(kind, tuple):
@@ -73,8 +90,11 @@ class ApiConfigWindow(Editor):
                     field.setCurrentIndex(field.findText(text))
                 else:
                     field = QLineEdit(text)
-                    if key == "token":
+                    if key in ("token", "token_2"):
                         field.setEchoMode(QLineEdit.Password)
+                        if key == "token_2":
+                            field.setPlaceholderText("可选 · 不同令牌可同时处理不同文献")
+                            field.setToolTip("桌面工作台将文献分给 A、B 两路，独立调整并发。重复令牌只用一次。")
                 field.setAccessibleName(caption)
                 self.fields[section][key] = field
                 self.original[section, key] = self._value(field)
@@ -87,6 +107,9 @@ class ApiConfigWindow(Editor):
         if isinstance(widget, QCheckBox):
             return widget.isChecked()
         if isinstance(widget, QComboBox):
+            if widget.isEditable():
+                i = widget.findText(widget.currentText())
+                return widget.itemData(i) if i >= 0 else widget.currentText().strip() or "auto"
             return widget.currentText()
         return widget.text()
 
@@ -128,7 +151,7 @@ class FlowWindow(Editor):
         self.body.addLayout(form)
         for sid, group, name, hint, *_ in stages.STAGES:
             if sid == stages.ACTIVE_METADATA_ID:
-                name, hint = "字段抽取 + 韩文二分类", "本地判分"
+                name, hint = "字段抽取 + 疑点筛查", "韩语二分类，俄、法、葡核对 OCR 读法"
             elif sid == "ner":
                 name, hint = "NER 实体抽取", "独立调用外部模型"
             check = QCheckBox(name)
@@ -141,13 +164,15 @@ class FlowWindow(Editor):
             form.addRow(check, detail)
             if sid == stages.ACTIVE_METADATA_ID:
                 self.review = QCheckBox("AI 复核")
-                self.review.setChecked(app.field_review)
-                form.addRow(self.review, label("仅送审二分类疑点，调用外部模型", "small"))
+                self.review_hint = label("", "small")
+                self.review_hint.setWordWrap(True)
+                form.addRow(self.review, self.review_hint)
         self.body.addWidget(rule())
         row, line = box(horizontal=True, gap=6)
         line.addWidget(button("全选", lambda: self._set(stages.ORDER, True), role="quiet"))
         line.addWidget(button("清空", lambda: self._set((), False), role="quiet"))
-        line.addWidget(button("只选二分类 + AI 复核", lambda: self._set(stages.META_IDS, True), role="link"))
+        self.review_only = button("只选字段抽取 + AI 复核", lambda: self._set(stages.META_IDS, True), role="link")
+        line.addWidget(self.review_only)
         line.addStretch()
         self.body.addWidget(row)
         self.flow = label("", "muted")
@@ -157,15 +182,29 @@ class FlowWindow(Editor):
         for check in self.checks.values():
             check.toggled.connect(self._sync)
         self.review.toggled.connect(self._review_changed)
+        app.reviewAvailabilityChanged.connect(self._review_access)
+        self._review_access(app._review_block_reason(docs))
+        self.review.setChecked(app.field_review and self.review.isEnabled())
         self._sync()
         self.actions("应用阶段", self._apply)
+
+    def _review_access(self, reason):
+        self.review_hint.setText(reason or "仅将二分类命中的疑点送给外部模型")
+        for control in (self.review, self.review_only):
+            control.setEnabled(not reason)
+            control.setToolTip(reason)
+        if reason:
+            self.review.setChecked(False)
 
     def _set(self, ids, review):
         for sid, check in self.checks.items():
             check.setChecked(sid in ids)
-        self.review.setChecked(review)
+        self.review.setChecked(review and self.review.isEnabled())
 
     def _review_changed(self, checked):
+        if checked and not self.review.isEnabled():
+            self.review.setChecked(False)
+            return
         if checked:
             self.checks[stages.ACTIVE_METADATA_ID].setChecked(True)
         self._sync()
@@ -185,6 +224,12 @@ class NoteWindow(Editor):
     def __init__(self, app, doc):
         super().__init__(app, "文档备注", 480)
         self.body.addWidget(label(doc, "muted"))
+        details = qc.source_details(app._qc_results.get(doc))
+        if details:
+            source = label("原文核对记录\n" + details, "muted")
+            source.setWordWrap(True)
+            source.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            self.body.addWidget(source)
         self.editor = QPlainTextEdit(app._notes.get(doc, ""))
         self.editor.setObjectName("notes")
         self.editor.setPlaceholderText("添加人工复核备注…")
@@ -316,16 +361,16 @@ class ArchiveWindow(Editor):
             QMessageBox.critical(self, "读取归档失败", str(exc))
             self.items = []
         self.tree.setRowCount(len(self.items))
+        bad = 0
         for row, record in enumerate(self.items):
-            miss = record.get("qc_issues") or []
-            quality = f"缺 {len(miss)} 项  " + "/".join(miss) if miss else "通过"
+            quality = archive.quality_label(record, counts=True)
             values = dict(record, qc=quality, when=(record.get("archived_at") or "").replace("T", " ")[:16],
-                          reason=record.get("reason") or record.get("note") or "—")
+                          note=archive.display_note(record), reason=record.get("reason") or record.get("note") or "—")
             cells(self.tree, row, [values.get(key) for key, *_ in self.COLUMNS])
-            if miss:
+            if quality != "通过":
+                bad += 1
                 self.tree.item(row, 5).setForeground(QColor(colors["error"]))
-        bad = sum(bool(it.get("qc_issues")) for it in self.items)
-        self.count.setText(f"共 {len(self.items)} 篇  ·  {bad} 篇有缺项")
+        self.count.setText(f"共 {len(self.items)} 篇  ·  {bad} 篇质检未通过")
         self._fit_columns()
 
     def _selected(self):

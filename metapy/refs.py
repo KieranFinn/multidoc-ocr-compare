@@ -3,6 +3,7 @@ import os, re, io, json, datetime, collections, unicodedata
 import regress
 from .common import *
 from . import langid as _langid
+from .reference_text import reference_text
 
 
 def _split_entries_block(t, style):
@@ -1970,7 +1971,8 @@ def refs_doc(doc, out_root):
     refs = []
     audits = []
     for e in entries:
-        f = _extract_fields(e["text"], tailflow=_manual_like(e["text"]))
+        raw = reference_text(e["text"])
+        f = _extract_fields(raw, tailflow=_manual_like(raw))
         # 校验独立层: 机械合法性(碎片题名/雷同/公告主题缺等), 错值抽出也会被拦下降级
         issues = _validate_fields(f)
         if any(k in issues for k in T_NULL_KEYS):
@@ -1979,7 +1981,7 @@ def refs_doc(doc, out_root):
         level, basis_str, review_str = _grade_entry(
             f, agree, e["block_review"], e["block_level"], umap.get(e["uid"]), issues)
         refs.append({
-            "num": e["num"], "style": style, "raw": e["text"], "page": e["page"],
+            "num": e["num"], "style": style, "raw": raw, "page": e["page"],
             "box": e["box"], "uid": e["uid"],
             "authors": f["authors"], "authors_raw": f["authors_raw"], "et_al": f.get("et_al"),
             "year": f["year"], "title": f["title"], "source": f["source"],
@@ -1995,6 +1997,8 @@ def refs_doc(doc, out_root):
                        "ch_agree": agree,
                        "pos_alarm": [i for i in issues if i in POS_ALARMS] or None,
                        "review_comment": review_str})
+        if raw != e["text"]:
+            audits[-1]["ocr_raw"] = e["text"]
     # —— L1 机械校验: 编号连续/年份合法/页码起止 + 语法类分布(未知语法可见) ——
     val = {"year_bad": [], "pages_bad": [], "entry_count": len(refs),
            "grammar_dist": dict(collections.Counter(r.get("grammar") for r in refs)),
