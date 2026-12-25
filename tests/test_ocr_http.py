@@ -210,11 +210,14 @@ class Requests(unittest.IsolatedAsyncioTestCase):
         with self.book.connect() as db:
             self.assertFalse(list(db.execute("SELECT * FROM remote_ocr")))
 
-    async def test_two_live_uploads_per_provider_before_any_returns(self):
-        # Hold both providers' initial POSTs. A failover-only design deadlocks here.
+    async def test_four_live_uploads_per_provider_before_any_returns(self):
+        # Hold all eight initial POSTs. A failover-only design deadlocks here.
+        docs = ("fr", "pt", "ru", "ko")
+        lanes = ("alpha", "beta", "gamma", "delta")
         for ch in ("mineru", "paddle"):
-            os.environ["KCI_" + ch.upper() + "_PARALLEL"] = "2"
-            self.cfg[ch + "_api"].update(token=ch + "-alpha", token_2=ch + "-beta")
+            os.environ["KCI_" + ch.upper() + "_PARALLEL"] = "4"
+            self.cfg[ch + "_api"].update({ocr_credentials.token_key(i): ch + "-" + lane
+                                          for i, lane in enumerate(lanes, 1)})
         joined, release = asyncio.Event(), asyncio.Event()
         posts, polls = Counter(), Counter()
 
@@ -229,19 +232,19 @@ class Requests(unittest.IsolatedAsyncioTestCase):
             provider = "paddle" if "/ocr/jobs" in req.url.path else "mineru"
             auth = req.headers["authorization"]
             self.assertTrue(auth.startswith("Bearer " + provider + "-"))
+            key = str(lanes.index(auth.rsplit("-", 1)[-1]) + 1)
             if req.method == "POST":
                 posts[auth] += 1
-                if sum(posts.values()) == 4:
+                if sum(posts.values()) == 8:
                     joined.set()
                 await release.wait()
-                key = "first" if auth.endswith("alpha") else "second"
                 if provider == "paddle":
                     self.assertIn(b"PaddleOCR-VL-1.8", req.content)
                     return httpx.Response(200, json={"data": {"jobId": key}})
                 return httpx.Response(200, json={"data": {"batch_id": key,
                     "file_urls": ["https://files.invalid/upload"]}})
             polls[auth] += 1
-            self.assertTrue(req.url.path.endswith("/first" if auth.endswith("alpha") else "/second"))
+            self.assertTrue(req.url.path.endswith("/" + key))
             if provider == "paddle":
                 return httpx.Response(200, json={"data": {"state": "done",
                     "resultUrl": {"jsonUrl": "https://files.invalid/pages"}}})
@@ -250,28 +253,71 @@ class Requests(unittest.IsolatedAsyncioTestCase):
 
         self.reply = reply
         tasks = [asyncio.create_task(self.fetch(ch, doc))
-                 for ch in ("paddle", "mineru") for doc in ("fr", "pt")]
+                 for ch in ("paddle", "mineru") for doc in docs]
         try:
             await asyncio.wait_for(joined.wait(), 6)
             summary = slots.summary(ocr_credentials.route_names(self.cfg), detail=True)
             for ch in ("mineru", "paddle"):
-                self.assertIn(ch + " 2/2", summary)
-                self.assertIn(ch + "_A 1/", summary)
-                self.assertIn(ch + "_B 1/", summary)
+                self.assertIn(ch + " 4/4", summary)
+                for letter in "ABCD":
+                    self.assertIn(ch + "_" + letter + " 1/", summary)
         finally:
             release.set()
             answers = await asyncio.gather(*tasks, return_exceptions=True)
-        self.assertEqual(answers, ["API新获取"] * 4)
-        self.assertEqual(sorted(posts.values()), [1, 1, 1, 1])
+        self.assertEqual(answers, ["API新获取"] * 8)
+        self.assertEqual(sorted(posts.values()), [1] * 8)
         self.assertEqual(polls, posts)
-        for doc in ("fr", "pt"):
+        for doc in docs:
             self.assertEqual(await self.fetch("paddle", doc), "API缓存")
             self.assertEqual(await self.fetch("mineru", doc), "API缓存")
             folder = self.out / doc / "raw" / "paddle_api"
             self.assertEqual(pipeline_io.paddle_result_title(folder), "PaddleOCR-VL-1.8（在线）")
-        self.assertEqual(len(self.records()), 4)
-        self.assertNotIn("alpha", str(self.logs))
-        self.assertNotIn("beta", str(self.logs))
+        self.assertEqual(len(self.records()), 8)
+        for lane in lanes:
+            self.assertNotIn(lane, str(self.logs))
+
+    async def test_waiting_upload_sees_new_token_but_in_flight_poll_keeps_it_after_removal(self):
+        slots.defer("paddle", 60)
+        registered = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        register = slots._register
+        meta = self.cfg["paddle_api"]
+
+        def record(channel):
+            ticket = register(channel)
+            loop.call_soon_threadsafe(registered.set)
+            return ticket
+
+        async def reply(req):
+            if req.url.host == "result.invalid":
+                self.assertNotIn("authorization", req.headers)
+                return httpx.Response(200, json={"result": {"layoutParsingResults": [{"prunedResult": {}}]}})
+            self.assertEqual(req.headers["authorization"], "Bearer third")
+            if req.method == "POST":
+                del meta["token_3"]
+                ocr_credentials.changed("paddle")
+                return httpx.Response(200, json={"data": {"jobId": "accepted"}})
+            return httpx.Response(200, json={"data": {"state": "done",
+                "resultUrl": {"jsonUrl": "https://result.invalid/pages"}}})
+
+        self.reply = reply
+        with patch.object(slots, "_register", record):
+            task = asyncio.create_task(self.fetch("paddle"))
+            try:
+                await asyncio.wait_for(registered.wait(), 5)
+                self.assertFalse(self.calls)
+                meta["token_3"] = "third"
+                ocr_credentials.changed("paddle")
+                self.assertEqual(await asyncio.wait_for(task, 5), "API新获取")
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(self.calls["POST", "/api/v2/ocr/jobs"], 1)
+        self.assertEqual(self.records(), [("paddle", "ok", 1)])
+        self.assertEqual(slots.cloud_snapshot(), {})
+        del meta["token"]
+        self.assertIsNone(await self.fetch("paddle", "new"))
+        self.assertEqual(sum(self.calls.values()), 3)
 
     async def test_one_lane_throttled_does_not_stop_the_other(self):
         self.cfg["paddle_api"].update(token_2="second", model="custom-model")

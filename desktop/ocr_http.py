@@ -183,7 +183,7 @@ class Polling(Provider):
         return hashlib.sha256(json.dumps([self.session.pdf, self.base, options], sort_keys=True).encode()).hexdigest()
 
     def _bound_stamp(self, stamp, route):
-        # A per-request fingerprint also survives swapping A and B in the settings.
+        # The receipt follows its credential even when the slot number changes.
         proof = hashlib.sha256((stamp + "\0" + self._tokens[route]).encode()).hexdigest()
         return stamp + "." + proof
 
@@ -472,6 +472,21 @@ def prepare(job, out_root, log):
 
 
 async def fetch(job, out_root, log, *, cancelled, start, phase, backlog):
+    """Refresh queued claims after an edit, never resubmit a started request."""
+    channel = job["ocr_provider"]
+    while not cancelled():
+        revision = ocr_credentials.revision(channel)
+
+        def withdrawn():
+            return cancelled() or ocr_credentials.revision(channel) != revision
+
+        source = await _fetch_once(job, out_root, log, cancelled=withdrawn,
+                                   start=start, phase=phase, backlog=backlog)
+        if source is not None or ocr_credentials.revision(channel) == revision:
+            return source
+
+
+async def _fetch_once(job, out_root, log, *, cancelled, start, phase, backlog):
     """Bound the lead before a server start, independently of the upload lease."""
     channel = job["ocr_provider"]
     if cancelled():
@@ -490,7 +505,7 @@ async def fetch(job, out_root, log, *, cancelled, start, phase, backlog):
         async with httpx.AsyncClient(verify=ctx, limits=httpx.Limits(max_connections=None)) as client:
             provider.client = client
             if provider.receipt:
-                if not start():
+                if cancelled() or not start():
                     return None
                 route = provider.route
                 sent = provider.receipt[1]
@@ -503,7 +518,7 @@ async def fetch(job, out_root, log, *, cancelled, start, phase, backlog):
                                             routes=provider.routes) as lease:
                     if await asyncio.to_thread(provider.recheck):
                         return "API缓存"
-                    if not start():
+                    if cancelled() or not start():
                         return None
                     route = lease["route"]
                     if isinstance(provider, Polling):

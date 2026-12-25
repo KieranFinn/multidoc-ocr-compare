@@ -15,6 +15,7 @@ from desktop.theme import (application, apply_theme, colors,
                            box, button, icon, label, rule)
 from metapy.langid import LABELS
 import ocr_capacity
+import ocr_credentials
 
 
 def combo(choices, width=None):
@@ -181,9 +182,9 @@ class Sidebar(QFrame):
         lines = []
         names = {key: name for key, _, name, _, _ in PROVIDERS}
         for key, value, meter in self.providers:
-            pair = (key, key + ":B")
+            present = {lane: row for lane, row in snapshot.items() if lane.partition(":")[0] == key}
             active, unknown, queued, processing = (
-                sum(snapshot.get(lane, {}).get(state, 0) for lane in pair)
+                sum(row.get(state, 0) for row in present.values())
                 for state in ("upload", "unconfirmed", "queued", "running"))
             used = active + unknown + queued
             cap = ocr_capacity.PREFETCH_PER_CHANNEL
@@ -193,12 +194,11 @@ class Sidebar(QFrame):
             downloads = sum(s[key].downloads for s in stats)
             wait = max((s[key].wait_seconds for s in stats), default=0)
             runtime = max((s[key].elapsed for s in stats), default=0)
-            lanes = {"A" if lane == key else "B": lane for lane in routes.get(key, ())}
-            if tuple(lanes) == ("A",):
-                lanes = {}
-            self.provider_names[key].setText(names[key] + (" ×2" if len(lanes) == 2 else ""))
-            pauses = {letter: ceil(ocr_capacity.delay(lane)) for letter, lane in lanes.items()}
-            pause = min(pauses.values()) if lanes else ceil(ocr_capacity.delay(key))
+            enabled = routes.get(key, (key,))
+            lanes = tuple(dict.fromkeys((*enabled, *present)))
+            self.provider_names[key].setText(names[key] + (f" ×{len(enabled)}" if len(enabled) > 1 else ""))
+            pauses = {lane: ceil(ocr_capacity.delay(lane)) for lane in enabled}
+            pause = min(pauses.values(), default=0)
             value.setText(f"{used} / {cap}")
             meter.setRange(0, cap)
             meter.setValue(min(used, cap))
@@ -218,6 +218,8 @@ class Sidebar(QFrame):
                 shown = f"待续查 {unmonitored} · 解析中 {processing}"
             elif waiting and total >= ocr_capacity.PREFETCH_TOTAL and used < cap:
                 shown = f"预排已满 · 解析中 {processing}"
+            elif not enabled and not shown:
+                shown = "未配置 Token"
             detail.setText(detail.fontMetrics().elidedText(shown, Qt.ElideRight, width))
             detail.setVisible(bool(shown))
             tip = f"{names[key]}  提前排队 {used} / {cap}  ·  解析中 {processing}"
@@ -226,12 +228,17 @@ class Sidebar(QFrame):
                 tip += f"\n待续查 {unmonitored} 篇。选中对应工作区的待续跑文献，重新取数可续查原任务。"
             if used >= cap or total >= ocr_capacity.PREFETCH_TOTAL:
                 tip += "\n预排已满，暂停新增上传。查询、解析和下载继续。"
-            for letter, lane in lanes.items():
+            for lane in lanes:
+                if lane == key and lanes == (key,) and enabled:
+                    continue
+                letter = ocr_credentials.lane_label(lane)
                 row = snapshot.get(lane, {})
                 tip += (f"\n{letter} 路  上传 {row.get('upload', 0)}  ·  待确认 {row.get('unconfirmed', 0)}"
                         f"  ·  云端排队 {row.get('queued', 0)}  ·  解析中 {row.get('running', 0)}")
-                if pauses[letter]:
-                    tip += f"  ·  暂缓 {self.app.duration(pauses[letter])}"
+                if lane not in enabled:
+                    tip += "  ·  已移除"
+                elif pauses[lane]:
+                    tip += f"  ·  暂缓 {self.app.duration(pauses[lane])}"
             tip += f"\n本次云端等待结果 {cloud} 篇 · 下载 {downloads} 篇"
             if runtime:
                 tip += f" · 最久运行 {self.app.duration(runtime)}"

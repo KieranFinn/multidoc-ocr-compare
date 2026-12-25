@@ -13,6 +13,12 @@ QLabel#caption { color: @text; font-weight: bold; }
 QLabel#status { color: @muted; font-size: 12px; }
 QLabel#warning { background: @warningBg; color: @warning; border: 1px solid @warning; padding: 7px 12px; border-radius: 6px; }
 QLabel#counter { background: @head; color: @minor; font-size: 12px; padding: 3px 9px; border-radius: 6px; }
+QScrollArea#tokenScroll, QFrame#tokenRows { background: @panel; border: none; }
+QLabel#tokenId { background: @selected; color: @selectedInk; border-radius: 7px; font-weight: bold; }
+QLabel#tokenError { color: @error; font-size: 12px; }
+QPushButton#tokenRemove { color: @muted; padding: 0 8px; border-color: transparent; background: transparent; }
+QPushButton#tokenRemove:hover, QPushButton#tokenRemove:focus { background: @dangerHover; color: @error; border-color: @dangerBorder; }
+QPushButton#tokenRemove:disabled { color: @disabled; background: transparent; }
 QPushButton, QToolButton#primary {
     border: 1px solid @outline; border-radius: 7px; padding: 0px 12px;
     min-height: 32px; color: @ink; background: @control;

@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import Qt, QPoint
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QLineEdit, QMainWindow, QTableView
+from PySide6.QtWidgets import QLineEdit, QMainWindow, QPushButton, QTableView
 
 import gui
 from desktop.table import qc_color
@@ -560,12 +560,123 @@ class WorkbenchLayout(unittest.TestCase):
             for i, (service, _, fields) in enumerate(gui.API_CONFIG_SCHEMA):
                 window.tabs.setCurrentIndex(i)
                 self.assertEqual(set(window.fields[service]), {r[0] for r in fields})
-            self.assertEqual(window.fields["mineru_api"]["token"].echoMode(), QLineEdit.Password)
             for channel in ("mineru_api", "paddle_api"):
-                self.assertEqual(window.fields[channel]["token_2"].echoMode(), QLineEdit.Password)
+                editor = window.fields[channel]["tokens"]
+                self.assertEqual(editor.add_token().echoMode(), QLineEdit.Password)
             window.fields["paddle_api"]["timeout"].setText("300")
             window._save()
             save.assert_called_once_with({"paddle_api": {"timeout": "300"}})
+
+    def test_add_many_tokens_from_empty_scroll_peek_and_remove(self):
+        with (patch("pipeline.load_cfg", return_value={}), patch("webapp._save_cfg") as save,
+              patch("ocr_credentials.environment", return_value={})):
+            window = gui.ApiConfigWindow(self.app)
+            window.setAttribute(Qt.WA_DontShowOnScreen)
+            window.show()
+            editor = window.fields["mineru_api"]["tokens"]
+            self.assertTrue(editor.empty.isVisible())
+            for i in range(1, 28):
+                QTest.mouseClick(editor.add_button, Qt.LeftButton)
+                self.app.application.processEvents()
+                key = "token" if i == 1 else f"token_{i}"
+                editor.fields[key].setText(f"  demo-{i}  ")
+            QTest.qWait(10)
+            self.assertFalse(editor.empty.isVisible())
+            self.assertEqual(editor.count.text(), "27 个")
+            self.assertGreaterEqual(editor.scroll.height(), 3 * 34)
+            bar = editor.scroll.verticalScrollBar()
+            self.assertGreater(bar.maximum(), 0)
+            self.assertLessEqual(bar.maximum() - bar.value(), 1)
+            field = editor.fields["token_27"]
+            self.assertEqual(field.accessibleName(), "Token AA")
+            self.assertEqual(field.echoMode(), QLineEdit.Password)
+            peek = editor.rows["token_27"].findChild(QPushButton, "quiet")
+            QTest.mousePress(peek, Qt.LeftButton)
+            self.assertEqual(field.echoMode(), QLineEdit.Normal)
+            QTest.mouseRelease(peek, Qt.LeftButton)
+            self.assertEqual(field.echoMode(), QLineEdit.Password)
+            QTest.mouseClick(editor.rows["token_26"].findChild(QPushButton, "tokenRemove"), Qt.LeftButton)
+            self.assertNotIn("token_26", editor.fields)
+            self.assertEqual(editor.count.text(), "26 个")
+            window._save()
+            expected = {"token": "demo-1", **{f"token_{i}": f"demo-{i}" for i in range(2, 28) if i != 26}}
+            save.assert_called_once_with({"mineru_api": expected})
+
+    def test_delete_middle_token_duplicate_and_cancel_never_save_other_fields(self):
+        cfg = {"mineru_api": {"token": "first", "token_2": "second", "token_3": "third"},
+               "paddle_api": {"token": "one"}}
+        with (patch("pipeline.load_cfg", return_value=cfg), patch("webapp._save_cfg") as save,
+              patch("ocr_credentials.environment", return_value={})):
+            window = gui.ApiConfigWindow(self.app)
+            editor = window.fields["mineru_api"]["tokens"]
+            editor.remove_token("token_2")
+            self.assertEqual(editor.changes(), {"token_2": None})
+            self.assertEqual(editor.fields["token_3"].text(), "third")
+            editor.add_token().setText(" third ")
+            window.tabs.setCurrentIndex(1)
+            window._save()
+            save.assert_not_called()
+            self.assertEqual(window.tabs.currentIndex(), 0)
+            self.assertIn("B 和 C", editor.error.text())
+            self.assertNotIn("third", editor.error.text())
+            editor.remove_token("token_2")
+            self.assertTrue(editor.error.isHidden())
+            paddle = window.fields["paddle_api"]["tokens"]
+            paddle.remove_token("token")
+            self.assertFalse(paddle.fields)
+            window._save()
+            save.assert_called_once_with({"mineru_api": {"token_2": None}, "paddle_api": {"token": None}})
+            window = gui.ApiConfigWindow(self.app)
+            window.fields["mineru_api"]["tokens"].remove_token("token")
+            window.reject()
+            self.assertEqual(save.call_count, 1)
+
+    def test_environment_only_tokens_cannot_be_copied_or_removed_in_editor(self):
+        env = {"token_3": "PADDLE_API_TOKEN_3", "token_5": "PADDLE_API_TOKEN_5"}
+        cfg = {"paddle_api": {"token_3": "local"}}
+        with (patch("pipeline.load_cfg", return_value=cfg), patch("webapp._save_cfg") as save,
+              patch("ocr_credentials.environment", side_effect=lambda ch: env if ch == "paddle" else {})):
+            window = gui.ApiConfigWindow(self.app)
+            editor = window.fields["paddle_api"]["tokens"]
+            field = editor.fields["token_5"]
+            self.assertEqual(field.text(), "")
+            self.assertTrue(field.isReadOnly())
+            self.assertFalse(editor.rows["token_5"].findChild(QPushButton, "tokenRemove").isEnabled())
+            editor.remove_token("token_3")
+            self.assertTrue(editor.fields["token_3"].isReadOnly())
+            editor.add_token().setText("added")
+            window._save()
+            save.assert_called_once_with({"paddle_api": {"token_3": None, "token": "added"}})
+
+    def test_external_config_edit_updates_sidebar_and_releases_waiting_claims_once(self):
+        import ocr_credentials
+        path = self.root / "channels.local.json"
+        with (patch.object(gui.pipeline_io, "LOCAL_CFG", str(path)),
+              patch.object(gui.pipeline_io, "load_cfg", return_value={"paddle_api": {"token_3": "demo"}}) as load):
+            self.app._reload_channel_config()
+            self.assertEqual(self.app._ocr_routes["paddle"], ("paddle:C",))
+            old = ocr_credentials.revision("paddle")
+            load.return_value = {"paddle_api": {"token_4": "fourth", "token_7": "seventh"}}
+            path.write_text("{}", encoding="utf-8")
+            self.app._reload_channel_config(external=True)
+            self.app._reload_channel_config(external=True)
+            self.assertEqual(self.app._ocr_routes["paddle"], ("paddle:D", "paddle:G"))
+            self.assertEqual(load.call_count, 2)
+            self.assertEqual(ocr_credentials.revision("paddle"), old + 1)
+
+    def test_sidebar_counts_arbitrary_tokens_and_inflight_removed_lane(self):
+        side = self.app.sidebar
+        snapshot = {"mineru:B": {"queued": 2, "running": 5}, "mineru:AA": {"upload": 1}}
+        with patch.object(gui.ocr_capacity, "cloud_snapshot", return_value=snapshot):
+            side.set_capacity({"mineru": ("mineru", "mineru:C", "mineru:D", "mineru:AA"),
+                               "paddle": ()}, [])
+            self.assertIn("×4", side.provider_names["mineru"].text())
+            self.assertEqual(side.providers[0][1].text(), "3 / 8")
+            self.assertEqual(side.prefetch_label.text(), "预排 3/24")
+            tip = side.queue_labels["mineru"].toolTip()
+            self.assertIn("AA 路  上传 1", tip)
+            self.assertIn("解析中 5  ·  已移除", tip)
+            self.assertIn("未配置", side.queue_labels["paddle"].text())
 
     def test_dual_lane_hover_and_one_lane_cooling(self):
         from desktop.ocr_dispatch import Activity

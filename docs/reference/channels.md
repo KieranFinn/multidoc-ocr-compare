@@ -6,7 +6,11 @@
 
 1. `channels.json` —— 入库基线: 标定值、模型名、超时、开关。**不含任何 token。**
 2. `channels.local.json` —— 本地私有覆盖, 已 `.gitignore`。只写想改的键, 其余继承基线。
-3. 环境变量 `MINERU_API_TOKEN` / `PADDLE_API_TOKEN` —— 覆盖对应渠道的 token(适合 CI)。
+3. 环境变量 `MINERU_API_TOKEN` / `PADDLE_API_TOKEN` 覆盖各渠道的第一条令牌。其他令牌按编号加后缀，例如 `MINERU_API_TOKEN_3` 覆盖 MinerU 的第三条。
+
+桌面和浏览器工作台共用令牌列表。在「渠道配置」中可以逐条添加、修改或删除，保存时仅写入改动项。Windows 上新写入的令牌用当前用户的凭据加密。本机配置沿用 `token`、`token_2`、`token_3` 等键，允许编号不连续。列表中的 A、B、C 分别对应 1、2、3，Z 之后为 AA。
+
+桌面调度器会让不同令牌并行处理不同文献，同一渠道共享 8 个预排名额。开始解析就释放名额。命令行和浏览器的串行取数按编号使用第一条可用令牌。令牌删除后，如要恢复已中断的云端任务，请先重新添加原令牌。
 
 `python pipeline.py --channels <file>` 把基线整个换成指定文件, 并且**不再叠加第 2、3 层**
 (离线 demo 与 CI 用它, 免得读到本机真实 token)。`cal()` 等函数每次调用都重读三层合并结果,
@@ -18,15 +22,15 @@
 {
   "keep_api_zip": false,
   "mineru":     {"src_w": 1034, "src_h": 1012, "x_off": 17.8, "y_off": 12.3},
-  "mineru_api": {"token": "", "enabled": true, "src_w": 1017, "src_h": 1008, "x_off": 13, "y_off": 8,
-                 "model_version": "vlm", "language": "korean", "is_ocr": false,
+  "mineru_api": {"token": "", "token_2": "", "token_3": "", "enabled": true, "src_w": 1017, "src_h": 1008, "x_off": 13, "y_off": 8,
+                 "model_version": "vlm", "language": "auto", "is_ocr": false,
                  "enable_formula": true, "enable_table": true,
                  "run_timeout": 300, "queue_timeout": 7200},
   "dots_api":   {"base": "https://dotsocr.xiaohongshu.com", "model": "auto",
                  "prompt": "prompt_layout_all_en", "enabled": true,
                  "timeout": 1800},
   "paddle_api": {"token": "", "enabled": true, "base": "https://paddleocr.aistudio-app.com",
-                 "model": "PaddleOCR-VL", "run_timeout": 300, "queue_timeout": 7200}
+                 "model": "PaddleOCR-VL-1.8", "run_timeout": 300, "queue_timeout": 7200}
 }
 ```
 

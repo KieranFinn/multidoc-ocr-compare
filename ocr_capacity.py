@@ -12,10 +12,11 @@ import time
 import uuid
 
 import crossproc
+import ocr_credentials
 from workbench_jobs import error_kind
 
 CHANNELS = ("mineru", "dots", "paddle")
-# Only the lead before the service starts work is bounded. Both credentials
+# Only the lead before the service starts work is bounded. All credentials
 # share the same provider allocation across all workspaces.
 PREFETCH_TOTAL = 24
 PREFETCH_PER_CHANNEL = 8
@@ -194,8 +195,8 @@ def release_for_restart():
         return 0
     try:
         with closing(sqlite3.connect(path, timeout=.5)) as db, db:
-            count = db.executemany("DELETE FROM queue WHERE id=? AND channel IN (?,?)",
-                                   [(ticket, channel, channel + ":B") for _, ticket, channel in owned]).rowcount
+            count = db.executemany("DELETE FROM queue WHERE id=? AND (channel=? OR channel GLOB ?)",
+                                   [(ticket, channel, channel + ":*") for _, ticket, channel in owned]).rowcount
     except sqlite3.Error:
         # A busy database will reclaim the expired heartbeat as after a crash.
         return 0
@@ -292,10 +293,10 @@ _last_lane = {}
 
 
 def _admit_lane(channel, ticket, routes):
-    """Keep a single FIFO ticket until either upload lane is available.
+    """Keep a single FIFO ticket until an upload lane is available.
 
-    A and B use independent learned windows. The user's explicit provider-wide
-    quota still covers both, across workspace loops and processes.
+    Lanes adapt independently. Count all provider reservations, including those
+    of a removed credential whose last jobs are still in flight.
     """
     routes = routes or (channel,)
     key = (_path(), channel)
@@ -311,28 +312,32 @@ def _admit_lane(channel, ticket, routes):
             return None
         busy = dict(db.execute("""SELECT channel,count(*) FROM queue
             WHERE active=1 GROUP BY channel"""))
-        pair = channel, channel + ":B"
-        active = sum(busy.get(k, 0) for k in pair)
+        active = sum(n for k, n in busy.items() if k.partition(":")[0] == channel)
         if active >= ceiling(channel):
             return None
         db.execute("DELETE FROM prefetch WHERE expires<=?", (now,))
         pending = dict(db.execute("""SELECT lane,count(*) FROM prefetch
             WHERE state IN ('unconfirmed','queued') GROUP BY lane"""))
-        if (active + sum(pending.get(k, 0) for k in pair) >= PREFETCH_PER_CHANNEL
+        waiting = sum(n for k, n in pending.items() if k.partition(":")[0] == channel)
+        if (active + waiting >= PREFETCH_PER_CHANNEL
                 or sum(busy.values()) + sum(pending.values()) >= PREFETCH_TOTAL):
             return None
         limits = {lane: _state(db, lane, now).limit for lane in routes}
         with _pace_lock:
             clock = time.monotonic()
             ready = []
-            for lane in routes:
+            # Rotate the tie-breaker even for sequential starts. Merely avoiding
+            # the last lane would alternate A/B forever and starve C and later.
+            last = _last_lane.get(key)
+            offset = routes.index(last) + 1 if last in routes else 0
+            for lane in routes[offset:] + routes[:offset]:
                 pace = _pacing.get((key[0], lane))
                 if busy.get(lane, 0) < limits[lane] and (not pace or pace.ready(clock)):
                     ready.append(lane)
             if not ready:
                 return None
             lane = min(ready, key=lambda k: (busy.get(k, 0) + pending.get(k, 0),
-                                             busy.get(k, 0) / limits[k], k == _last_lane.get(key)))
+                                             busy.get(k, 0) / limits[k]))
             db.execute("UPDATE queue SET active=1,channel=?,pulse=? WHERE id=?", (lane, now, ticket))
             _last_lane[key] = lane
             pace = _pacing.get((key[0], lane))
@@ -547,7 +552,7 @@ async def submission(channel, pages, log, cancelled, *, routes=None):
     if channel not in CHANNELS:
         raise ValueError("unknown OCR channel")
     routes = tuple(routes or ())
-    if any(k not in (channel, channel + ":B") for k in routes):
+    if any(not ocr_credentials.valid_lane(channel, k) for k in routes):
         raise ValueError("unknown OCR lane")
     ticket = await asyncio.to_thread(_register, channel)
     pulse = asyncio.create_task(_heartbeat(ticket))
@@ -601,12 +606,12 @@ def summary(routes=None, *, detail=False):
             lanes = (routes or {}).get(channel, (channel,))
             limits = {k: _state(db, k, now).limit if db is not None else min(START, ceiling(k))
                       for k in lanes}
-            used = sum(counts.get(k, 0) for k in lanes)
+            used = sum(n for k, n in counts.items() if k.partition(":")[0] == channel)
             cap = min(ceiling(channel), sum(limits.values()))
             parts.append("%s %d/%d" % (channel, used, cap))
             if detail and lanes != (channel,):
                 for k in lanes:
-                    parts.append("%s_%s %d/%d" % (channel, "A" if k == channel else "B",
+                    parts.append("%s_%s %d/%d" % (channel, ocr_credentials.lane_label(k),
                                                     counts.get(k, 0), limits[k]))
         return " · ".join(parts)
 

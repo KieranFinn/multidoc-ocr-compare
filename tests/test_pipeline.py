@@ -1567,7 +1567,7 @@ class ApiConfigTest(unittest.TestCase):
                         mock.patch.object(webapp, "CFG_FP", str(base)), \
                         mock.patch.object(pipeline._io, "CFG_FP", str(base)):
                     window = gui.ApiConfigWindow(app)
-                    window.fields["paddle_api"]["token"].setText("secret")
+                    window.fields["paddle_api"]["tokens"].add_token().setText("secret")
                     window.fields["paddle_api"]["timeout"].setText("60")
                     window._save()
                 with mock.patch.object(pipeline._io, "CFG_FP", str(base)):

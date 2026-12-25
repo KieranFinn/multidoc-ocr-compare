@@ -18,6 +18,26 @@ def article(*pages):
 
 
 class RussianHeadingTests(unittest.TestCase):
+    def test_hse_combined_issue_in_running_head_and_recommended_citation(self):
+        for printed, citation, expected in (
+            ("3–4", "", "3-4"),
+            ("3 — 4", "Экономический журнал ВШЭ. 2017. Т. 21. № 3–4. С. 529–532.", "3-4"),
+            ("3-4", "HSE Economic Journal, 2017; 21(3–4)", "3-4"),
+            ("4", "Экономический журнал ВШЭ. 2017. Т. 21. № 4. С. 529–532.", 4),
+        ):
+            with self.subTest(printed=printed):
+                first = [line("2017 ЭКОНОМИЧЕСКИЙ ЖУРНАЛ ВШЭ 529", 40)]
+                if citation:
+                    first.append(line(citation, 170))
+                a = article(first, [line(f"530 ЭКОНОМИЧЕСКИЙ ЖУРНАЛ ВШЭ № {printed}", 40)])
+                meta = {}
+                self.assertTrue(imprint.apply(a, meta))
+                self.assertEqual(meta["issue"]["value"], expected)
+                self.assertIn(printed, a.evidence["issue"]["quote"])
+                self.assertNotIn("imprint_issue", a.flags)
+                if citation:
+                    self.assertEqual(meta["volume"]["value"], 21)
+
     def test_school_explicit_issue_and_no_false_volume(self):
         a = article(
             [

@@ -217,6 +217,138 @@ class Scheduling(unittest.TestCase):
                          {"paddle:B": "different"})
         self.assertFalse(ocr_credentials.routes("paddle", {"token":" ", "token_2":""}))
 
+    def test_numbered_credentials_are_sparse_ordered_and_unbounded_by_alphabet(self):
+        meta = {"token_27": "twenty-seven", "token_10": "ten", "token_3": " third ",
+                "token_4": "third", "token_12": "", "token_1": "bad", "token_03": "bad",
+                "token_not_a_number": "bad", "token_2": "second", "token": ""}
+        self.assertEqual(list(ocr_credentials.routes("mineru", meta).items()),
+                         [("mineru:B", "second"), ("mineru:C", "third"), ("mineru:J", "ten"),
+                          ("mineru:AA", "twenty-seven")])
+        self.assertEqual(ocr_credentials.first_token("mineru", meta), "second")
+        self.assertEqual(ocr_credentials.label(703), "AAA")
+        for lane in ("mineru:A", "mineru:", "mineru:1", "mineru:B:C", "paddle:B", "mineru:bad"):
+            self.assertFalse(ocr_credentials.valid_lane("mineru", lane))
+        self.assertTrue(ocr_credentials.valid_lane("mineru", "mineru:AA"))
+
+    def test_round_robin_does_not_starve_later_lanes_and_skips_throttled_ones(self):
+        lanes = ("paddle", "paddle:B", "paddle:C", "paddle:D")
+        self.addCleanup(slots.release_for_restart)
+        def send():
+            ticket = slots._register("paddle")
+            lane = slots._admit_lane("paddle", ticket, lanes)
+            slots._release(ticket, lane, 1, {"status": "ok"}, .1, self.fail)
+            return lane
+        self.assertEqual(tuple(send() for _ in range(8)), lanes * 2)
+        slots.defer("paddle:B", 60)
+        self.assertEqual([send() for _ in range(3)], ["paddle", "paddle:C", "paddle:D"])
+
+    def test_many_credentials_share_provider_prefetch_even_after_removal(self):
+        os.environ.pop("KCI_API_PARALLEL")
+        self.addCleanup(slots.release_for_restart)
+        lanes = tuple(ocr_credentials.routes("mineru", {
+            ocr_credentials.token_key(i): f"example-{i}" for i in range(1, 31)}))
+        old = slots.CloudJob("mineru:AA", lambda _: None)
+        self.addCleanup(old.close)
+        old.observe("pending")
+        present = tuple(k for k in lanes if k != "mineru:AA")
+        tickets = [slots._register("mineru") for _ in range(9)]
+        self.assertEqual([slots._admit_lane("mineru", t, present) for t in tickets[:7]], list(lanes[:7]))
+        self.assertIsNone(slots._admit_lane("mineru", tickets[7], present))
+        old.observe("running")
+        self.assertEqual(slots._admit_lane("mineru", tickets[7], present), "mineru:H")
+        self.assertIsNone(slots._admit_lane("mineru", tickets[8], present))
+        detail = slots.summary({"mineru": present}, detail=True)
+        self.assertIn("mineru_H 1/3", detail)
+        self.assertIn("mineru_AB 0/3", detail)
+        self.assertEqual(slots.release_for_restart(), 9)
+        self.assertEqual(slots.cloud_state("mineru:AA"), (0,0,1))
+
+    def test_local_edits_preserve_other_slots_and_environment_overrides(self):
+        import json
+        import webapp
+        base, local = self.root / "channels.json", self.root / "channels.local.json"
+        base.write_text('{"mineru_api":{"token":"","timeout":900}}', encoding="utf-8")
+        local.write_text('{"mineru_api":{"token":"legacy","token_2":"prior"},"other":{"k":1}}', encoding="utf-8")
+        with (patch.object(pipeline, "LOCAL_CFG", str(local)),
+              patch.object(pipeline_io, "CFG_FP", str(base)),
+              patch.object(webapp, "CFG_FP", str(base)),
+              patch.dict(os.environ, {"MINERU_API_TOKEN_3":"env-third", "MINERU_API_TOKEN_27":"env-extra"})):
+            webapp._save_cfg({"mineru_api": {"token_3": "new-third", "token_11": "eleven"}})
+            stored = json.loads(local.read_text("utf8"))
+            self.assertEqual(stored["mineru_api"]["token"], "legacy")
+            self.assertNotIn("env-third", str(stored))
+            self.assertNotIn("env-extra", str(stored))
+            if os.name == "nt":
+                self.assertTrue(stored["mineru_api"]["token_3"].startswith("dpapi:"))
+                self.assertNotIn("new-third", str(stored))
+            self.assertEqual(pipeline_io.load_cfg()["mineru_api"]["token_3"], "env-third")
+            self.assertEqual(pipeline_io.load_cfg()["mineru_api"]["token_27"], "env-extra")
+            self.assertEqual(pipeline_io.load_cfg(use_env=False)["mineru_api"]["token_3"], "new-third")
+            webapp._save_cfg({"mineru_api": {"token": "new-first", "token_2": None}})
+            current = json.loads(local.read_text("utf8"))
+            self.assertEqual(current["other"], {"k":1})
+            self.assertNotIn("token_2", current["mineru_api"])
+            self.assertEqual(current["mineru_api"]["token_11"], stored["mineru_api"]["token_11"])
+            if os.name == "nt":
+                self.assertNotIn("new-first", str(current))
+            loaded = pipeline_io.load_cfg(use_env=False)["mineru_api"]
+            self.assertEqual(ocr_credentials.routes("mineru", loaded),
+                             {"mineru":"new-first", "mineru:C":"new-third", "mineru:K":"eleven"})
+            self.assertNotIn("token_3", pipeline_io.load_cfg(str(base))["mineru_api"])
+
+    def test_browser_manages_shared_slots_without_disclosing_tokens_or_erasing_blank_fields(self):
+        import io
+        import json
+        import webapp
+        base, local = self.root / "channels.json", self.root / "channels.local.json"
+        base.write_text('{"mineru_api":{"token":"original-value","timeout":900}}', encoding="utf-8")
+        local.write_text('{"mineru_api":{"token_3":"third-value","timeout":330}}', encoding="utf-8")
+        req = MagicMock(path="/api/config")
+
+        def request(updates=None):
+            if updates is None:
+                webapp.H.do_GET(req)
+            else:
+                body = json.dumps(updates).encode()
+                req.rfile = io.BytesIO(body)
+                req.headers = {"Content-Length": str(len(body))}
+                webapp.H.do_POST(req)
+            status, data, _ = req._send.call_args.args
+            self.assertEqual(status, 200)
+            for secret in ("original-value", "third-value", "new-entry", "env-only", "dpapi:"):
+                self.assertNotIn(secret, data)
+            return json.loads(data)
+
+        with (patch.object(pipeline, "LOCAL_CFG", str(local)), patch.object(webapp, "CFG_FP", str(base)),
+              patch.object(pipeline_io, "CFG_FP", str(base)),
+              patch.dict(os.environ, {"MINERU_API_TOKEN_4": "env-only"}, clear=True)):
+            section = request()["mineru_api"]
+            self.assertEqual(section["timeout"], 330)
+            self.assertEqual(section["_token_slots"], [
+                dict(number=1, saved=True, env=False), dict(number=3, saved=True, env=False),
+                dict(number=4, saved=False, env=True)])
+            self.assertNotIn("token", section)
+            request({"mineru_api": {"token": " ", "token_3": "", "timeout": "120"}})
+            self.assertEqual(pipeline_io.load_cfg(use_env=False)["mineru_api"],
+                             dict(token="original-value", token_3="third-value", timeout=120))
+            reply = request({"mineru_api": {"token": None, "token_27": "new-entry"}})
+            self.assertEqual([s["number"] for s in reply["cfg"]["mineru_api"]["_token_slots"]], [3, 4, 27])
+            self.assertEqual(ocr_credentials.routes("mineru", pipeline_io.load_cfg()["mineru_api"]),
+                             {"mineru:C": "third-value", "mineru:D": "env-only", "mineru:AA": "new-entry"})
+            self.assertNotIn("env-only", local.read_text("utf-8"))
+            self.assertEqual(request(), reply["cfg"])
+
+    def test_unreadable_local_configuration_is_not_replaced_or_broadcast(self):
+        import json
+        import webapp
+        local = self.root / "channels.local.json"
+        local.write_bytes(b'{"mineru_api":{')
+        revision = ocr_credentials.revision("mineru")
+        with patch.object(pipeline, "LOCAL_CFG", str(local)), self.assertRaises(json.JSONDecodeError):
+            webapp._save_cfg({"mineru_api": {"token_3": "new-entry"}})
+        self.assertEqual(ocr_credentials.revision("mineru"), revision)
+        self.assertEqual(local.read_bytes(), b'{"mineru_api":{')
+
     def test_waiting_budget_includes_both_lanes_but_not_running_or_completed(self):
         phases = []
         lanes = ("paddle", "paddle:B")

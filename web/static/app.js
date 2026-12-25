@@ -173,8 +173,7 @@ setInterval(tick, 1500); tick();
 /* ---- 渠道 API 配置面板 ---- */
 var SCHEMA = [
     {
-        sec: 'mineru_api', label: 'MinerU 云端 API（唯一获取方式）', fields: [
-            { k: 'token', label: 'Token', ph: 'sk-...' },
+        sec: 'mineru_api', label: 'MinerU 云端 API（唯一获取方式）', tokens: true, fields: [
             { k: 'model_version', label: '模型版本', sel: ['pipeline', 'vlm', 'MinerU-HTML'] },
             { k: 'language', label: '语言包', ph: 'auto 按篇检测 / korean / east_slavic / latin' },
             { k: 'is_ocr', label: '启用 OCR（默认关=非OCR）', bool: 1 },
@@ -184,8 +183,7 @@ var SCHEMA = [
         ]
     },
     {
-        sec: 'paddle_api', label: 'PaddleOCR 云端 API', fields: [
-            { k: 'token', label: 'Token', ph: 'aistudio token' },
+        sec: 'paddle_api', label: 'PaddleOCR 云端 API', tokens: true, fields: [
             { k: 'model', label: '模型', ph: 'PaddleOCR-VL-1.8' },
             { k: 'base', label: 'API 地址', ph: 'https://paddleocr.aistudio-app.com' },
             { k: 'timeout', label: '超时（秒）', num: 1 }
@@ -203,6 +201,54 @@ var SCHEMA = [
 var cfgpanel = document.getElementById('cfgpanel'),
     cfgform = document.getElementById('cfgform'),
     cfgmsg = document.getElementById('cfgmsg');
+
+function tokenList(section, slots) {
+    var root = document.getElementById('tokens_' + section);
+    var add = root.querySelector('button'), fields = new Map(), removed = {};
+    function insert(n, saved, env) {
+        var key = n === 1 ? 'token' : 'token_' + n, name = '';
+        for (var i = n; i > 0; i = Math.floor((i - 1) / 26)) {
+            name = String.fromCharCode(65 + (i - 1) % 26) + name;
+        }
+        var row = document.createElement('div'), label = document.createElement('span');
+        var field = document.createElement('input'), remove = document.createElement('button');
+        label.textContent = name;
+        field.type = 'password';
+        field.autocomplete = 'new-password';
+        field.setAttribute('aria-label', 'Token ' + name);
+        field.placeholder = saved ? '已保存，留空不变' : '粘贴 Token';
+        if (env) {
+            field.placeholder = saved ? '环境变量优先，留空保留本机值' : '由环境变量提供';
+            field.disabled = remove.disabled = !saved;
+        }
+        remove.textContent = env && saved ? '删除本机值' : '删除';
+        remove.setAttribute('aria-label', '删除 Token ' + name);
+        remove.onclick = function () {
+            if (saved) removed[key] = null;
+            fields.delete(n);
+            row.remove();
+            if (env) insert(n, false, true);
+        };
+        row.append(label, field, remove);
+        var after = Array.from(fields.keys()).filter(k => k > n).sort((a, b) => a - b)[0];
+        root.insertBefore(row, after ? fields.get(after).row : add);
+        fields.set(n, {key, row, field});
+        return field;
+    }
+    slots.forEach(slot => insert(slot.number, slot.saved, slot.env));
+    add.onclick = function () {
+        var n = 1;
+        while (fields.has(n)) n++;
+        insert(n, false, false).focus();
+    };
+    return function () {
+        var changes = {...removed};
+        fields.forEach(({key, field}) => {
+            if (!field.disabled && field.value.trim()) changes[key] = field.value.trim();
+        });
+        return changes;
+    };
+}
 
 function buildForm(cfg) {
     cfg = cfg || {};
@@ -222,29 +268,61 @@ function buildForm(cfg) {
             }
             return '<label>' + esc(ft.label) + '</label>' + inp;
         }).join('');
-        return '<div class="sec"><b>' + esc(s.label) + '</b>' + rows + '</div>';
+        var tokens = s.tokens ? '<div class="tokens" id="tokens_' + s.sec + '"><button>＋ 添加 Token</button></div>' : '';
+        return '<div class="sec"><b>' + esc(s.label) + '</b>' + tokens + rows + '</div>';
     }).join('');
-}
-
-document.getElementById('cfgbtn').onclick = function () {
-    cfgpanel.style.display = 'block'; cfgmsg.textContent = '';
-    fetch('/api/config').then(r => r.json()).then(buildForm)
-        .catch(function () { buildForm({}) });
-};
-document.getElementById('closecfg').onclick = function () { cfgpanel.style.display = 'none' };
-document.getElementById('savecfg').onclick = function () {
-    var out = {};
     SCHEMA.forEach(s => {
-        out[s.sec] = {};
+        if (s.tokens) s.changes = tokenList(s.sec, (cfg[s.sec] || {})._token_slots || []);
         s.fields.forEach(ft => {
             var el = document.getElementById('c_' + s.sec + '_' + ft.k);
-            out[s.sec][ft.k] = ft.bool ? el.checked : (ft.num ? parseInt(el.value || '0', 10) : el.value);
+            ft.initial = ft.bool ? el.checked : el.value;
         });
     });
+}
+
+var saveConfig = document.getElementById('savecfg');
+document.getElementById('cfgbtn').onclick = function () {
+    cfgpanel.style.display = 'block'; cfgmsg.textContent = '';
+    cfgform.replaceChildren();
+    saveConfig.disabled = true;
+    fetch('/api/config', {cache: 'no-store'}).then(r => {
+        if (!r.ok) throw new Error();
+        return r.json();
+    }).then(cfg => {
+        buildForm(cfg);
+        saveConfig.disabled = false;
+    }).catch(function () {
+        cfgmsg.style.color = '#dc2626';
+        cfgmsg.textContent = '无法读取配置，请重新打开。';
+    });
+};
+function closeConfig() {
+    cfgpanel.style.display = 'none';
+    cfgform.replaceChildren();
+    SCHEMA.forEach(s => { delete s.changes; });
+}
+document.getElementById('closecfg').onclick = closeConfig;
+saveConfig.onclick = function () {
+    var out = {};
+    SCHEMA.forEach(s => {
+        var changes = s.tokens ? s.changes() : {};
+        s.fields.forEach(ft => {
+            var el = document.getElementById('c_' + s.sec + '_' + ft.k);
+            var value = ft.bool ? el.checked : el.value;
+            if (value !== ft.initial) changes[ft.k] = value;
+        });
+        if (Object.keys(changes).length) out[s.sec] = changes;
+    });
+    if (!Object.keys(out).length) return closeConfig();
+    saveConfig.disabled = true;
     fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(out) })
         .then(r => r.json()).then(j => {
-            cfgmsg.style.color = '#059669';
-            cfgmsg.textContent = '已保存 ' + new Date().toLocaleTimeString();
-            setTimeout(function () { cfgpanel.style.display = 'none' }, 600);
-        }).catch(e => { cfgmsg.style.color = '#dc2626'; cfgmsg.textContent = '保存失败: ' + e });
+            if (!j.ok) throw new Error();
+            closeConfig();
+            toast('渠道配置已保存');
+        }).catch(() => {
+            saveConfig.disabled = false;
+            cfgmsg.style.color = '#dc2626';
+            cfgmsg.textContent = '保存失败，请检查配置后重试。';
+        });
 };

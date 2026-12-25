@@ -22,7 +22,8 @@ JOURNALS = {
 FORMS = {key(title): code for code, title in JOURNALS.items()}
 FORMS.update({"communicationsmediadesign": "media", "businessinformatics": "informatics"})
 YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
-NUMBER = re.compile(r"(?:№|N[º°]|No\.?)\s*(\d+(?:\s*[-–—]\s*\d{1,2}(?!\d))?)", re.I)
+ISSUE_NUMBER = r"\d+(?:\s*[-–—]\s*\d{1,2}(?!\d))?"
+NUMBER = re.compile(rf"(?:№|N[º°]|No\.?)\s*({ISSUE_NUMBER})", re.I)
 VOLUME = re.compile(r"(?<!\w)(?:[ТT]\.|[ТT]ом\b|volume\b|vol\.)\s*(\d+)", re.I)
 PAGINATION = re.compile(r"\b[PРС]\.\s*(\d+)\s*[-–—]\s*(\d+)", re.I)
 PRINTED = "ru_imprint"
@@ -226,6 +227,10 @@ def _school(a, meta, records):
             )
 
 
+def _issue_value(number):
+    return int(number) if number.isdigit() else re.sub(r"\s*[-–—]\s*", "-", number)
+
+
 def _hse(a, records):
     # Check even/odd running heads separately. The year and issue alternate.
     years, issues, vols = [], [], []
@@ -235,7 +240,7 @@ def _hse(a, records):
         if y:
             years.append((int(y.group()), l))
         if n:
-            issues.append((int(n[1]), l))
+            issues.append((_issue_value(n[1]), l))
     # The DOI contains a volume in this publisher's scheme. Require the
     # independently printed year and issue to agree before using that segment.
     for page in range(1, min(3, a.count) + 1):
@@ -245,7 +250,7 @@ def _hse(a, records):
             loc = lines[max(0, pos - 2) : pos + 1]
             cite = re.search(
                 r"(?:журнал ВШЭ|HSE Economic Journal)[.,]?\s*(20\d\d)"
-                r"(?:;\s*(\d+)\s*\((\d+)\)|\.\s*Т\.\s*(\d+)\.\s*№\s*(\d+))",
+                rf"(?:;\s*(\d+)\s*\(({ISSUE_NUMBER})\)|\.\s*Т\.\s*(\d+)\.\s*№\s*({ISSUE_NUMBER}))",
                 " ".join(t.text for t in loc),
                 re.I,
             )
@@ -253,7 +258,7 @@ def _hse(a, records):
                 m = doi or cite
                 year = int(m[1])
                 vol = int(m[2] or m[4])
-                num = int(m[3] or m[5])
+                num = _issue_value(m[3] or m[5])
                 if (not years or years[0][0] == year) and (cite or not issues or issues[0][0] == num):
                     if cite and issues and issues[0][0] != num:
                         a.flags["imprint_issue"] = "页眉与本文推荐引用的期号不同，按推荐引用著录。"
@@ -276,8 +281,7 @@ def _ordinary(code, records):
         if y:
             result["year"].append((int(y.group()), l))
         if n:
-            number = re.sub(r"\s*[-–—]\s*", "-", n[1])
-            result["issue"].append((int(number) if number.isdigit() else number, l))
+            result["issue"].append((_issue_value(n[1]), l))
         if v:
             result["volume"].append((int(v[1]), l))
         if code == "demography" and not n:

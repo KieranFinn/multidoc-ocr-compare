@@ -4,6 +4,7 @@
 pipeline.py 保留同名 re-export；log 在运行时转发到 pipeline.log，兼容工作台日志接管。
 """
 import os, re, io, json, shutil, subprocess, datetime, time, sys, tempfile
+import ocr_credentials
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 INBOX = os.path.join(ROOT, "inbox")
@@ -565,7 +566,7 @@ def fetch_paddle_api(pdf_path, out_dir):
     except Exception:
         return None
     meta = cfg.get("paddle_api") or {}
-    token = meta.get("token")
+    token = ocr_credentials.first_token("paddle", meta)
     if not token:
         return None
     import ssl, urllib.request
@@ -799,7 +800,7 @@ def fetch_mineru_api(pdf_path, out_dir):
     except Exception:
         return None
     meta = cfg.get("mineru_api") or {}
-    token = meta.get("token")
+    token = ocr_credentials.first_token("mineru", meta)
     if not token:
         return None
     import ssl, time as _t, http.client, urllib.request
@@ -907,18 +908,17 @@ def save_mineru_result(raw, out_dir, cfg, emit):
 LOCAL_CFG = os.path.join(ROOT, "channels.local.json")   # 本机覆盖层(不入库); 兼容旧名 CFG_LOCAL
 CFG_LOCAL = LOCAL_CFG
 CFG_FP = os.path.join(ROOT, "channels.json")   # main(--channels) 可改指向
-ENV_KEYS = {(ch + "_api", "token" + suffix): ch.upper() + "_API_TOKEN" + suffix
-            for ch in ("mineru", "paddle") for suffix in ("", "_2")}
+# Public registry for legacy callers. Numbered overrides are discovered on every load.
+ENV_KEYS = {(ch + "_api", "token"): ch.upper() + "_API_TOKEN" for ch in ocr_credentials.CHANNELS}
 _ENV_CACHE = {}
 
 
 def _apply_env(cfg):
-    """③ 环境变量层: cfg[sec][k] = os.environ[ENV_KEYS[(sec,k)]], 只在变量非空时覆盖。"""
-    import os as _os
-    for (sec, k), env in ENV_KEYS.items():
-        v = _os.environ.get(env)
-        if v:
-            cfg.setdefault(sec, {})[k] = v
+    """发现所有非空令牌环境变量，只覆盖与编号对应的本机配置。"""
+    for channel in ocr_credentials.CHANNELS:
+        for key, env in ocr_credentials.environment(channel).items():
+            ENV_KEYS[channel + "_api", key] = env
+            cfg.setdefault(channel + "_api", {})[key] = os.environ[env].strip()
     return cfg
 
 
@@ -954,16 +954,18 @@ def load_cfg(fp=None, use_env=True, use_local=True):
             log("本地覆盖配置读取失败 %s: %s" % (lp, e))
     if use_env:
         _apply_env(base)
-    for section in ("mineru_api", "paddle_api"):
-        meta = base.get(section) or {}
-        value = meta.get("token_2")
-        if isinstance(value, str) and value.startswith("dpapi:"):
-            import ocr_credentials
+    for channel in ocr_credentials.CHANNELS:
+        meta = base.get(channel + "_api") or {}
+        for key in ocr_credentials.token_keys(meta):
+            value = meta[key]
+            if not isinstance(value, str) or not value.startswith("dpapi:"):
+                continue
             try:
-                meta["token_2"] = ocr_credentials.unprotect(value)
+                meta[key] = ocr_credentials.unprotect(value)
             except (OSError, ValueError):
-                meta["token_2"] = ""
-                log("%s 的 B 路令牌无法解密，请在渠道配置中重新输入" % section)
+                meta[key] = ""
+                lane = ocr_credentials.label(ocr_credentials.token_number(key))
+                log("%s 的 %s 路令牌无法解密，请在渠道配置中重新输入" % (channel, lane))
     return base
 
 

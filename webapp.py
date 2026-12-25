@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
 import archive
+import ocr_credentials
 from docid import doc_of
 from workspaces import entity_root
 
@@ -27,6 +28,8 @@ MIME = {".html": "text/html; charset=utf-8", ".jpg": "image/jpeg", ".png": "imag
 
 CFG_FP = os.path.join(ROOT, "channels.json")
 API_SECTIONS = ("paddle_api", "mineru_api", "dots_api")  # web 界面允许改的渠道 API 配置段
+PUBLIC_FIELDS = {"model_version", "language", "is_ocr", "enable_formula", "enable_table",
+                 "timeout", "model", "base", "prompt"}
 PIPELINE_STAGES = (
     ("render", "页图准备"),
     ("acquire", "渠道解析"),
@@ -46,7 +49,40 @@ def _load_cfg():
     except Exception:
         return {}
 
+def _local_cfg(path):
+    # Never replace a temporarily unreadable credential file with a partial form.
+    if not os.path.exists(path):
+        return {}
+    with io.open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _public_cfg(base, local):
+    """Only return slot numbers and sources. Browser fields are write-only."""
+    public = {}
+    for sec in API_SECTIONS:
+        meta = {**base.get(sec, {}), **local.get(sec, {})}
+        public[sec] = {k: v for k, v in meta.items() if k in PUBLIC_FIELDS}
+        channel = sec.removesuffix("_api")
+        if channel in ocr_credentials.CHANNELS:
+            env = ocr_credentials.environment(channel)
+            saved = {k for k in ocr_credentials.token_keys(meta)
+                     if isinstance(meta[k], str) and meta[k].strip()}
+            public[sec]["_token_slots"] = [
+                dict(number=ocr_credentials.token_number(k), saved=k in saved, env=k in env)
+                for k in ocr_credentials.token_keys(saved | env.keys())]
+    return public
+
+
 def _save_cfg(updates):
+    import crossproc
+    with crossproc.Slots("ocr_config", ttl=30, wait=3) as lock:
+        if lock.degraded:
+            raise RuntimeError("另一个窗口正在保存渠道配置，请稍后再试")
+        return _merge_cfg(updates)
+
+
+def _merge_cfg(updates):
     """合并 web 端提交的 API 配置(仅白名单段、忽略 _ 前缀键), 写入 channels.local.json。
 
     写本地覆盖而非入库的 channels.json: token 等隐私值不进版本库(.gitignore 已忽略 channels.local.json),
@@ -55,20 +91,28 @@ def _save_cfg(updates):
     import pipeline
     path = pipeline.LOCAL_CFG
     base = _load_cfg()
-    try:
-        if os.path.exists(path):
-            with io.open(path, encoding="utf-8") as fh:
-                cfg = json.load(fh)
-        else:
-            cfg = {}
-    except Exception:
-        cfg = {}
+    cfg = _local_cfg(path)
+    changed = set()
     for sec in API_SECTIONS:
         if sec not in updates or not isinstance(updates[sec], dict):
             continue
         cur = cfg.setdefault(sec, {})
+        channel = sec.removesuffix("_api")
         for k, v in updates[sec].items():
             if not k or k.startswith("_"):
+                continue
+            if channel in ocr_credentials.CHANNELS and ocr_credentials.token_number(k):
+                if v is None:
+                    # Removing a local override must not resurrect a base credential.
+                    if base.get(sec, {}).get(k):
+                        cur[k] = ""
+                    else:
+                        cur.pop(k, None)
+                elif isinstance(v, str):
+                    cur[k] = ocr_credentials.protect(v.strip())
+                else:
+                    raise ValueError("Token 格式无效")
+                changed.add(channel)
                 continue
             old = cur[k] if k in cur else base.get(sec, {}).get(k)  # 类型按有效值(含基线)强转
             if old is None and isinstance(v, str) and v == "":
@@ -82,15 +126,14 @@ def _save_cfg(updates):
                     v = str(v)
             except (TypeError, ValueError):
                 continue
-            if k == "token_2" and sec in ("mineru_api", "paddle_api"):
-                from ocr_credentials import protect
-                v = protect(v.strip())
             cur[k] = v
     tmp = path + ".tmp"
     with io.open(tmp, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(cfg, ensure_ascii=False, indent=1))
     os.replace(tmp, path)
-    return {x: _load_cfg().get(x, {}) for x in API_SECTIONS}
+    for channel in changed:
+        ocr_credentials.changed(channel)
+    return _public_cfg(base, cfg)
 
 
 def _journal_path():
@@ -453,7 +496,14 @@ header span{color:#9ca3af;font-size:12px;margin-left:12px}
 #cfgpanel .sec{border:1px solid #e5e7eb;border-radius:10px;padding:10px 12px;margin:12px 0}
 #cfgpanel .sec b{font-size:13px;color:#1f2937}
 #cfgpanel label{display:block;font-size:12px;color:#6b7280;margin:8px 0 2px}
-#cfgpanel input[type=text],#cfgpanel input[type=number]{width:100%;box-sizing:border-box;border:1px solid #d1d5db;border-radius:6px;padding:6px 8px;font-size:13px}
+#cfgpanel input[type=text],#cfgpanel input[type=number],#cfgpanel input[type=password]{width:100%;box-sizing:border-box;border:1px solid #d1d5db;border-radius:6px;padding:6px 8px;font-size:13px}
+#cfgpanel .tokens{padding-top:6px}
+#cfgpanel .tokens button{border:0;border-radius:6px;padding:6px 9px;background:#eff6ff;color:#1d4ed8;cursor:pointer}
+#cfgpanel .tokens>div{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+#cfgpanel .tokens span{min-width:24px;text-align:center;font-size:12px;font-weight:600}
+#cfgpanel .tokens input{min-width:0}
+#cfgpanel .tokens div button{background:transparent;color:#b42338;white-space:nowrap}
+#cfgpanel .tokens button:disabled{color:#8692a0;cursor:default}
 #cfgpanel .row{display:flex;gap:14px}
 #cfgpanel .row>div{flex:1}
 #cfgpanel .acts{position:sticky;bottom:0;background:#fff;padding:10px 0;display:flex;gap:10px}
@@ -463,7 +513,7 @@ header span{color:#9ca3af;font-size:12px;margin-left:12px}
 #cfgmsg{font-size:12px;color:#059669;min-height:16px}
 @media(max-width:760px){#summary{grid-template-columns:repeat(2,1fr)}
 .links{display:block;margin-top:6px}
-header span{display:none}
+header span{display:none}}
 </style><link rel="stylesheet" href="/dashboard.css"></head><body>
 <header class="topbar"><div class="brand"><div class="logo" aria-hidden="true">
 <svg width="28" height="28" viewBox="0 0 24 24">
@@ -525,7 +575,12 @@ class H(BaseHTTPRequestHandler):
                 data["log"] = list(j.get("log", [])[-100:]) if j else []
             return self._send(200, json.dumps(data, ensure_ascii=False), "application/json")
         if self.path.startswith("/api/config"):
-            return self._send(200, json.dumps({s: _load_cfg().get(s, {}) for s in API_SECTIONS}, ensure_ascii=False), "application/json")
+            import pipeline
+            try:
+                cfg = _public_cfg(_load_cfg(), _local_cfg(pipeline.LOCAL_CFG))
+            except (OSError, ValueError, TypeError, AttributeError):
+                return self._send(500, '{"ok":0}', "application/json")
+            return self._send(200, json.dumps(cfg, ensure_ascii=False), "application/json")
         if self.path.startswith("/trial/"):   # NER 审计页等 trial 产物(static, 同 /out/ 越界守卫)
             rel = unquote(self.path[len("/trial/"):].split("?")[0])
             fp = os.path.abspath(os.path.join(TRIAL_ROOT, rel.lstrip("/").replace("/", os.sep)))
@@ -580,6 +635,15 @@ class H(BaseHTTPRequestHandler):
                 return self._send(413, "bad request")
             try:
                 updates = json.loads(self.rfile.read(n).decode("utf-8"))
+                # Older browser tabs post blank placeholders with unrelated changes.
+                # Only an explicit JSON null removes a saved token.
+                for sec in API_SECTIONS:
+                    data = updates.get(sec)
+                    if isinstance(data, dict):
+                        token_section = sec.removesuffix("_api") in ocr_credentials.CHANNELS
+                        updates[sec] = {k: v for k, v in data.items()
+                                        if k in PUBLIC_FIELDS or (token_section and ocr_credentials.token_number(k)
+                                            and (v is None or isinstance(v, str) and v.strip()))}
                 saved = _save_cfg(updates)
                 return self._send(200, json.dumps({"ok": 1, "cfg": saved}, ensure_ascii=False), "application/json")
             except Exception as e:
@@ -653,7 +717,7 @@ def rescue_scan():
         sec = cfg.get(ch + "_api") or {}
         if not sec.get("enabled", True):
             continue
-        if ch in ("mineru", "paddle") and not sec.get("token"):
+        if ch in ocr_credentials.CHANNELS and not ocr_credentials.routes(ch, sec):
             continue
         eligible.append(ch)
     if not eligible:

@@ -974,14 +974,14 @@ class Runner(object):
 
 API_CONFIG_SCHEMA = [
     ("mineru_api", "MinerU 云端 API", [
-        ("token", "Token A", "text"), ("token_2", "Token B", "text"),
+        ("tokens", "访问令牌", "tokens"),
         ("model_version", "模型版本", ("pipeline", "vlm", "MinerU-HTML")),
         ("language", "识别语言", "text"), ("is_ocr", "启用 OCR（默认关=非OCR）", "bool"),
         ("enable_formula", "公式识别", "bool"), ("enable_table", "表格识别", "bool"),
         ("timeout", "超时（秒）", "int"),
     ]),
     ("paddle_api", "PaddleOCR 云端 API", [
-        ("token", "Token A", "text"), ("token_2", "Token B", "text"), ("model", "模型", "text"),
+        ("tokens", "访问令牌", "tokens"), ("model", "模型", "text"),
         ("base", "API 地址", "text"), ("timeout", "超时（秒）", "int"),
     ]),
     ("dots_api", "dots.ocr 云端 API", [
@@ -1054,6 +1054,7 @@ class App(QMainWindow):
         self._notes = load_notes(self.workspace.notes)
         self._runners = {}
         self._receipt_scan = None
+        self._ocr_cfg_stamp = self._channel_config_stamp()
         self._ocr_routes = ocr_credentials.route_names(pipeline_io.load_cfg())
         self._channel_details = {}
         self._cloud_waits = {}
@@ -2002,8 +2003,27 @@ class App(QMainWindow):
 
     def _open_api_config(self):
         ApiConfigWindow(self).exec()
-        self._ocr_routes = ocr_credentials.route_names(pipeline_io.load_cfg())
+        self._reload_channel_config()
         self._refresh_activity()
+
+    @staticmethod
+    def _channel_config_stamp():
+        try:
+            stat = os.stat(pipeline_io.LOCAL_CFG)
+        except OSError:
+            return None
+        return stat.st_mtime_ns, stat.st_size
+
+    def _reload_channel_config(self, *, external=False):
+        stamp = self._channel_config_stamp()
+        if external:
+            if self._ocr_cfg_stamp == stamp:
+                return
+            # The browser workbench can save the same file in another process.
+            for channel in ocr_credentials.CHANNELS:
+                ocr_credentials.changed(channel)
+        self._ocr_routes = ocr_credentials.route_names(pipeline_io.load_cfg())
+        self._ocr_cfg_stamp = stamp
 
 
     def _open_report(self):
@@ -2340,6 +2360,7 @@ class App(QMainWindow):
 
     def _tick_status(self):
         self._tick_cost()
+        self._reload_channel_config(external=True)
         self._refresh_activity()
         self._show_status()
         busy = self.runner.is_busy()
