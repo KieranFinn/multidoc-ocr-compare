@@ -192,7 +192,7 @@ def band(a):
 def title_value(a, rows):
     if not rows:
         return ""
-    text = join(l.text for l in rows)
+    text = join((l.text for l in rows), article=a)
     # Resolve title-footnote marks only when matched to a note. A year,
     # part number or the numeric suffix of a technical term must survive.
     note_numbers = [
@@ -254,7 +254,7 @@ def _english(text):
 def _english_citation(a):
     """Two-column citation on the title page, or a labelled translation."""
     if a.profile == "foresight":
-        for text, _, span in english_citations(a):
+        for text, _, span in english_citations(a, for_title=True):
             title = re.search(r"\(20\d\d\)\.?\s+(.+)", text)
             if title and _english(title[1]):
                 return title[1].rstrip(" .,/"), span
@@ -266,11 +266,42 @@ def _english_citation(a):
             for end, row in enumerate(rows[1:], 1):
                 if not ENGLISH[a.profile].search(row.text):
                     continue
-                text = join(r.text for r in rows[:end]).partition(":")[2].strip(" ./")
+                text = join((r.text for r in rows[:end]), article=a).partition(":")[2].strip(" ./")
                 title = re.sub(r"^(?:[\w'’-]+ (?:[A-Z][a-z]?\.\s*){1,3}(?:,\s*)?)+", "", text)
                 if title != text and _english(title):
                     return title, rows[: end + 1]
     return "", []
+
+
+def _media_subtitle(a, span):
+    """Follow an attached subtitle across a change of weight or font size."""
+    first = span[0]
+    extra = []
+    for row in a.lines(first.page):
+        last = extra[-1] if extra else span[-1]
+        if row.y <= last.y + 2:
+            continue
+        genre = re.fullmatch(r"Round Table Materials|Conference Report", row.text, re.I)
+        if (
+            row.y - last.bottom > (18 if genre else 8)
+            or abs(row.x - first.x) > 5
+            or not 13.8 <= row.size <= last.size + 0.5
+            or not _english(row.text)
+        ):
+            break
+        review = re.match(r"^REVIEW (?:FOR|OF)\b", row.text)
+        if row.block != last.block and not review:
+            break
+        if not genre and not (row.text.isupper() and not row.bold):
+            break
+        if not (extra or genre or review or row.text.startswith("(") or last.text.endswith(".") and row.size >= 18):
+            break
+        extra.append(row)
+        if genre:
+            break
+    text = " ".join(l.text for l in extra)
+    if text.count("(") == text.count(")"):
+        span.extend(extra)
 
 
 def _english_title(a):
@@ -318,7 +349,7 @@ def _english_title(a):
                 l.italic or l.size < 13 and (l.y > 180 or l.size < 11.8 and l.text != "FROM THE EDITOR")
             ):
                 continue
-            if code == "society" and not re.sub(r"’s\b", "", l.text).isupper():
+            if code == "society" and not re.sub(r"’s\b|(?<=[A-Z][A-Z])s\b", "", l.text).isupper():
                 continue
             if code == "media" and l.y < 105 and l.size < 25:
                 continue
@@ -336,12 +367,22 @@ def _english_title(a):
                 if abs(row.size - l.size) > 1.1 or row.y - span[-1].bottom > l.size * 0.75:
                     break
                 span.append(row)
-            text = join(r.text for r in span).strip("*† ")
+            if code == "demography":
+                # A digest can open several sections with other papers' English
+                # titles. Their next line is a bracketed reference, not a byline.
+                following = next((r for r in a.lines(p) if r.y > span[-1].y + 2), None)
+                if following and following.y - span[-1].bottom < 16 and re.match(
+                    r"^\[.+\((?:19|20)\d{2}\)", following.text
+                ):
+                    continue
+            if code == "media":
+                _media_subtitle(a, span)
+            text = join((r.text for r in span), article=a).strip("*† ")
             if code == "foresight" and any(r.text == "СЕКЦИЯ" for r in getattr(a, "title_rows", ())):
                 span = [
                     r for r in a.lines(p) if 12 <= r.size <= 21 and abs(r.y - l.y) < 75 and not cyr(r.text)
                 ]
-                text = join(r.text for r in span)
+                text = join((r.text for r in span), article=a)
             if 11 < len(text) < 550 and _english(text):
                 return text, span
     return _english_citation(a)

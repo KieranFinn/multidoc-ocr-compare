@@ -1100,8 +1100,10 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None, *, 
     ]
     _source = qc.source_status(meta, out_dir=out_dir)
     _states = {name: _source["field_status"][k] for k, name in qc.QC_GROUPS} if _source else {}
-    if _states.get("引文句/脚注") == "not_printed":
-        _states.update({"引文句": "not_printed", "脚注": "not_printed"})
+    if _source.get("source_body_review"):
+        _states["正文"] = "review"
+    if _states.get("引文句/脚注") in ("not_printed", "review", "missing"):
+        _states.update(dict.fromkeys(("引文句", "脚注"), _states["引文句/脚注"]))
     _cells = ""
     for _gname, _items in _grp_checks:
         _cells += '<span class="ckg">%s</span>' % _gname
@@ -1109,6 +1111,9 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None, *, 
             state = _states.get(name)
             if state == "not_printed":
                 _cells += '<span class="ck no" title="原文未列，质检未通过">✗ %s</span>' % name
+                continue
+            if state in ("review", "missing"):
+                _cells += '<span class="ck no" title="待核对，未计入已抽取">✗ %s</span>' % name
                 continue
             if not ok and _gname == "引证" and _states.get("引文句/脚注") == "extracted":
                 _cells += '<span class="ck" title="引文句与脚注有任一即可">— %s</span>' % name
@@ -1196,7 +1201,8 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None, *, 
     # 行带 evidence uid(audit.issue.keywords.source*): 点击=跳到原文关键词行所在块并橙框闪烁。
     kw_src = (((audit or {}).get("issue") or {}).get("keywords") or {})
     if _source:
-        proof = ((audit or {}).get("ru_extraction") or {}).get("evidence") or {}
+        detail = (audit or {}).get("ru_extraction") or (audit or {}).get("latin_extraction") or {}
+        proof = detail.get("evidence") or {}
         kw_src = {"source": proof.get("keywords"), "source_en": proof.get("keywords_en")}
     kw_lines = meta.get("keywords_lines") or []
 
@@ -1224,8 +1230,13 @@ def _meta_overview(meta, audit=None, ents=None, body_chars=0, evidence=None, *, 
         if f.get("value"):
             v = f["value"]
             inner = _mf_dot() + "<b>%s</b> " % lab
-            if (f.get("confidence") or {}).get("source") == "ru_printed_lead":
-                inner += '<span class="mftag">原刊篇首提要</span>'
+            lead = {
+                "ru_printed_lead": "原刊篇首提要",
+                "ru_translated_lead": "原刊英文提要",
+                "ru_editorial_lead_en": "原刊英文编者导语",
+            }.get((f.get("confidence") or {}).get("source"))
+            if lead:
+                inner += '<span class="mftag">%s</span>' % lead
             if (f.get("page") or 1) != 1:
                 inner += '<span class="mftag">证据在第 %d 页</span>' % f["page"]
             if len(v) > 140:

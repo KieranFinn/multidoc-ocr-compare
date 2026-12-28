@@ -276,7 +276,7 @@ def _snapshot(doc, dd):
         "qc_level": q.get("level") or "", "qc_issues": list(q.get("issues") or []),
         "language": q.get("language"),
     }
-    if q.get("field_status") or m.get("ru_extraction") or _russian(dict(snapshot, doc=doc)):
+    if q.get("field_status") or m.get("ru_extraction") or m.get("latin_extraction") or _uses_source_qc(dict(snapshot, doc=doc)):
         snapshot.update({k: q[k] for k in _QC_ANNOTATIONS if k in q})
         snapshot["qc_with_annotations"] = True
     return snapshot
@@ -287,15 +287,16 @@ _QC_ANNOTATIONS = ("source_absent", "source_warnings", "source_note", "field_sta
 _REVIEW = "有标注待核对"
 
 
-def _russian(item):
+def _uses_source_qc(item):
     return bool(item.get("qc_with_annotations") or item.get("field_status")
                 or item.get("source_absent") or item.get("source_warnings") or item.get("source_note")
-                or item.get("language") == "俄语" or str(item.get("doc", "")).startswith("RU_"))
+                or item.get("language") in ("俄语", "葡萄牙语", "法语")
+                or str(item.get("doc", "")).startswith(("RU_", "PT_", "FR_")))
 
 
 def _archive_issues(item):
     issues = list(item.get("qc_issues") or [])
-    if not _russian(item):
+    if not _uses_source_qc(item):
         return issues
     states = item.get("field_status") or {}
     for key, label in qc.QC_GROUPS:
@@ -344,7 +345,7 @@ def _legacy_checks(doc, root, stamp):
 
 def _display_record(item, arch_root):
     """Recover old archive annotations without rewriting the authoritative index."""
-    if not _russian(item):
+    if not _uses_source_qc(item):
         return item
     record = dict(item)
     if not record.get("qc_with_annotations"):
@@ -373,7 +374,7 @@ def quality_label(item, *, counts=False):
     issues = _archive_issues(item)
     if not issues:
         return "通过"
-    if _russian(item):
+    if _uses_source_qc(item):
         return "未通过 · " + "/".join(issues)
     return (f"缺 {len(issues)} 项  " if counts else "缺 ") + "/".join(issues)
 
@@ -381,7 +382,7 @@ def quality_label(item, *, counts=False):
 def display_note(item):
     """Keep user-entered text separate from automatic annotations when restoring."""
     note = item.get("note") or ""
-    if not _russian(item):
+    if not _uses_source_qc(item):
         return note
     parts = [note or ("有人工备注" if item.get("has_manual_note") else "")]
     if item.get("special_type"):
@@ -506,7 +507,7 @@ def archive_docs(docs, note="", reason="", out_root=None, up_root=None, arch_roo
             "has_out": has_out,
         }
         items[doc].update(snap)
-        if _russian(items[doc]):
+        if _uses_source_qc(items[doc]):
             if str(items[doc].get("note") or "").strip():
                 items[doc]["has_manual_note"] = True
             issues = _archive_issues(items[doc])
@@ -576,7 +577,7 @@ def list_items(arch_root=None, q=""):
 
 def export_markdown(items):
     """已确认文献清单: 可直接贴进交付文档/参考文献附录。"""
-    include_qc = any(_russian(it) for it in items)
+    include_qc = any(_uses_source_qc(it) for it in items)
     L = ["# 已归档文献清单", "",
          "共 %d 篇 · 导出 %s" % (len(items), datetime.datetime.now().strftime("%Y-%m-%d %H:%M")), "",
          "| # | 标题 | 作者 | 刊名 | 年 | 卷(期) | 页码 | 归档时间 | 归档原因 | 备注 |" + (" 质检 |" if include_qc else ""),

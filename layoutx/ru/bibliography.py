@@ -1052,6 +1052,14 @@ def _body(a, rows, head):
 
 def _has_work(note):
     text = note["raw"]
+    if (
+        note.get("style") == "footnote"
+        and note.get("title")
+        and note.get("year")
+        and isinstance(note.get("confidence"), dict)
+        and note["confidence"].get("source") == "ru_printed_note_work"
+    ):
+        return True
     if _YEAR.search(text) and re.match(r"^(?:[А-ЯA-ZЁР]\.\s*){1,3}[А-ЯA-ZЁ][\w-]+", text):
         return True
     return bool(
@@ -1113,6 +1121,40 @@ _RESOURCE = re.compile(
     re.I,
 )
 _STATUTE = re.compile(r"^(?:Федеральный закон №|Закон РФ №|Налоговый кодекс Российской Федерации)")
+
+
+def _teaching_resources(a, rows):
+    """A teaching plan can give a short indented list in one text column."""
+    for head in rows:
+        if not head.bold or not re.fullmatch(r"(?i)образовательные ресурсы\s*:", head.text):
+            continue
+        w = a.pages[head.page - 1]["w"]
+        part = sorted(
+            (l for l in rows if l.page == head.page and head.y < l.y and
+             head.x - 0.1 * w < l.x and l.end < head.x + 0.43 * w and abs(l.size - head.size) < 1),
+            key=lambda l: (l.y, l.x),
+        )
+        items = []
+        previous = head
+        for line in part:
+            if line.y - previous.y > head.size * 1.65:
+                break
+            if abs(line.x - head.x) < 4 and line.y - previous.y > 3:
+                if not re.match(r"^(?:Сайт\s*$|Сайт\s+|[А-ЯЁ][а-яё-]{2,}\s+[А-ЯЁ]\.)", line.text):
+                    break
+                items.append([])
+            if not items:
+                break
+            items[-1].append(line)
+            previous = line
+        candidates = [(None, group, " ".join(l.text for l in group)) for group in items]
+        if len(candidates) >= 2 and all(
+            re.fullmatch(r"Сайт\s+.{1,80}\s+[-—–]\s+https?://\S+", text)
+            or re.search(r"(?:19|20)\d{2}\.\s+\d{1,4}\s+с\.$", text)
+            for _, _, text in candidates
+        ):
+            return candidates
+    return []
 
 
 def _resources(a, rows):
@@ -1219,6 +1261,15 @@ def _recover(a, meta, rows, head):
     refs = meta.get("references") or []
     from_notes = refs and all(r.get("style") == "footnote" for r in refs)
     if not head:
+        if a.profile == "society" and (not refs or from_notes) and (resources := _teaching_resources(a, rows)):
+            a.set(
+                meta,
+                "references",
+                [_entry(a, *item) for item in resources],
+                [l for _, group, _ in resources for l in group],
+                "ru_printed_teaching_resources",
+            )
+            return
         if a.profile == "school" and (not refs or from_notes):
             resources = _resources(a, rows)
             if len(resources) >= 3:
@@ -1323,6 +1374,14 @@ def apply(a, meta):
         and l.y < rows[head.first].y
     ]
     _notes(a, meta, [] if form else before, [] if form else before_ocr)
+    if not form:
+        from .sidenotes import add_side_notes
+
+        add_side_notes(a, meta, before)
     if not head:
         _split_note_sources(a, meta)
+        if not form:
+            from . import note_works
+
+            note_works.apply(a, meta)
     _check_absence(a, meta, rows, ocr, heads, form)

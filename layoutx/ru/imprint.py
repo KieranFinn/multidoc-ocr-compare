@@ -368,7 +368,32 @@ def _pagination(a, meta, records):
         a.absent(meta, "pages", "页脚只印版权信息或短横线，未见连续原刊页码。", "ru_unpaginated")
 
 
-def english_citations(a):
+def check_folios(a, meta):
+    """Check the society journal's bottom-right folios after the article start is known."""
+    rule = a.evidence.get("pages", {}).get("rule")
+    if a.profile != "society" or rule not in ("ru_folios", "ru_article_folios"):
+        return
+    span = meta["pages"]["value"]
+    first = int(span.split("-")[0])
+    conflicts = []
+    for p in range(a.start, a.count + 1):
+        page = a.pages[p - 1]
+        printed = {
+            int(row.text)
+            for row in a.rows(p)
+            if row.x > page["w"] * 0.85
+            and row.y > page["h"] * 0.93
+            and re.fullmatch(r"[1-9]\d{0,2}", row.text)
+        }
+        expected = first + p - a.start
+        if len(printed) == 1 and expected not in printed:
+            (actual,) = printed
+            conflicts.append(f"PDF 第 {p} 页印为 {actual}，按页序推算为 {expected}。")
+    if conflicts:
+        a.flags["imprint_pages"] = f"页码不连续，保留页段 {span} 待核对。" + "".join(conflicts)
+
+
+def english_citations(a, *, for_title=False):
     """Only accept a publisher-labelled citation, keeping its original column."""
     pattern = ENGLISH[a.profile]
     for page in range(1, min(2, a.count) + 1):
@@ -383,7 +408,7 @@ def english_citations(a):
                 if abs(line.x - lead.x) < 18:
                     span.append(line)
             for end in range(1, len(span) + 1):
-                text = join(l.text for l in span[:end])
+                text = join((l.text for l in span[:end]), article=a if for_title else None)
                 match = pattern.search(text)
                 if match:
                     yield text[: match.start()], match.group(), span[:end]

@@ -154,12 +154,56 @@ def bylines(a):
     return candidates
 
 
+_SCHOOL_CREDIT = re.compile(
+    r"^(?:Материал|Задания (?:олимпиады|по [а-яё-]+)) подготовил[аи]?\b\s*:?\s*", re.IGNORECASE
+)
+_SCHOOL_REFS = re.compile(
+    r"^(?:Список (?:(?:использованной |рекомендуемой )?литературы|(?:использованных )?источников)"
+    r"|Литература|Библиография|Библиографический список|References)\s*[:.]?$",
+    re.IGNORECASE,
+)
+_SCHOOL_NAME = r"(?:[А-ЯЁ]\.\s*){1,3}[А-ЯЁ][а-яёА-ЯЁ-]+[0-9¹²³⁴⁵⁶⁷⁸⁹*†]*"
+_SCHOOL_LIST = re.compile(rf"{_SCHOOL_NAME}(?:\s*[,;]\s*{_SCHOOL_NAME})*[,;.]?")
+
+
+def _school_section_credits(a):
+    """Each subject can have a separate, explicitly signed list of compilers."""
+    found = []
+    for page in range(a.start, a.count + 1):
+        lines = a.lines(page)
+        for pos, label in enumerate(lines):
+            if _SCHOOL_REFS.fullmatch(label.text):
+                return found
+            match = _SCHOOL_CREDIT.match(label.text)
+            if not match:
+                continue
+            # A credit may start on the label line. Continue only a visibly
+            # unfinished list on the same page, never scan the next exercise.
+            previous = label
+            for row in lines[pos:]:
+                if row.y - previous.y > 2.4 * previous.size:
+                    break
+                names = row.text[match.end() :] if row is label else row.text
+                if not names and row is label:
+                    continue
+                if not _SCHOOL_LIST.fullmatch(names):
+                    break
+                found.extend((row, name, marks) for name, marks in _names(names))
+                if not names.endswith((",", ";")):
+                    break
+                previous = row
+    return found
+
+
 def read_authors(a):
     rows = bylines(a)
     profile = a.profile
     found = []
     for idx, row in enumerate(rows):
         s = row.text
+        if profile == "corporate" and row.superscripts:
+            # The superscript sometimes precedes the dot of the last initial.
+            s = re.sub(r"([А-ЯЁ]\. ?[А-ЯЁ])(\d+)\.", r"\1.\2", s)
         if profile == "media" and row.block < 0:
             s = s.split("]", 1)[-1]
         if profile == "media" and s.endswith("-") and idx + 1 < len(rows):
@@ -210,31 +254,37 @@ def read_authors(a):
                     if "@" in nearby and re.search("Abstract|Keywords", nearby, re.IGNORECASE):
                         return [(l, l.text, [])]
     if not found and profile == "school":
+        if any("вита-пресс" in l.text.casefold() for l in a.title_rows):
+            # These are publisher catalogues: the body contains book authors.
+            return []
+        found = _school_section_credits(a)
+        if found:
+            # Keep every signature location for the unit check, including repeat
+            # signatures removed from the list of distinct authors below.
+            a.section_credits = list(dict.fromkeys(row for row, _, _ in found))
+            return found
+        # The remaining end credits include job titles, addresses and full
+        # author notes, sometimes continuing on the next page.
         tail = [l for p in range(max(1, a.count - 2), a.count + 1) for l in a.lines(p) if l.y > 55]
         for pos, l in enumerate(tail):
-            if re.search("Материал подготовили", l.text, re.IGNORECASE):
+            if _SCHOOL_REFS.fullmatch(l.text):
+                break
+            if re.match(r"Материал подготовили редакторы\b", l.text, re.IGNORECASE):
                 for t in tail[pos : pos + 12]:
                     found.extend((t, n, m) for n, m in _names(t.text.split("(")[0]) if n[1:2] == ".")
-            if re.search("Авторы заданий|Задания олимпиады подготовили", l.text, re.IGNORECASE):
+            if re.match(r"Авторы заданий(?:\s*:|$)", l.text, re.IGNORECASE):
                 for t in tail[pos:]:
-                    if "Уважаемые читатели" in t.text or "Ф и н а н" in t.text:
+                    if "Уважаемые читатели" in t.text or "Ф и н а н" in t.text or _SCHOOL_REFS.fullmatch(t.text):
                         break
                     found.extend((t, n, m) for n, m in _names(t.text) if n[1:2] == "." and n.count(".") >= 1)
             if "Материал подготовлен" in l.text:
                 for t in tail[pos : pos + 3]:
                     for m in re.finditer(r"[А-ЯЁ]\.\s*[А-ЯЁ][а-яё]+", t.text):
                         found.append((t, m[0], []))
-    if not found and profile == "school":
-        if any("вита-пресс" in l.text.casefold() for l in a.title_rows):
-            # These are publisher catalogues: the body contains book authors.
-            return []
+        if found or any(_SCHOOL_CREDIT.match(l.text) or _SCHOOL_REFS.fullmatch(l.text) for l in tail):
+            return found
         for l in a.lines(a.count)[-12:]:
-            if (
-                l.bold
-                and len(l.text) < 65
-                and l.text.count(".") >= 2
-                and not re.search(r"пособие|\. – |Учебник|\.\.\.", l.text, re.IGNORECASE)
-            ):
+            if l.bold and len(l.text) < 65 and l.text.count(".") >= 2 and _SCHOOL_LIST.fullmatch(l.text):
                 found.extend((l, n, m) for n, m in _names(l.text))
     if not found and profile in ("hse", "sociology") and a.count <= 6:
         for p in range(1, a.count + 1):
@@ -268,6 +318,8 @@ def unsigned_reason(a):
     if any(credit.match(l[-1]) for page in a.pages for l in page["lines"]):
         return
     if a.profile == "school":
+        if any(_SCHOOL_CREDIT.match(l[-1]) for page in a.pages for l in page["lines"]):
+            return
         if "вита-пресс" in title:
             return "出版书目按书列出编著者，未单列本篇署名。"
         if title.startswith("указатель статей"):
@@ -313,13 +365,13 @@ def apply(a, meta):
         seen.add(n)
         if not marks:
             marks = [
-                l.text
+                l.text.rstrip("*")
                 for l in a.first
                 if l.page == line.page
                 and -5 < l.x - line.end < 10
                 and abs(l.y - line.y) < 6
                 and l.size < line.size * 0.85
-                and re.fullmatch(r"[а-гa-g1-9](?:[,;]\s*[а-гa-g1-9])*", l.text)
+                and re.fullmatch(r"[а-гсa-g1-9](?:[,;]\s*[а-гсa-g1-9])*\*?", l.text)
             ]
         marks = [code for mark in marks for code in re.split(r"[,;]\s*", mark)]
         role = "главный редактор" if name == "VR" and "ГЛАВНОГО РЕДАКТОРА" in line.text else None

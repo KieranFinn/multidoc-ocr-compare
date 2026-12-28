@@ -50,7 +50,7 @@ def _clean_terms(raw):
     return values
 
 
-def _candidate(rows, start):
+def _candidate(rows, start, article=None):
     line = rows[start]
     text = line.text
     index = start + 1
@@ -64,6 +64,10 @@ def _candidate(rows, start):
     proof = rows[start:index]
     for nxt in rows[index : index + 55]:
         prev = proof[-1]
+        # In OCR the entire bibliography may overlap the keywords box. Do not
+        # let an oversized following block swallow the last legitimate term.
+        if line.block < 0 and any(parts) and len(nxt.text) > 640:
+            break
         if END.search(nxt.text) or re.fullmatch(r"\d{1,4}", nxt.text) and len("".join(parts)) > 5:
             break
         if nxt.y < prev.y - 5 or nxt.y > prev.bottom + 23 or nxt.page != prev.page:
@@ -108,7 +112,7 @@ def _candidate(rows, start):
             break
         parts.append(nxt.text)
         proof.append(nxt)
-    raw = join(parts)
+    raw = join(parts, article=article)
     if line.block < 0:
         raw = re.split(
             r"(?<=[а-яё])\s+(?=[А-ЯЁ][а-яё]{2,}\s|По данным\b|В \d{4}\b)|"
@@ -146,7 +150,7 @@ def find(a):
         for index, l in enumerate(rows):
             if not re.match(r"^[\s*•#]*(?:ключев|[kк][eе]y)", l.text, re.I):
                 continue
-            candidate = _candidate(rows, index)
+            candidate = _candidate(rows, index, a)
             if candidate:
                 field, values, proof = candidate
                 if field not in results or len(results[field][0]) < 2 and len(values) > 2:
@@ -209,7 +213,7 @@ def apply(a, meta):
         elif cyr(str(meta.get(field))):
             a.clear(meta, field, "ru_reject_wrong_language")
     meta["keywords_lines"] = [
-        join([l.text for l in rows])
+        join((l.text for l in rows), article=a)
         if all(l.block >= 0 for l in rows)
         else ("Ключевые слова: " if field == "keywords" else "Keywords: ") + "; ".join(items)
         for field, (items, rows) in values.items()

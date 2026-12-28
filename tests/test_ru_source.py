@@ -29,6 +29,231 @@ def article(profile, *pages):
 
 
 class TestRussianContent(unittest.TestCase):
+    def test_evidence_ends_at_furthest_folio_and_keeps_primary_location(self):
+        a = article("foresight", [row(120, "Author")], [row(220, "2/3")], [row(360, "3/3")])
+        proof = [a.rows(p)[0] for p in (2, 3, 1)]
+        m = {}
+        a.set(m, "pages", "1–3", proof, "cross_checked")
+        self.assertEqual(m["pages"]["page"], 2)
+        self.assertEqual(a.evidence["pages"]["page_end"], 3)
+        self.assertEqual(a.evidence["pages"]["source_pages"], [1, 2, 3])
+
+    def test_front_matter_uses_intact_words_in_same_pdf(self):
+        a = article("hse", [row(330, "Денежно-кредитной политики. Научного проекта. MIDAS models.")])
+        for left, right, result in (
+            ("денежно-", "кредитной", "денежно-кредитной"),
+            ("научно-", "го", "научного"),
+            ("MI-", "DAS models", "MIDAS models"),
+            ("ФИНАНСОВО-", "КРЕДИТНОЙ", "ФИНАНСОВО-КРЕДИТНОЙ"),
+            ("PR-", "практики", "PR-практики"),
+            ("Каплана-", "Мейера", "Каплана-Мейера"),
+            ("1930-", "е годы", "1930-е годы"),
+            ("2000-", "2005 гг.", "2000-2005 гг."),
+            ("мо-", "ниторинг", "мониторинг"),
+            ("кино-", "и медиа", "кино- и медиа"),
+            ("ИТ-", "и бизнес", "ИТ- и бизнес"),
+            ("small-", "and medium-sized", "small- and medium-sized"),
+            ("XIX-", "НАЧАЛЕ XX", "XIX- НАЧАЛЕ XX"),
+            ("XIX-", "XX", "XIX-XX"),
+        ):
+            with self.subTest(left=left, right=right):
+                self.assertEqual(join([left, right], article=a), result)
+        self.assertEqual(join(["ESG- ТРАНСФОРМАЦИИ"], article=a), "ESG-ТРАНСФОРМАЦИИ")
+        self.assertEqual(join(["В КОНЦЕ XIX- НАЧАЛЕ XX"], article=a), "В КОНЦЕ XIX- НАЧАЛЕ XX")
+        # A different PDF and other parsers have no such evidence.
+        self.assertEqual(join(["денежно-", "кредитной"], article=article("hse", [])), "денежнокредитной")
+        self.assertEqual(join(["денежно-", "кредитной"]), "денежнокредитной")
+
+    def test_keywords_keep_raw_evidence_and_do_not_eat_ocr_bibliography(self):
+        a = article(
+            "society",
+            [row(210, "Ключевые слова: Каплана-"), row(225, "Мейера, GR-"), row(240, "практики.")],
+        )
+        m = {}
+        terms.apply(a, m)
+        self.assertEqual(m["keywords"], ["Каплана-Мейера", "GR-практики"])
+        self.assertEqual(m["keywords_lines"], ["Ключевые слова: Каплана-Мейера, GR-практики."])
+        self.assertIn("Каплана- Мейера", a.evidence["keywords"]["quote"])
+        rows = [
+            Line(2, *row(135, "Keywords: television, digital TV, TV channel audience share", block=-1)),
+            Line(2, *row(147, "Petrov (2022). " * 55, block=-2)),
+        ]
+        _, values, proof = terms._candidate(rows, 0, a)
+        self.assertEqual(values[-1], "TV channel audience share")
+        self.assertEqual(proof, rows[:1])
+
+    def test_hse_first_page_header_limit_does_not_clip_continuation(self):
+        a = article(
+            "hse",
+            [row(103, "Посторонняя строка", 10), row(500, "В статье изучается влияние следова-", 10)],
+            [
+                row(65, "ЭКОНОМИЧЕСКИЙ ЖУРНАЛ", 10),
+                row(89, "ния простой стратегии на результат.", 10),
+                row(103, "Важный вывод.", 10),
+                row(125, "Приведены рекомендации.", 10),
+                row(160, "Ключевые слова: метод, оценка", 10),
+            ],
+        )
+        m = {}
+        terms.apply(a, m)
+        summaries.apply(a, m)
+        self.assertEqual(
+            m["abstract"]["value"],
+            "В статье изучается влияние следования простой стратегии на результат. "
+            "Важный вывод. Приведены рекомендации.",
+        )
+        self.assertEqual(a.evidence["abstract"]["page_end"], 2)
+
+    def test_sociology_uses_the_whole_abstract_block_beside_a_short_sidebar(self):
+        a = article(
+            "sociology",
+            [
+                row(200, "Abstract", 12, 215, block=2),
+                row(225, "The study explains how the data was col-", 12, 215, block=3),
+                row(240, "lected from participant observations.", 12, 36, block=3),
+                row(255, "More data followed.", 12, 36, block=3),
+                row(225, "Translated into Russian by", 12, 36, block=10),
+                row(410, "Higher School of Economics", 12, 36, block=11),
+                row(430, "Keywords: data, research", 12, 36, block=4),
+            ],
+        )
+        m = {}
+        terms.apply(a, m)
+        summaries.apply(a, m)
+        self.assertEqual(
+            m["abstract_en"]["value"],
+            "The study explains how the data was collected from participant observations. More data followed.",
+        )
+
+    def test_media_footnote_and_publication_notice_are_outside_the_abstract(self):
+        a = article(
+            "media",
+            [
+                row(570, "Аннотация:", 11),
+                row(595, "В статье исследуется вклад выдающихся авторов", 11),
+                row(693, "1 См. Иванов (2016) История развития.", 10),
+            ],
+            [
+                row(140, "в развитие науки и образования.", 11),
+                row(158, "Оригинал статьи опубликован в другом издании.", 11),
+                row(205, "Ключевые слова: авторы, исследование", 12),
+            ],
+        )
+        m = {}
+        terms.apply(a, m)
+        summaries.apply(a, m)
+        self.assertEqual(
+            m["abstract"]["value"], "В статье исследуется вклад выдающихся авторов в развитие науки и образования."
+        )
+
+    def test_conference_summary_without_keywords_stops_at_agenda_heading(self):
+        first = "The international symposium was held in Moscow in November."
+        second = "It brought together researchers from several institutions."
+        a = article(
+            "media",
+            [
+                row(220, "Abstract:", 11, bold=True),
+                row(246, first, 11),
+                row(272, second, 11),
+                row(298, "Creative industries: theory and practice", 11, bold=True),
+                row(311, "Moderator: the editor", 11),
+            ],
+        )
+        self.assertEqual(summaries.assemble(summaries.find(a, True)), first + " " + second)
+
+    def test_original_publication_notice_is_not_a_second_abstract_paragraph(self):
+        first = "The paper discusses the history of social research and communication."
+        a = article(
+            "media",
+            [
+                row(210, "Abstract:", 11),
+                row(240, first, 11),
+                row(266, "The original article was published in another journal.", 11),
+                row(290, "Keywords: communication, research", 12),
+            ],
+        )
+        m = {}
+        terms.apply(a, m)
+        summaries.apply(a, m)
+        self.assertEqual(m["abstract_en"]["value"], first)
+
+    def test_demography_short_reply_requires_signed_lead_and_numbered_note(self):
+        body = "Response to a review of a book on the evolution of population growth."
+        for note, present in (("1 DAVIS CENTER FOR STUDIES.", True), ("References", False)):
+            a = article(
+                "demography",
+                [],
+                [
+                    row(65, "A REPLY TO A REVIEW", 14, bold=True),
+                    row(88, "IVAN IVANOV 1", 11),
+                    row(115, body, 10, italic=True),
+                    row(157, note, 7),
+                ],
+            )
+            a.evidence["title_en"] = {"page": 2}
+            m = {}
+            summaries.apply(a, m)
+            self.assertEqual(m["abstract_en"]["value"], body if present else None)
+            if present:
+                self.assertEqual(a.evidence["abstract_en"]["rule"], "ru_translated_lead")
+
+    def test_media_paired_editorial_introduction_has_a_distinct_source(self):
+        body = "In the following interview, our guest discusses the history of Russian television."
+        a = article(
+            "media",
+            [row(120, "ОТ РЕДАКЦИИ:")],
+            [row(135, "FROM THE EDITORIAL:"), row(158, body), row(200, "Keywords: interview, TV")],
+        )
+        m = {}
+        terms.apply(a, m)
+        summaries.apply(a, m)
+        self.assertEqual(m["abstract_en"]["value"], body)
+        self.assertEqual(a.evidence["abstract_en"]["rule"], "ru_editorial_lead_en")
+        self.assertFalse(m["abstract"]["value"])
+
+    def test_media_ocr_header_must_not_swallow_a_translated_continuation(self):
+        header = "[Научные статьи] Авторы статьи о телевидении и цифровом вещании"
+        first = "The article discusses changes to the audience of TV channels"
+        last = "(including regional media) in two different markets."
+        label = "Keywords: digital TV, media"
+        footer = "© Коммуникации. Медиа. Дизайн, Том 5, №1, 2020"
+
+        def ocr(*blocks):
+            return {
+                "w": 600, "h": 830,
+                "unified": [
+                    {"uid": str(y), "box": [80, y, 510, y + 12], "main_text": text} for y, text in blocks
+                ],
+            }
+
+        pages = [
+            {"w": 600, "h": 830, "lines": [row(35, "Текст статьи")]},
+            {"w": 600, "h": 830, "lines": [row(320, "Abstract:" + first.replace(" ", ""))]},
+            {"w": 600, "h": 830, "lines": [row(118, last.replace(" ", "") + label)]},
+        ]
+        a = Article({"pages": pages, "sha256": "a" * 64}, ".")
+        a.profile = "media"
+        a._ocr = {
+            1: {},
+            2: ocr((40, header), (260, "Abstract:"), (320, first + " " + footer)),
+            3: ocr((52, header + " " + last), (180, label)),
+        }
+        m = {}
+        terms.apply(a, m)
+        summaries.apply(a, m)
+        self.assertEqual(m["abstract_en"]["value"], first + " " + last)
+        self.assertEqual(a.evidence["abstract_en"]["page"], 2)
+        self.assertEqual(a.evidence["abstract_en"]["page_end"], 3)
+        self.assertEqual(m["abstract_en"]["evidence"]["source"], "unified")
+        # An OCR-only guess without matching characters in the embedded layer
+        # must not be accepted by this recovery rule.
+        a._ocr[3] = ocr((52, header + " " + last.replace("two", "nine")), (180, label))
+        self.assertEqual(summaries.find(a, True), [])
+        a._ocr[2] = ocr((260, "Abstract:"), (320, footer + " " + first + "."))
+        a._ocr[2]["unified"].append({"box": [80, 490, 510, 510], "main_text": label})
+        a.terms = {"keywords_en": (["TV", "media"], [a.ocr_lines(2)[-1]])}
+        self.assertEqual(summaries.assemble(summaries.find(a, True)), first + ".")
+
     def test_preserves_language_and_combines_wrap(self):
         a = article(
             "society",

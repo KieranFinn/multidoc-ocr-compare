@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """质检口径: 必抽项是否齐全(2026-11-12 用户定稿)。
 
-缺任一项即 bad，列出缺项。俄语文档原文未列、核对标注和人工备注也计为未通过。
+缺任一项即 bad，列出缺项。俄、葡、法文档原文未列、核对标注和人工备注也计为未通过。
 必抽: 标题/关键词/摘要/作者/机构/期刊/出版年/卷/期/页码/正文/参考文献;
 引文句与脚注二存一即可; 科学数据集/基金/研究软件三类可选, 不参与判定。
 
@@ -55,8 +55,8 @@ def _source_matches(doc, out_dir, meta):
 
 
 def source_status(meta, *, out_dir=None):
-    """俄语原文未列仍是必抽缺项。工作区清单和人工备注只参与质检，不回填元数据。"""
-    if not meta.get("ru_extraction"):
+    """原文未列仍是必抽缺项。工作区清单和人工备注只参与质检，不回填元数据。"""
+    if not (meta.get("ru_extraction") or meta.get("latin_extraction")):
         return {}
     from layoutx.ru.review import catalog_warnings, has_note
     from layoutx.ru.status import record, status
@@ -65,7 +65,17 @@ def source_status(meta, *, out_dir=None):
     flags = detail.get("flags") if isinstance(detail.get("flags"), dict) else {}
     notes = ["原文未列" + "、".join(absent)] if absent else []
     warnings = [str(v or k) for k, v in flags.items()]
-    if warnings:
+    pending = [label for k, label in QC_GROUPS if states[k] in ("review", "missing")]
+    if pending:
+        notes.append("待核对" + "、".join(pending))
+        for k, label in QC_GROUPS:
+            if states[k] == "missing":
+                warnings.append(f"{label}未抽取到，缺少足以判定原文未列的证据，请复核原文。")
+            elif states[k] == "review" and not flags.get(k):
+                warnings.append(f"{label}的候选内容尚未核实，请复核原文。")
+    if "article_body" in flags:
+        notes.append("原件不完整，正文待核对")
+    if any(k not in states and k != "article_body" for k in flags):
         notes.append("刊载信息需核对")
     manual = False
     if out_dir:
@@ -79,6 +89,7 @@ def source_status(meta, *, out_dir=None):
             warnings.extend(catalog)
     return {"field_status": states, "source_absent": absent,
             "source_note": " ｜ ".join(notes), "source_warnings": warnings,
+            "source_body_review": "article_body" in flags,
             "has_manual_note": manual}
 
 
@@ -354,23 +365,39 @@ def qc_of(doc, out_dir=None, ner_root=None, *, meta=None):
     extra = source_status(m, out_dir=out_dir)
     if extra:
         # 这批刊物只以结构化字段和逐篇核查记录为准。通用书评、实体和原始行
-        # 均不能替代俄文原刊的必抽字段。正文仍走同一个字数门槛。
+        # 均不能替代原刊的必抽字段。正文仍走同一个字数门槛。
         if not _source_matches(doc, out_dir, m):
             extra["source_absent"] = {}
             extra["source_note"] = "原文或核对记录已变动，需重新解析"
             extra["field_status"] = {k: "review" for k, _ in QC_GROUPS}
+        elif m.get("latin_extraction"):
+            lang = {"fr": "法语", "pt": "葡萄牙语"}.get(m["latin_extraction"]["profile"], lang)
         elif lang == "未知":
             lang = "俄语"
         miss = [zh for k, zh in QC_GROUPS if extra["field_status"][k] != "extracted"]
         if not body_present:
             miss.append("正文")
-    elif lang == "俄语" or doc.startswith("RU_"):
-        # 旧版俄文产物还没有原刊记录时，仍不能忽略工作区人工标注。
+        elif extra.get("source_body_review"):
+            miss.append("正文待核对")
+    elif lang in ("俄语", "葡萄牙语", "法语") or doc.startswith(("RU_", "PT_", "FR_")):
+        # 没有原刊核查记录时也按结构化字段逐项检查。实体、原始行和
+        # 其他语种的结构豁免都不足以证明该项已经提取或原刊没有刊载。
         from layoutx.ru.review import has_note
+        from layoutx.ru.status import present
+        states = {k: "extracted" if present(m, k) else "missing" for k, _ in QC_GROUPS}
+        miss = [label for k, label in QC_GROUPS if states[k] == "missing"]
+        if not body_present:
+            miss.append("正文")
         try:
             extra = {"has_manual_note": has_note(doc, out_dir)}
         except (OSError, TypeError, ValueError):
             extra = {"has_manual_note": False, "source_note": "无法读取工作区备注，需核对"}
+        extra["field_status"] = states
+        if miss:
+            prior = extra.get("source_note")
+            text = "待核对" + "、".join(miss) + "（缺少原文核查记录）"
+            extra["source_note"] = " ｜ ".join(filter(None, (prior, text)))
+            extra["source_warnings"] = [text]
     special_type = _special_type(first_page, m, book_review)
     if not miss:
         result = {"issues": [], "level": "", "label": "\u2714", "language": lang,

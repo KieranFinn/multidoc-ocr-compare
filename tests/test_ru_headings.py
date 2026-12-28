@@ -2,7 +2,7 @@
 
 import unittest
 
-from layoutx.ru import headings, imprint
+from layoutx.ru import extract, headings, imprint
 from layoutx.ru.source import Article
 
 
@@ -18,6 +18,90 @@ def article(*pages):
 
 
 class RussianHeadingTests(unittest.TestCase):
+    def test_media_english_subtitle_must_be_display_text_not_a_byline(self):
+        for subtitle, size, extra in (
+            ("THE DEVELOPMENT OF ELECTRICAL ENGINEERING", 20, True),
+            ("(BASED ON A MOSCOW SURVEY)", 15, True),
+            ("Round Table Materials", 14, True),
+            ("By Ivan Petrov", 14, False),
+            ("IVAN PETROV", 14, False),
+            ("(AN INCOMPLETE SUBTITLE", 14, False),
+        ):
+            with self.subTest(subtitle=subtitle):
+                a = article(
+                    [],
+                    [
+                        line("DEPICTING ELECTRICITY.", 140, 30, bold=True),
+                        line(subtitle, 172, size),
+                        line("Ivan Petrov", 215, 12),
+                    ],
+                )
+                a.profile = "media"
+                title, rows = headings._english_title(a)
+                self.assertEqual(title, "DEPICTING ELECTRICITY." + (" " + subtitle if extra else ""))
+                self.assertEqual(len(rows), 2 if extra else 1)
+
+    def test_demography_rejects_reviewed_title_above_a_reference(self):
+        a = article(
+            [],
+            [
+                line("WHO BENEFITS FROM ECONOMIC GROWTH?", 64, 14, bold=True),
+                line("[Kelley J., A. Haller (2015). Who benefits from growth?", 88, 12),
+            ],
+            [line("DEMOGRAPHIC DIGEST", 64, 14, bold=True), line("ILYA KASHNITSKY", 88, 11)],
+        )
+        a.profile = "demography"
+        title, rows = headings._english_title(a)
+        self.assertEqual(title, "DEMOGRAPHIC DIGEST")
+        self.assertEqual(rows[0].page, 3)
+
+    def test_society_retains_a_plural_acronym_in_a_split_title_line(self):
+        a = article(
+            [],
+            [
+                line("NON-TAX PAYMENTS FOR", 80, 16),
+                line("SMEs:", 80, 16, x=260),
+                line("FROM INFLUENCE TO REGULATION", 99, 16),
+                line("Andrey Anisimov - student", 143, 16),
+            ],
+        )
+        a.profile = "society"
+        title, _ = headings._english_title(a)
+        self.assertEqual(title, "NON-TAX PAYMENTS FOR SMEs: FROM INFLUENCE TO REGULATION")
+
+    def test_society_reports_conflicting_printed_folios_without_replacing_the_range(self):
+        pages = [
+            [
+                line("ЖУРНАЛ «БИЗНЕС. ОБЩЕСТВО. ВЛАСТЬ». Май 2024. №1-2 (51-52)", 30),
+                line(str(number), 754, x=535),
+            ]
+            for number in (41, 42, 43, 99, 45, 46, 47)
+        ]
+        a = article(*pages)
+        meta, audit = {"doc": "test"}, {}
+        self.assertTrue(extract(a, meta, audit))
+        self.assertEqual(meta["pages"]["value"], "41-47")
+        flag = meta["ru_extraction"]["flags"]["imprint_pages"]
+        self.assertIn("PDF 第 4 页印为 99，按页序推算为 44", flag)
+        self.assertEqual(audit["ru_extraction"]["flags"]["imprint_pages"], flag)
+        # Respect a manually curated page range, even when printed numbering jumps.
+        manual = {"doc": "test", "pages": {"value": "41-47"}}
+        self.assertTrue(extract(article(*pages), manual, {}, protected={"pages"}))
+        self.assertNotIn("imprint_pages", manual["ru_extraction"]["flags"])
+
+    def test_society_folio_check_excludes_previous_article_and_unrelated_numbers(self):
+        a = article(
+            [line("70", 754, x=535)],
+            [line("55", 754, x=535)],
+            [line("88", 754), line("22", 490, x=535), line("2024", 754, x=535)],
+            [line("57", 754, x=535)],
+        )
+        a.profile, a.start = "society", 2
+        meta = {}
+        a.set(meta, "pages", "55-57", a.rows(2)[0], "ru_article_folios")
+        imprint.check_folios(a, meta)
+        self.assertNotIn("imprint_pages", a.flags)
+
     def test_hse_combined_issue_in_running_head_and_recommended_citation(self):
         for printed, citation, expected in (
             ("3–4", "", "3-4"),

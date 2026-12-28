@@ -1,4 +1,4 @@
-"""Shared status for published Russian articles, the QC table and the viewer."""
+"""Printed-source status for Russian, Portuguese and French records."""
 
 from __future__ import annotations
 
@@ -10,13 +10,16 @@ CITATIONS = "citations_or_footnotes"
 
 
 def record(meta):
-    detail = meta.get("ru_extraction")
+    if meta.get("ru_extraction") and meta.get("latin_extraction"):
+        return {}
+    detail = meta.get("ru_extraction") or meta.get("latin_extraction")
     if (
         isinstance(detail, dict)
         and detail.get("version") == VERSION
         and meta.get("doc")
         and detail.get("doc") == meta["doc"]
         and detail.get("profile")
+        and (not meta.get("latin_extraction") or detail["profile"] in ("pt", "fr"))
         and re.fullmatch(r"[a-f0-9]{64}", str(detail.get("sha256")))
         and type(detail.get("page_count")) is int
         and detail["page_count"] > 0
@@ -59,6 +62,8 @@ def present(meta, field):
 def status(meta, required):
     """Return per-field statuses and checked notes. Never exempt unresolved evidence."""
     detail = record(meta)
+    latin = bool(meta.get("latin_extraction"))
+    prefix = str(detail.get("profile")) + "_" if latin else "ru_"
     flags = detail.get("flags") if isinstance(detail.get("flags"), dict) else {}
     reasons = detail.get("absent") if isinstance(detail.get("absent"), dict) else {}
     states = {}
@@ -68,7 +73,8 @@ def status(meta, required):
         if isinstance(value, dict):
             value = value.get("value")
         wrong_language = (
-            field in ("keywords", "abstract")
+            not latin
+            and field in ("keywords", "abstract")
             and value
             and not re.search("[А-ЯЁа-яё]", str(value))
             and (field == "abstract" or not str(value).isupper() or value == meta.get("keywords_en"))
@@ -83,7 +89,7 @@ def status(meta, required):
             note = reasons.get(field)
             if (
                 isinstance(note, dict)
-                and str(note.get("rule", "")).startswith("ru_")
+                and str(note.get("rule", "")).startswith(prefix)
                 and isinstance(note.get("reason"), str)
                 and note["reason"].strip()
                 and isinstance(note.get("pages"), list)

@@ -1,4 +1,4 @@
-r"""Recount a published Russian workspace. The denominator starts with every uploaded PDF.
+r"""Recount a printed-source workspace. The denominator starts with every uploaded PDF.
 
 Run from pipeline with `python -m layoutx.ru.check E:\KCI_RU`. Never writes workbench data.
 """
@@ -28,7 +28,7 @@ def inspect_document(root, doc, *, published=None):
         m = _read(location / "metadata.json")
         doc_record = record(m)
         if not doc_record or doc_record["doc"] != doc:
-            raise ValueError("缺少可验证的俄语原刊记录")
+            raise ValueError("缺少可验证的原刊记录")
         q = qc.qc_of(doc, str(out), meta=m)
         states = q["field_status"]
         if "正文" in q["issues"]:
@@ -39,7 +39,7 @@ def inspect_document(root, doc, *, published=None):
         audit = _read(location / "metadata_audit.json")
         if not m.get("publish_id") or m["publish_id"] != audit.get("publish_id"):
             errors.append("元数据与审计版本不一致")
-        source = audit.get("ru_extraction") or {}
+        source = audit.get("latin_extraction" if m.get("latin_extraction") else "ru_extraction") or {}
         if any(source.get(k) != v for k, v in doc_record.items()):
             errors.append("原刊记录与审计不一致")
             states = {k: "review" if v == "not_printed" else v for k, v in states.items()}
@@ -140,7 +140,7 @@ def run(root, *, published=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="按工作台必抽字段复核俄语工作区")
+    parser = argparse.ArgumentParser(description="按工作台必抽字段复核俄语、葡语或法语工作区")
     parser.add_argument("workspace", type=Path)
     args = parser.parse_args()
     report = run(args.workspace)

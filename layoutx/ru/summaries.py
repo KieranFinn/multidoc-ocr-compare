@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import re
-from .source import join, cyr
+from .source import aligned, join, cyr, key
 
 HEAD = re.compile(r"^[*#\s]*(?:[АA]ннотация|Резюме|Реферат)(?=$|[:.\s—])[*—.\s:]*", re.I)
 EN = re.compile(r"^[*#\s]*(?:Abst?ract\d?|Summary)(?=$|[:.\s—])[*—.\s:]*", re.I)
@@ -18,7 +18,7 @@ STOP = re.compile(
 )
 
 
-def assemble(rows):
+def assemble(rows, *, article=None):
     """Keep PDF reading order inside each column, including printed drop caps."""
     if not rows:
         return ""
@@ -41,7 +41,7 @@ def assemble(rows):
             pass
         else:
             parts = [parts[0] + parts[1]] + parts[2:]
-    text = join(parts)
+    text = join(parts, article=article)
     text = re.sub(r"\s+([,.;:!?%])", r"\1", text)
     return re.sub(r"^[:•. \-—]+", "", text).strip()
 
@@ -57,6 +57,13 @@ def _stream(a, page):
         return a.ocr_lines(page)
     if a.profile == "informatics":
         return a.lines(page)
+    if a.profile == "sociology":
+        # The synopsis widens below an author sidebar of variable height. Classify
+        # whole PDF blocks before merging words, so short final lines survive and
+        # a biography on the same baseline cannot be joined to the abstract.
+        rows = a.rows(page)
+        main = {l.block for l in rows if l.end > a.w * 0.46 or l.x > 145}
+        return aligned(l for l in rows if l.block in main)
     return a.rows(page)
 
 
@@ -122,7 +129,9 @@ def _marked(a, head, stop, english=False):
                 and not re.search(r"БИЗНЕС-ИНФОРМАТИКА|BUSINESS INFORMATICS", l.text)
             )
         if profile == "media":
-            if l.y > 700 and l.size <= 10 and head.size >= 11:
+            if l.size <= 10 and head.size >= 11 and (
+                l.y > 700 or l.y > info["h"] * 0.78 and re.match(r"^\d+\s+См\.", l.text)
+            ):
                 return False
             if l.y > 690 and (
                 l.size > 20 or re.search("Коммуникации.{1,3}Медиа|Communications.{1,3}Media|©", l.text, re.I)
@@ -140,8 +149,7 @@ def _marked(a, head, stop, english=False):
             return 11.5 <= l.size <= 12.5 and l.x > 45 and l.bottom - l.y < 24
         if profile == "sociology":
             return (
-                (l.x > 140 or l.y > 400 or l.page > head.page)
-                and l.y >= 57
+                l.y >= 57
                 and 11.8 <= l.size <= 12.5
                 and l.y < 792
                 and "@" not in l.text
@@ -161,6 +169,13 @@ def _marked(a, head, stop, english=False):
             break
         if profile == "media" and (l.size >= 13 or l.text.startswith("[") and l.y < 120):
             break
+        if profile == "media" and proof and proof[-1].text.endswith((".", "?", "!")) and re.match(
+            r"^(?:Оригинал статьи опубликован\b|The original version of the article in English is:|"
+            r"(?:The original article|Full English text of this article) was published (?:at|in)\b)",
+            l.text,
+            re.I,
+        ):
+            break
         if (
             profile == "media"
             and (not stop or sidebar)
@@ -168,7 +183,18 @@ def _marked(a, head, stop, english=False):
             and l.page == proof[-1].page
             and l.y - proof[-1].bottom > 9
         ):
-            break
+            # Some English conference summaries have paragraph breaks but no
+            # keyword list. An agenda heading starts a separate section.
+            if not (
+                english
+                and not stop
+                and not l.bold
+                and l.block == proof[-1].block
+                and l.size == proof[-1].size
+                and abs(l.x - proof[-1].x) < 3
+                and l.y - proof[-1].bottom <= 18
+            ):
+                break
         if profile == "media" and l.size == 10 and l.bold and len(l.text) < 80 and proof:
             break
         if profile == "media" and "@" in l.text or "©" in l.text[:3]:
@@ -258,7 +284,10 @@ def _unmarked(a, stop):
         )
     if profile == "hse":
         rows = _between(
-            a, (a.start, y - 3), stop, lambda l: 9.7 <= l.size <= 10.4 and l.y >= 115 and l.x > 65
+            a,
+            (a.start, y - 3),
+            stop,
+            lambda l: 9.7 <= l.size <= 10.4 and l.y >= (115 if l.page == a.start else 82) and l.x > 65,
         )
         if rows and not rows[-1].text.endswith((".", "!", "?")):
             last = rows[-1]
@@ -319,12 +348,12 @@ def _unmarked(a, stop):
 
 def _continued_ocr(a, line, text):
     """Separate a repeated running title and copyright from a merged OCR block."""
-    headers = [l.text for l in a.ocr_lines(1) if l.text.startswith("[") and l.y < 106]
+    headers = [l.text for l in a.ocr_lines(line.page) if l.text.startswith("[") and l.y < 106]
     footer = re.search(r"©\s*Коммуникации\.\s*Медиа\.\s*Дизайн", text)
     if not headers or not footer:
         return [replace(line, text=text)]
     first = replace(line, text=text[: footer.start()].strip())
-    for l in a.ocr_lines(2) if a.count > 1 else []:
+    for l in a.ocr_lines(line.page + 1) if a.count > line.page else []:
         title = headers[0]
         if (
             len(title) > 30
@@ -336,6 +365,62 @@ def _continued_ocr(a, line, text):
             if continuation:
                 return [first, replace(l, text=continuation)]
     return [first]
+
+
+def _media_translation(a, until):
+    """Handle labelled OCR text merged with a journal footer, before any heuristics."""
+    for p in range(max(a.start, until.page - 1), until.page + 1):
+        rows = a.ocr_lines(p)
+        for n, label in enumerate(rows[:-1]):
+            if not EN.fullmatch(label.text) or label.y < 110:
+                continue
+            body = rows[n + 1]
+            if (p, body.y) >= (until.page, until.y) or not re.search(
+                r"©\s*Коммуникации\.\s*Медиа\.\s*Дизайн", body.text
+            ):
+                continue
+            text = re.sub(
+                r"^©\s*Коммуникации\.\s*Медиа\.\s*Дизайн,\s*Том\s+\d+,\s*(?:№|N°)\s*\d+,\s*20\d\d\s+",
+                "",
+                body.text,
+            )
+            proof = _continued_ocr(a, body, text)
+            if (
+                proof[-1].page == until.page
+                and proof[-1].y < until.y
+                and appropriate(assemble(proof), True)
+                and all(
+                    key(l.text) and "©" not in l.text and key(l.text) in key(" ".join(r.text for r in a.rows(l.page)))
+                    for l in proof
+                )
+            ):
+                return proof
+            # There is a matching marked block, but the continuation could not be
+            # verified. Do not let a subsequent heuristic accept the same text.
+            return []
+    return None
+
+
+def _demography_reply(a):
+    """A short reply can have a translated lead but no keywords in either language."""
+    page = a.evidence.get("title_en", {}).get("page")
+    if not page or "keywords" in a.terms:
+        return []
+    rows = a.lines(page)
+    for n, row in enumerate(rows):
+        if not (9.6 <= row.size <= 10.5 and row.italic and n and 80 < row.y < 200):
+            continue
+        byline = rows[n - 1]
+        if not (10.8 <= byline.size <= 12 and byline.text.isupper() and not cyr(byline.text)):
+            continue
+        band = []
+        for l in rows[n:]:
+            if not (9.6 <= l.size <= 10.5 and l.italic):
+                if re.match(r"^\d+\s+[A-Z]", l.text) and l.size < 9 and appropriate(assemble(band), True):
+                    return band
+                break
+            band.append(l)
+    return []
 
 
 def _english_intro(a, until):
@@ -405,11 +490,19 @@ def find(a, english=False):
     stop = (until.page, until.y - 2) if until else None
     pattern = EN if english else HEAD
     if english:
+        if a.profile == "demography" and not until:
+            return _demography_reply(a)
         if a.profile in ("hse", "demography", "society"):
             return _english_intro(a, until)
         if a.profile == "media":
-            pattern = re.compile(r"^(?:[АA]ннотация|Abstract|Summary)(?=$|[:.\s—])[*—.\s:]*", re.I)
+            labels = r"[АA]ннотация|Abstract|Summary"
+            if until and re.search(r"ОТ РЕДАКЦИИ\s*:", a.full, re.I):
+                labels += r"|FROM THE EDITORIAL(?=\s*:)"
+            pattern = re.compile(rf"^(?:{labels})(?=$|[:.\s—])[*—.\s:]*", re.I)
             if until and _ocr(a, until.page):
+                translated = _media_translation(a, until)
+                if translated is not None:
+                    return translated
                 # OCR can place "Abstract" at the end of a merged biography/text box.
                 for p in range(max(1, until.page - 1), until.page + 1):
                     for l in a.ocr_lines(p):
@@ -475,7 +568,7 @@ def find(a, english=False):
         )
         if intro:
             return _between(
-                a, (intro.page, intro.y), stop, lambda l: 11.8 <= l.size <= 12.5 and (l.x > 145 or l.y > 400)
+                a, (intro.page, intro.y), stop, lambda l: 11.8 <= l.size <= 12.5
             )
     if not english:
         return _unmarked(a, stop)
@@ -519,9 +612,16 @@ def apply(a, meta):
     for english in (False, True):
         field = "abstract_en" if english else "abstract"
         proof = find(a, english)
-        value = assemble(proof)
+        value = assemble(proof, article=a)
         if appropriate(value, english):
             rule = "ru_abstract_en" if english else "ru_abstract"
+            if english and a.profile == "demography" and "keywords_en" not in a.terms:
+                rule = "ru_translated_lead"
+            if english and a.profile == "media" and any(
+                re.fullmatch(r"FROM THE EDITORIAL\s*:", l.text, re.I)
+                and 0 < proof[0].y - l.y <= 40 for l in a.lines(proof[0].page)
+            ):
+                rule = "ru_editorial_lead_en"
             if not english and a.profile in (
                 "school",
                 "hse",

@@ -59,7 +59,8 @@ def catalog_warnings(meta, out_dir):
     if not entry:
         return []
     title, year, digest = entry
-    if digest and digest.lower() != meta["ru_extraction"].get("sha256"):
+    detail = meta.get("ru_extraction") or meta.get("latin_extraction") or {}
+    if digest and digest.lower() != detail.get("sha256"):
         return ["采集清单与原文文件校验值不一致，需核对。"]
 
     def value(key):
@@ -73,4 +74,12 @@ def catalog_warnings(meta, out_dir):
     actual = value("title")
     if title and actual and SequenceMatcher(None, _norm(actual), _norm(title), autojunk=False).ratio() < 0.35:
         warnings.append("原刊题名与采集题名差异较大，按原刊著录。")
+    elif title and detail.get("profile") == "pt" and actual.startswith("Entrevista "):
+        # A stray repeated initial and equals sign can be part of the actual print.
+        # Only describe the discrepancy if the catalog otherwise agrees exactly.
+        token = re.search(r"(?<!\w)([a-z])=([A-ZÀ-Ý][a-zà-ÿ]{3,})\b", actual)
+        if token and token[1] == token[2][0].lower():
+            cleaned = actual[:token.start()] + actual[token.start(2):]
+            if " ".join(cleaned.split()) == " ".join(title.split()):
+                warnings.append(f"PDF 题名印作「{token[0]}」，采集清单记为「{token[2]}」，已保留原字。")
     return warnings

@@ -36,7 +36,7 @@ STOP = re.compile(
 ADDRESS = re.compile(
     r"\b(?:Почтовый адрес|По адресу|Адрес|[ЕE]\s*[-–]?\s*mail|Электронн\w+ (?:адрес|почт\w+)|Контактн\w+ телефон|"
     r"ORCID|Researcher\s?ID|SPIN[ -]|Scopus |Телефон|Эл\. почта|Тел\.|e-mail)\s*[:.№(—-]?"
-    r"|(?:[,;(]\s*)?\b\d{5,}\b|\b(?:ул|просп|д)\.\s|\b[\w.+%-]+@[\w.-]+"
+    r"|(?:[,;(]\s*)?\b\d{5,}\b|\b(?:ул|просп|(?<!им\. )д)\.\s|\b[\w.+%-]+@[\w.-]+"
     r"|(?:\+?7|8)\s*[-(]?\s*\d{3}[- )\d]{7,}|\b(?:моб(?:ильный)?|Контактный|тел\.?)\s*[:.]"
     r"|(?:[.,;]\s*)?\b(?:E[ -]?mai|Е[ -]?ma[iі]|e[ -]ma)[\w.-]*[: ]|"
     r"\b(?:Рабочий адрес|Почтовый адрес|Почта|Электронный адрес|Индекс|Контактная информация)\b",
@@ -70,7 +70,7 @@ POSTCODE = re.compile(
 )
 CREDENTIAL = re.compile(
     r"^(?:[ДдКк]\.\s*[а-яё. ]{1,15}\.?\s*н\.|(?:кандидат|доктор)\s+[^,;]{1,50} наук|"
-    r"магистрант|аспирант|профессор|доцент|студент(?:ка)?(?: \d(?:-го)? курса)?|"
+    r"магистрант|аспирант\b|профессор|доцент|студент(?:ка)?(?: \d(?:-го)? курса)?|"
     r"(?:старший |младший |ведущий )?научный сотрудник)\s*[,;.:—-]?\s*",
     re.IGNORECASE,
 )
@@ -153,22 +153,29 @@ def zone(a):
             and not l.bold
             and any(n.page == 1 and 0 < l.y - n.y < 175 for n in a.byline_rows)
         )
-        for t in sorted({l.page for l in a.byline_rows if l.page != 1}):
-            rows.extend(
-                l
-                for l in a.lines(t)
-                if l.y > 55
-                and not l.text.isdigit()
-                and any(n.page == t and -25 < l.y - n.y < 38 for n in a.byline_rows)
-            )
+        signatures = a.section_credits or a.byline_rows
+        for t in sorted({l.page for l in signatures if l.page != 1 or a.section_credits}):
+            # A new exercise can mention a school or a bank in its opening line.
+            # Its heading ends the preceding list of compilers, even on the same page.
+            bylines = [n for n in signatures if n.page == t]
+            boundary = 0
+            for l in a.lines(t):
+                if re.match(r"^(?:ЗАДАЧ[АИ]|ЭССЕ)(?:\s+\d+|\s*[:.]|$)", l.text, re.I):
+                    boundary = l.y
+                elif l.y > 55 and not l.text.isdigit() and any(
+                    n.y > boundary and -25 < l.y - n.y < 38 for n in bylines
+                ):
+                    rows.append(l)
         return rows
     if code == "sociology":
-        return [
+        sidebar = [
             l
             for n in range(1, min(a.count, 4) + 1)
             for l in a.rows(n)
-            if l.x < 140 and l.end < 190 and 10.5 <= l.size <= 11.8 and l.y > 68
+            if l.x < 140 and l.end < 190 and 10.5 <= l.size <= 12 and l.y > 68
         ]
+        blocks = {(l.page, l.block) for l in sidebar if l.size <= 11.8}
+        return [l for l in sidebar if (l.page, l.block) in blocks]
     if code == "society":
         notes = [l for l in a.first if l.y > max(345, y) and l.size <= 12.3 and l.y < a.h * 0.94 and l.x >= 30]
         # The older design uses 11/12pt for numbered author notes. Begin
@@ -208,7 +215,9 @@ def zone(a):
                 continue
             if DEMOGRAPHY_END.match(l.text):
                 break
-            rows.append(l)
+            # Multiple numbered institutions can occupy the same line of the imprint.
+            parts = re.split(r"(?<=;)\s+(?=\d{1,2}\s+[А-ЯЁ]{2})", l.text)
+            rows.extend(replace(l, text=part) for part in parts)
         return rows
     if code == "media" and len(a.first) < 8:
         rows = []
@@ -218,6 +227,10 @@ def zone(a):
             if re.match(r"Аннотация|Ключевые слова", l.text, re.IGNORECASE):
                 break
             raw = re.split(r"Аннотация|Ключевые слова", l.text, maxsplit=1, flags=re.IGNORECASE)[0]
+            # A review may end its title block with a signed institution but no email.
+            tail = re.search(r"([А-ЯЁ][а-яё-]+\s+(?:[А-ЯЁ]\.\s*){2})\s*([^@.]{5,110})$", raw)
+            if tail and ORG.search(tail[2]) and any(key(tail[1]) in key(n.text) for n in a.byline_rows):
+                rows.append(replace(l, text=tail[0]))
             # OCR often puts a book citation, several names and the abstract in
             # one block. Preserve its coordinates but only retain signed entries.
             for m in re.finditer(
@@ -246,11 +259,16 @@ def zone(a):
                         return [v for v in rows[k + 1 : k + 8] if v.y < l.y + 70 and v.size < 11]
     if code == "media" and any(5.5 < l.size < 8 and l.x < 185 for l in a.first):
         return [l for l in a.first if l.size < 8 and l.y > 80 and l.y < a.h * 0.9 and l.x < 220]
-    if code == "foresight" and any(l.size == 8 and l.y > 280 and ORG.search(l.text) for l in a.first):
-        rows = [l for l in a.rows(1) if l.size == 8 and 280 < l.y < a.h * 0.9]
-        if any("@" in l.text for l in rows):
-            return sorted(rows, key=lambda l: (l.x > a.w * 0.46, l.y))
     if code == "foresight":
+        # The Roman-numbered roster is set in two columns in both 8 and 9 pt.
+        # Read original lines before alignment can concatenate the two columns.
+        for size in (8, 9):
+            rows = [l for l in a.rows(1) if l.size == size and 280 < l.y < a.h * 0.9]
+            if any("@" in l.text for l in rows) and (
+                (size == 8 and any(ORG.search(l.text) for l in rows))
+                or sum(bool(re.match(r"^[IVX]+\s+", l.text)) for l in rows) >= 2
+            ):
+                return sorted(rows, key=lambda l: (l.x > a.w * 0.46, l.y))
         # The older design sets 9pt author notes next to the 12pt lead.
         right = [l for l in a.first if 8.5 <= l.size <= 9.5 and l.x > a.w * 0.46 and l.y > 350]
         if any(NAME.match(l.text) for l in right) and any("@" in l.text for l in right):
@@ -290,7 +308,7 @@ def zone(a):
 
 def _biography_prefix(a, text):
     m = BIO_NAME.match(text)
-    if m and not ORG.search(m[0]):
+    if m and not ORG.search(re.sub(r"\([^()]*@[^()]*\)", "", m[0])):
         terms = set(re.findall(r"[а-яё]{3,}", m[0].casefold()))
         if any(terms.intersection(re.findall(r"[а-яё]{3,}", l.text.casefold())) for l in a.byline_rows):
             return m
@@ -299,8 +317,10 @@ def _biography_prefix(a, text):
 def groups(a):
     rows = zone(a)
     part = []
-    bylines = set(a.byline_rows)
+    bylines = set(a.section_credits or a.byline_rows)
     for l in rows:
+        if a.profile == "informatics" and re.match(r"^[a-g][А-ЯЁ][а-яё]", l.text) and ORG.search(l.text):
+            l = replace(l, text=l.text[0] + " " + l.text[1:])
         text = l.text
         if STOP.match(text):
             if part:
@@ -325,7 +345,10 @@ def groups(a):
             or l.y - part[-1].bottom > 5
             or l.y < part[-1].y - 2
             or re.match(r"^(?:\d{1,3}[.)]?\s*[А-ЯЁA-Z]|[a-fа-гс]\s+[А-ЯЁA-Z]|[IVX]+\s+[А-ЯЁA-Z])", text)
-            or NAME.match(text)
+            or (
+                NAME.match(text)
+                and not (a.profile == "sociology" and re.fullmatch(r"[А-ЯЁ-]{3,}", part[-1].text))
+            )
             or school_note
             and re.match(r"^[А-ЯЁ]\.", text)
             or (
@@ -344,10 +367,29 @@ def groups(a):
         yield part
 
 
+def _institution(a, text):
+    if a.profile == "media" and re.search(r"\bКорреспондент РБК\b", text, re.IGNORECASE):
+        return True
+    if a.profile == "foresight" and re.fullmatch(
+        r"(?:Старший преподаватель,\s*)?[Зз]аведующ(?:ий|ая) (?:кафедрой|лабораторией)", text
+    ):
+        return False
+    if ORG.search(text):
+        return True
+    return a.profile == "foresight" and re.search(
+        r"\b(?:Instituto|Pharmaceuticals|Foundation|Company|Lab|Региональный парламент|"
+        r"Исследовательский совет|торгово-промышленная палата)\b",
+        text,
+    )
+
+
 def extract(a):
     notes = []
     for rows in groups(a):
         raw = join(l.text for l in rows)
+        if a.profile == "foresight" and "@" in raw and not re.match(r"^[IVX]+\s", raw):
+            # Keep raised post markers in the evidence, outside the name of the department.
+            raw = join(l.baseline_text or l.text for l in rows)
         if a.profile == "hse" and a.byline_rows and a.byline_rows[0].page == 1 and not NAME.match(raw):
             # These notes have the form 'Surname Given Patronymic – ...'.
             # Project credits precede them in the very same font and column.
@@ -364,7 +406,7 @@ def extract(a):
                 "[—―–]|профессор|аспирант|студент|заведующ|сотрудник|специалист|Адрес:", raw, re.IGNORECASE
             ):
                 continue
-            raw = re.sub(r"^[^—―–]{1,105}[—―–]\s*", "", raw)
+            raw = re.sub(r"^[^—―–\uf8e7]{1,105}[—―–\uf8e7]\s*", "", raw)
         if a.profile == "media":
             raw = re.sub(r"^Я (?:поч[её]тный )?профессор ([^.!?]+)\..*$", r"\1", raw, flags=re.IGNORECASE)
             if re.search(r"\b(?:Т\. \d|М\.:|СПб\.:|ISBN)\s*", raw):
@@ -378,7 +420,11 @@ def extract(a):
                 r"^Материал подготовлен .+?преподавателем\s+(.+?)\s+(?:[А-ЯЁ]\.)+[А-ЯЁ][а-яё-]+$", r"\1", raw
             )
             raw = re.sub(r"^[^—–]*оргкомитета олимпиады [—–] ", "", raw, flags=re.IGNORECASE)
-        if not ORG.search(raw):
+        # A labelled company can have only a trade name, country and street address.
+        trade_name = a.profile == "foresight" and re.match(
+            r"^[a-gасе]\s+[\dA-Z][A-Za-z\d &.-]{3,60},\s+[А-ЯЁ][а-яё]+,\s+[^@]+\d", raw
+        )
+        if not (trade_name or _institution(a, raw)):
             continue
         if re.search(
             r"(?i)при (?:финансовой )?поддержке|грант[ау]? |авторы благодарят|выража\w* благодарност|сайте |ссылк[аи]|цитиров|©|^Источник|^URL:|^\d*\s*(?:Исследование[, ]|Данный материал подготовлен|Статья подготовлена)",
@@ -386,11 +432,16 @@ def extract(a):
         ):
             continue
         note = trim(raw)
+        if a.profile == "society" and len(note) > 320:
+            note = re.sub(r", (?=(?:заместитель председателя|Председатель Совета директоров)\b)", "; ", note)
+            note = note.removesuffix(" (")
+        if a.profile == "foresight":
+            note = re.split(r",?\s+\d+-\d+\s+(?=[A-Z])|,\s+Pza\.\s+", note)[0]
         pieces = NEW_POSITION.split(note) if len(note) > 150 else [note]
         if len(pieces) > 1 and not all(ORG.search(p) for p in pieces) and len(note) <= 245:
             pieces = [note]
         for s in pieces:
-            if len(s) > 320 or len(key(s)) < 3 or not ORG.search(s):
+            if len(s) > 320 or len(key(s)) < 3 or not (trade_name or _institution(a, s)):
                 continue
             if s.endswith("-") or re.search("^[^ ]+@|https|www\\.|@|Ключевые слова", s, re.IGNORECASE):
                 continue
@@ -411,6 +462,8 @@ def _absence_reason(a):
     if a.profile == "school":
         if re.fullmatch(r"историк(?:, [^ ]+@[^ ]+)?", notes, re.IGNORECASE):
             return "作者简介只注明职业为历史学家，未列任职机构。"
+        if any(l.page != a.count for l in a.section_credits) and not ORG.search(notes):
+            return "分节的试题编写或材料整理人员名单只列姓名，未列单位。"
         if (
             all(l.page == a.count for l in a.byline_rows)
             and not ORG.search(notes)
@@ -452,7 +505,7 @@ def _absence_reason(a):
 def _match_authors(a, authors, rows):
     """Link the printed post using a superscript, a full name, or proximity."""
     first = rows[0]
-    marker = re.match(r"^(\d+|[а-дсa-g]|[IXV]+)(?![а-яёА-ЯЁa-z])", first.text)
+    marker = re.match(r"^(\d+|[а-дсa-g](?!\.)|[IXV]+)(?![а-яёА-ЯЁa-z])", first.text)
     if marker:
         # Latin 'a/c' and Cyrillic 'а/с' look alike in the printed superscripts.
         table = str.maketrans("ас", "ac")
@@ -460,8 +513,18 @@ def _match_authors(a, authors, rows):
         matches = [u for u in authors if any(v.translate(table) == code for v in u.get("markers", []))]
         if matches:
             return matches
-    if a.profile in ("society", "demography", "hse", "world", "sociology", "school", "corporate", "media"):
+    if a.profile in ("society", "demography", "hse", "world", "sociology", "school", "corporate", "media") or (
+        a.profile == "foresight" and NAME.match(first.text)
+    ):
         lead = join(l.text for l in rows)[:100]
+        if a.profile == "school":
+            lead = re.sub(r"^[^—–]*оргкомитета олимпиады [—–] ", "", lead, flags=re.IGNORECASE)
+            if (
+                lead.startswith("Материал подготовили редакторы издательских проектов ")
+                and len(authors) == len(a.byline_rows)
+                and all(l.page == first.page and 0 < l.y - first.y < 90 for l in a.byline_rows)
+            ):
+                return authors
         lead = re.sub(r"\([^)]*@[^)]*\)", "", lead)
         lead = re.sub(r"^(?:Автор|Научный руководитель):\s*", "", lead)
         lead = re.split(r"[—–―]| - |[,;(]", lead)[0]
@@ -489,6 +552,179 @@ def _match_authors(a, authors, rows):
             if len(matches) == 1:
                 return matches
     return []
+
+
+def _link_posts(a, author, matches, rule):
+    # The workbench shows one affiliation. Keep every printed link in source order.
+    author["affiliation"] = matches[0][0]
+    author["evidence"]["affiliations"] = [
+        dict(a.location(lines), value=s, rule=rule) for s, lines in matches
+    ]
+
+
+def _foresight_columns(a, authors, notes, rows):
+    """Read the Roman-numbered author key and the separate institution rows."""
+    roman = re.compile(r"^([IVX]+)\s+")
+    labels = [(m[1], l) for l in rows if (m := roman.match(l.text))]
+    anchors = dict(labels)
+    if (
+        len(anchors) != len(labels)
+        or len(anchors) != len(authors)
+        or any(len(u["markers"]) != 1 or u["markers"][0] not in anchors for u in authors)
+        or len({u["markers"][0] for u in authors}) != len(authors)
+        or sum("@" in l.text for l in rows) < len(authors)
+    ):
+        return
+    posts = [
+        (s, lines)
+        for s, lines in notes
+        if not roman.match(lines[0].text) and not lines[0].text.startswith("*")
+    ]
+    if not posts or len(posts) > 2:
+        return
+    split = a.w * 0.46
+    for author in authors:
+        if author.get("affiliation"):
+            continue
+        label = anchors[author["markers"][0]]
+        if len(posts) == 1:
+            if len(notes) > 1 and (label.x < split) != (posts[0][1][0].x < split):
+                continue
+            choices = posts
+        elif posts[0][1][0].x < split <= posts[1][1][0].x:
+            # One institution below each column of numbered positions.
+            choices = [p for p in posts if (p[1][0].x < split) == (label.x < split) and p[1][0].y > label.y]
+        else:
+            # Two stacked institutions at right. A new row must align with a numbered position.
+            second = posts[1][1][0]
+            if second.x < split or not any(abs(l.y - second.y) < 3 for l in anchors.values()):
+                continue
+            choices = [posts[0]] if label.y < posts[0][1][-1].bottom else []
+            if abs(label.y - second.y) < 3:
+                choices = [posts[1]]
+        if len(choices) == 1:
+            _link_posts(a, author, choices, "ru_roster_column")
+
+
+def _foresight_links(a, authors, notes):
+    """A block lists one or more name/contact pairs, then their institutions."""
+    names = a.byline_rows
+    rows = zone(a)
+    if len(set(names)) == 1 and len(authors) > 1:
+        if all(u["markers"] for u in authors):
+            return _foresight_columns(a, authors, notes, rows)
+        # In older issues the right column repeats full names before the posts.
+        names = [l for l in rows if NAME.match(l.text)]
+        if [key(NAME.match(l.text)[1]) for l in names] != [key(u["name"]) for u in authors]:
+            return
+    elif any(abs(l.x + l.end - a.w) > a.w * 0.1 for l in names):
+        return
+    if (
+        len(names) != len(authors)
+        or not names
+        or len({l.y for l in names}) != len(names)
+        or any(l.page != 1 or l.block < 0 for l in names)
+        or any(u["markers"] for u in authors)
+    ):
+        return
+    table = str.maketrans("асе", "ace")
+    pending = []
+    for pos, (person, name) in enumerate(zip(authors, names)):
+        end = names[pos + 1].y if pos + 1 < len(names) else a.h
+        block = [l for l in rows if name.y < l.y < end]
+        contact = next((l for l in reversed(block) if "@" in l.text), None)
+        if not contact or contact.y - name.y > 60:
+            pending.clear()
+            continue
+        # Match actual raised glyphs, never a suffix guessed from flattened text.
+        cut = block.index(contact) + 1
+        marks = [
+            code.translate(table)
+            for line in block[:cut]
+            for code in re.split(r"[,;]\s*", line.superscripts)
+            if code
+        ]
+        pending.append((person, marks))
+        tail = block[cut:]
+        if not tail and end - contact.bottom <= 40:
+            continue
+        group, pending = pending, []
+        institutions = [(s, lines) for s, lines in notes if lines[0] in tail]
+        if not institutions or institutions[0][1][0] != tail[0]:
+            continue
+        indexed = {}
+        for s, lines in institutions:
+            label = re.match(r"^([a-gасе]|\d+)\s+", lines[0].text)
+            code = label[1].translate(table) if label else ""
+            indexed[code] = s, lines
+        if len(indexed) != len(institutions):
+            continue
+        if "" in indexed and (len(indexed) > 1 or any(m for _, m in group) or tail[0].y - contact.bottom > 30):
+            continue
+        for author, codes in group:
+            if (author.get("affiliation") and not codes) or not all(c in indexed for c in codes or [""]):
+                continue
+            matches = [indexed[c] for c in dict.fromkeys(codes or [""])]
+            author["markers"] = list(dict.fromkeys(codes))
+            _link_posts(a, author, matches, "ru_post_superscript" if codes else "ru_group_institution")
+
+
+def _corroborating_lines(a, name, institution):
+    """Require a second, named author note before resolving a mismatched number."""
+    if a.profile == "informatics":
+        initials = re.fullmatch(r"([А-ЯЁ])\.\s*([А-ЯЁ])\.\s*([А-ЯЁ][а-яё-]+)", name)
+        if not initials:
+            return
+        first, middle, last = initials.groups()
+        signature = re.compile(rf"{re.escape(last)} {first}[а-яё-]+ {middle}[а-яё-]+")
+        unit = key(institution)
+    elif a.profile == "corporate" and "НИУ ВШЭ" in institution:
+        # Only accept an unambiguous Latin spelling in the parallel author panel.
+        initials = re.fullmatch(r"([А-Я])\.\s*[А-Я]\.\s*([А-Я][а-я-]+)", name)
+        if not initials:
+            return
+        roman = str.maketrans("абвгдезиклмнопрстуф", "abvgdeziklmnoprstuf")
+        first, last = (s.lower().translate(roman).capitalize() for s in initials.groups())
+        signature = re.compile(rf"{first}[a-z-]+ {re.escape(last)},?")
+        unit = "nruhse"
+    else:
+        return
+    for p in range(max(2, a.count - 4), a.count + 1):
+        rows = a.rows(p)
+        for i, row in enumerate(rows):
+            if not signature.fullmatch(row.text):
+                continue
+            block = [l for l in rows[i : i + 5] if l.block == row.block]
+            if unit in key(join(l.text for l in block[1:])):
+                return block
+
+
+def _review_links(a, authors, notes):
+    """An institution printed for one person cannot stand in for all coauthors."""
+    if not a.byline_rows or len(authors) < 2:
+        return
+    missing = [u for u in authors if not u.get("affiliation")]
+    if len(missing) == 1 and len(missing[0]["markers"]) == 1 and a.profile in ("corporate", "informatics"):
+        u = missing[0]
+        used = {v["affiliation"] for v in authors if v.get("affiliation")}
+        unused = [(s, lines) for s, lines in notes if s not in used]
+        if len(unused) == 1:
+            s, lines = unused[0]
+            label = re.match(r"^(\d+|[a-g])\.?\s", lines[0].text)
+            mark = u["markers"][0]
+            if label and label[1] != mark:
+                proof = _corroborating_lines(a, u["name"], s)
+                if proof:
+                    _link_posts(a, u, unused, "ru_cross_checked_post")
+                    u["evidence"]["post_confirmation"] = a.location(proof)
+                    a.flags["author_affiliation"] = (
+                        f"{u['name']} 的署名上标 {mark} 与机构编号 {label[1]} 不一致，"
+                        f"已依据 PDF 第 {proof[0].page} 页的署名说明关联机构，保留待复核。"
+                    )
+                    return
+    if missing:
+        names = "、".join(u["name"] for u in missing)
+        a.flags["author_affiliation"] = f"原文未见可明确对应的所属机构，以下作者的机构已留空待核对。{names}"
 
 
 def apply(a, meta):
@@ -519,11 +755,17 @@ def apply(a, meta):
             len(values) == 1
             and a.profile in ("informatics", "foresight")
             and not any(u.get("markers") for u in authors)
+            and not (a.profile == "foresight" and re.match(r"^(?:\d+|[a-gасе])\s", proof[0].text))
             and a.byline_rows
             and all(l.y < proof[0].y and l.page == proof[0].page for l in a.byline_rows)
         ):
             for u in authors:
                 u["affiliation"] = values[0]
+        if a.profile == "foresight" and (
+            a.pages[0].get("superscripts") or any(not u.get("affiliation") for u in authors)
+        ):
+            _foresight_links(a, authors, notes)
+        _review_links(a, authors, notes)
     else:
         reason = _absence_reason(a)
         if reason:
@@ -533,5 +775,5 @@ def apply(a, meta):
                 "affiliations",
                 reason,
                 "ru_no_author_institution",
-                pages=sorted({1, a.count, *(l.page for l in a.byline_rows)}),
+                pages=sorted({1, a.count, *(l.page for l in a.section_credits or a.byline_rows)}),
             )

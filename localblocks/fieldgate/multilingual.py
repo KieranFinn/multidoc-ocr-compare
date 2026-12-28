@@ -147,11 +147,11 @@ def prepare(meta, audit, article, pdf_path):
     """Resolve each candidate against its exact source page once. Retain local skip reasons."""
     from layoutx.extended import CURATED_SOURCES
 
-    ru = audit.get("ru_extraction") or {}
+    article_record = audit.get("ru_extraction") or audit.get("latin_extraction") or {}
     protected = set(audit.get("carried_curation") or {})
     protected.update((audit.get("source_review") or {}).get("fields") or {})
-    protected.update(ru.get("protected") or ())
-    protected.update(ru.get("absent") or {})
+    protected.update(article_record.get("protected") or ())
+    protected.update(article_record.get("absent") or {})
     decisions, tasks, pages = {}, {}, {}
     for field in FIELDS:
         name = field.upper()
@@ -172,7 +172,7 @@ def prepare(meta, audit, article, pdf_path):
             path = Path(article) / "unified" / f"page_{number - 1}.json"
             pages[number] = json.loads(path.read_text(encoding="utf-8-sig"))
         evidence = item.get("evidence")
-        printed = (source.startswith(("ru_", "printed_")) or field in (ru.get("evidence") or {})
+        printed = (source.startswith(("ru_", "pt_", "fr_", "printed_")) or field in (article_record.get("evidence") or {})
                    or isinstance(evidence, dict) and evidence.get("source") == "pdf")
         task, decisions[name] = _task(field, item, pages[number], pdf_path, printed)
         if task is not None:

@@ -2,22 +2,37 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import json
+from copy import deepcopy
+from pathlib import Path
 
+from .list_evidence import synchronize_supplements
 from .source import Article, read_pdf
 from .status import VERSION
 
 
 def extract(article, meta, audit, *, protected=()):
     """Apply one recognized publication profile. Unknown publications are untouched."""
-    from . import affiliations, bibliography, headings, imprint, people, summaries, terms
+    from . import (
+        affiliations,
+        bibliography,
+        byline_recheck,
+        headings,
+        imprint,
+        people,
+        reconcile,
+        summaries,
+        terms,
+    )
 
-    protected_fields = {k: meta[k] for k in protected if k in meta}
+    protected_fields = {k: deepcopy(meta[k]) for k in protected if k in meta}
     if not imprint.apply(article, meta):
         return False
     for parser in (headings, people, affiliations, terms, summaries, bibliography):
         parser.apply(article, meta)
+    if not ({"authors", "affiliations"} & protected_fields.keys()):
+        byline_recheck.apply(article, meta)
+    revised = reconcile.apply(article, meta, "ru", protected=protected_fields)
 
     for field, value in protected_fields.items():
         meta[field] = value
@@ -26,6 +41,8 @@ def extract(article, meta, audit, *, protected=()):
         article.evidence.pop(field, None)
         article.flags.pop(field, None)
 
+    imprint.check_folios(article, meta)
+    synchronize_supplements(meta, audit, article.changes, revised)
     detail = {
         "version": VERSION,
         "doc": meta["doc"],

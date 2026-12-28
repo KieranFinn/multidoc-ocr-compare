@@ -360,8 +360,10 @@ def _apply_source_review(meta, source_dir, work_dir):
         meta.update(abstain=False, abstain_reason=None)
     audit = load_audit(work_dir)
     audit["source_review"] = review
-    if meta.get("ru_extraction"):
-        for detail in (meta["ru_extraction"], audit.get("ru_extraction") or {}):
+    for name in ("ru_extraction", "latin_extraction"):
+        if not meta.get(name):
+            continue
+        for detail in (meta[name], audit.get(name) or {}):
             for key in fields:
                 for section in ("absent", "flags", "evidence", "changes"):
                     (detail.get(section) or {}).pop(key, None)
@@ -442,11 +444,14 @@ def complete_metadata(doc, out_root, layout_meta, source_root, *, workbench=Fals
         if workbench:
             # Keep manual, hash-verified source reviews as the final authority.
             if __package__:
-                from . import ru
+                from . import latin, ru
             else:
+                import latin
                 import ru
-            if ru.enrich(merged, audit, source_dir, source_pdf, protected=carried) or "ru_source_error" in audit:
-                save_audit(work_dir, audit)
+            for parser, error in ((ru, "ru_source_error"), (latin, "latin_source_error")):
+                if parser.enrich(merged, audit, source_dir, source_pdf, protected=carried) or error in audit:
+                    save_audit(work_dir, audit)
+                    break
             _apply_source_review(merged, source_dir, work_dir)
             if field_reviewer is not None:
                 audit = load_audit(work_dir)

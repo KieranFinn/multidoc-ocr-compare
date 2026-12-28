@@ -48,6 +48,7 @@ def read_pdf(path):
         for page in pdf:
             info = page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)
             rows = []
+            superscripts = {}
             for b, block in enumerate(info["blocks"]):
                 for line in block.get("lines", ()):
                     spans = line["spans"]
@@ -57,7 +58,21 @@ def read_pdf(path):
                     main = max(spans, key=lambda s: len(s["text"].strip()))
                     box = [round(x, 1) for x in line["bbox"]]
                     rows.append([*box, round(main["size"], 1), main["flags"], b, text])
+                    if len(spans) > 1:
+                        # Later pages can contain numbered marginal notes. Keep their
+                        # markers separate so they never become byline superscripts.
+                        raised = [s for s in spans if s["flags"] & fitz.TEXT_FONT_SUPERSCRIPT]
+                        if pages and not any(re.fullmatch(r"[1-9]\d{0,2}", s["text"].strip()) for s in raised):
+                            continue
+                        if raised:
+                            marks = ", ".join(clean(s["text"]) for s in raised if s["text"].strip())
+                            plain = clean(
+                                "".join(s["text"] for s in spans if not s["flags"] & fitz.TEXT_FONT_SUPERSCRIPT)
+                            )
+                            superscripts[str(len(rows) - 1)] = (marks, plain)
             pages.append({"w": round(info["width"], 1), "h": round(info["height"], 1), "lines": rows})
+            if superscripts:
+                pages[-1]["superscripts" if len(pages) == 1 else "note_markers"] = superscripts
     return {"sha256": digest, "pages": pages}
 
 
@@ -65,13 +80,45 @@ def cyr(text):
     return bool(re.search("[а-яёА-ЯЁ]", text or ""))
 
 
-def join(parts):
-    """Unwrap discretionary hyphens while keeping lexical hyphens before capitals."""
+def _wrap(left, right, article):
+    """Resolve a printed word break, using intact spellings in this PDF only."""
+    before = re.search(r"(\w+)-$", left)
+    after = re.match(r"\w+", right)
+    if not before or not after:
+        return None
+    a, b = before[1], after[0]
+    head, tail = a.casefold(), b.casefold()
+    if tail in {"и", "или", "and", "or"} and not right.startswith(b + "-"):
+        # A suspended prefix shares the following noun: "кино- и медиаискусства".
+        return "- "
+    if re.fullmatch(r"[IVX]+", a) and not re.fullmatch(r"[IVX]+", b):
+        return "- "
+    forms = article.word_forms
+    solid, compound = head + tail in forms, head + "-" + tail in forms
+    if compound and not solid:
+        return "-"
+    if solid and not compound:
+        return ""
+    if head == "практико" and tail.startswith("ориентир"):
+        return "-"
+    if a.isdigit() or a.isupper() or b.isupper() or a.istitle() and b.istitle():
+        return "-"
+    return None
+
+
+def join(parts, *, article=None):
+    """Unwrap discretionary hyphens. Use article evidence for front matter."""
     text = ""
     for s in parts:
         if not s:
             continue
         s = s.replace("\x8a", "-")
+        if article is not None:
+            # Some text layers insert the gap inside a mixed-script line.
+            s = re.sub(r"\b(?![IVX]+-)([A-Z]{2,})- (?=[А-ЯЁ]{4,}\b)", r"\1-", s)
+            if text.endswith("-") and (sep := _wrap(text, s, article)) is not None:
+                text = text[:-1] + sep + s
+                continue
         if re.search(
             r"(?i)\b(?:социально|научно|информационно|финансово|государственно|"
             r"политико|экономико|бизнес|онлайн|интернет|веб|медиа|организационно|"
@@ -97,6 +144,8 @@ class Line:
     flags: int
     block: int
     text: str
+    superscripts: str = ""
+    baseline_text: str = ""
 
     @property
     def bold(self):
@@ -135,6 +184,10 @@ def aligned(rows, *, wide=False):
                     main.flags,
                     main.block,
                     line.text + " " + row.text,
+                    ", ".join(filter(None, (line.superscripts, row.superscripts))),
+                    (line.baseline_text or line.text) + " " + (row.baseline_text or row.text)
+                    if line.superscripts or row.superscripts
+                    else "",
                 )
                 result[-1] = line
             else:
@@ -160,11 +213,16 @@ class Article:
         self.flags = {}
         self.evidence = {}
         self.byline_rows = []
+        self.section_credits = []
         self.title_rows = []
         self.terms = {}
 
     def rows(self, page):
-        return [Line(page, *r) for r in self.pages[page - 1]["lines"]]
+        source = self.pages[page - 1]
+        extras = source.get("superscripts")
+        if not extras:
+            return [Line(page, *r) for r in source["lines"]]
+        return [Line(page, *r, *extras.get(str(i), ())) for i, r in enumerate(source["lines"])]
 
     def lines(self, page):
         if page not in self._lines:
@@ -204,6 +262,14 @@ class Article:
     @cached_property
     def full(self):
         return "\n".join(" ".join(l[-1] for l in page["lines"]) for page in self.pages)
+
+    @cached_property
+    def word_forms(self):
+        # Spaces at row boundaries keep a line-end hyphen from being its own proof.
+        text = self.full.casefold()
+        words = set(re.findall(r"\w+", text))
+        words.update(re.findall(r"(?=\b(\w+-\w+)\b)", text))
+        return words
 
     @cached_property
     def text_views(self):
@@ -260,9 +326,14 @@ class Article:
         if value != old:
             self.changes[field] = rule
         rows = [lines] if isinstance(lines, Line) else lines
+        # The first row anchors the field. Corroboration may come from a
+        # later folio and then the cover, so input order is not a page range.
+        pages = sorted({r.page for r in rows})
         self.evidence[field] = dict(
-            loc, rule=rule, quote=" ".join(l.text for l in rows)[:350], page_end=rows[-1].page
+            loc, rule=rule, quote=" ".join(l.text for l in rows)[:350], page_end=pages[-1]
         )
+        if pages[0] != loc["page"] or pages[-1] != rows[-1].page:
+            self.evidence[field]["source_pages"] = pages
         if isinstance(value, list):
             meta[field] = value
         else:
