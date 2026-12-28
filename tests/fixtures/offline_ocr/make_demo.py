@@ -175,12 +175,14 @@ def write(rel, data, as_json=False):
     fp = os.path.join(DEMO, rel)
     os.makedirs(os.path.dirname(fp), exist_ok=True)
     if isinstance(data, (bytes, bytearray)):
-        io.open(fp, "wb").write(data)
+        with io.open(fp, "wb") as handle:
+            handle.write(data)
     elif as_json:
-        io.open(fp, "w", encoding="utf-8", newline="\n").write(
-            json.dumps(data, ensure_ascii=False, indent=1) + "\n")
+        with io.open(fp, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(data, ensure_ascii=False, indent=1) + "\n")
     else:
-        io.open(fp, "w", encoding="utf-8", newline="\n").write(data)
+        with io.open(fp, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(data)
     return fp
 
 
