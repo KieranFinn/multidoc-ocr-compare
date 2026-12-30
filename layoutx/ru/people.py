@@ -302,6 +302,68 @@ def read_authors(a):
     return found
 
 
+_CREDIT_WORD = r"[А-ЯЁ][а-яё]{1,}(?:[-‑][А-ЯЁ][а-яё]+)*"
+_TEXT_PERSON = re.compile(rf"{_CREDIT_WORD}(?:\s+{_CREDIT_WORD}){{1,2}}")
+_TEXT_NOT_PERSON = re.compile(
+    r"(?i)\b(?:редакци\w*|служба|фото\w*|автор\w*|отдел|материалы|центр|"
+    r"агентство|университет|институт|конференци\w*|издательство|журнал)\b"
+)
+
+
+def _closing_text_credit(a):
+    """A separately typeset Текст credit in an otherwise unsigned conference report."""
+    if (a.profile != "foresight" or a.count < 2 or getattr(a, "incomplete_source", False)
+            or not re.search(r"конференци|симпозиум", join(r.text for r in a.title_rows), re.I)):
+        return []
+    p = a.count
+    rows = sorted(a.rows(p), key=lambda l: (l.y, l.x))
+    labels = [i for i, l in enumerate(rows) if re.match(r"^Текст:\s+", l.text)]
+    if len(labels) != 1:
+        return []
+    start = labels[0]
+    label = rows[start]
+    width = a.pages[p - 1]["w"]
+    if label.block < 0 or not label.italic or not 8 <= label.size <= 12:
+        return []
+    found = []
+    lines = []
+    for row in rows[start : start + 4]:
+        if (not row.italic or abs(label.size - row.size) > .2
+                or abs(row.x + row.end - width) > .17 * width
+                or lines and not 5 < row.y - lines[-1].y < label.size * 1.7):
+            return []
+        text = row.text[6:].strip() if not lines else row.text.strip()
+        lines.append(row)
+        for name in text.removesuffix(",").split(","):
+            name = name.strip()
+            if not _TEXT_PERSON.fullmatch(name) or _TEXT_NOT_PERSON.search(name):
+                return []
+            found.append((row, name, []))
+        if not text.endswith(","):
+            break
+    if not found or lines[-1].text.endswith(",") or len(found) != len({key(n) for _, n, _ in found}):
+        return []
+    end = start + len(lines)
+    if end >= len(rows):
+        return []
+    # Do not consume the photographer or a press office as a writer's institution.
+    photo = rows[end]
+    if (not re.match(r"^Фото:\s+\S", photo.text) or not photo.italic
+            or not 5 < photo.y - lines[-1].y < 45):
+        return []
+    blocks = a.ocr(p).get("unified") or []
+    printed = key(join(l.text for l in lines))
+    witnesses = [b.get("uid") for b in blocks if printed in key(b.get("main_text")) and b.get("uid")]
+    if len(witnesses) != 1 or not any(key(photo.text) in key(b.get("main_text")) for b in blocks):
+        return []
+    a.evidence["text_credit"] = dict(
+        page=p, rule="ru_printed_text_credit", role="Текст", ocr_uid=witnesses[0],
+        lines=[dict(a.location(l), quote=l.text) for l in lines],
+        excluded=dict(a.location(photo), quote=photo.text, reason="photo_credit"),
+    )
+    return found
+
+
 def unsigned_reason(a):
     """Positive genre checks after looking for signatures and end credits.
 
@@ -316,6 +378,8 @@ def unsigned_reason(a):
         re.IGNORECASE,
     )
     if any(credit.match(l[-1]) for page in a.pages for l in page["lines"]):
+        return
+    if a.profile == "foresight" and any(re.match(r"^Текст:\s+", l.text) for l in a.rows(a.count)):
         return
     if a.profile == "school":
         if any(_SCHOOL_CREDIT.match(l[-1]) for page in a.pages for l in page["lines"]):
@@ -358,7 +422,10 @@ def apply(a, meta):
     authors = []
     rows = []
     seen = set()
-    for line, name, marks in read_authors(a):
+    parsed = read_authors(a)
+    credit = [] if parsed else _closing_text_credit(a)
+    parser = "ru_printed_text_credit" if credit else "ru_byline"
+    for line, name, marks in parsed or credit:
         n = key(name)
         if n in seen:
             continue
@@ -375,6 +442,8 @@ def apply(a, meta):
             ]
         marks = [code for mark in marks for code in re.split(r"[,;]\s*", mark)]
         role = "главный редактор" if name == "VR" and "ГЛАВНОГО РЕДАКТОРА" in line.text else None
+        if credit:
+            role = "Текст"
         if a.profile == "media" and any(t.text.startswith("[Интервью") for t in a.first[:2]):
             if any(
                 t.text.startswith(("Интервьюер:", "Интервью брала", "Беседовала")) and 0 <= line.y - t.y < 28
@@ -397,12 +466,12 @@ def apply(a, meta):
                 affiliation=None,
                 roman=name if not cyr(name) else None,
                 confidence=0.95,
-                evidence={"parser": "ru_byline", "line": line.text[:200]},
+                evidence={"parser": parser, "line": line.text[:200]},
             )
         )
     a.byline_rows = rows
     if authors:
-        a.set(meta, "authors", authors, rows, "ru_byline")
+        a.set(meta, "authors", authors, list(dict.fromkeys(rows)) if credit else rows, parser)
         meta.update(abstain=False, abstain_reason=None)
     else:
         reason = unsigned_reason(a)

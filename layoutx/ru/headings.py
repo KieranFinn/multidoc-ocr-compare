@@ -1,6 +1,7 @@
 """Select a printed Russian title band by typography and surrounding roles."""
 
 import re
+from dataclasses import replace
 
 from .source import Line, aligned, clean, cyr, join, key
 from .imprint import ENGLISH, english_citations
@@ -89,6 +90,28 @@ def _subtitles(a, selected):
     return selected
 
 
+def _media_ocr_review(a, main, label):
+    """Use the review line before a merged OCR byline, corroborated by the PDF."""
+    row = next((r for r in a.ocr_lines(main.page) if r.y > main.bottom - 2), None)
+    if not row or row.y - main.bottom > 26 or abs(row.x - main.x) > 4:
+        return [main]
+    # The unified text can include the previous page's footer. Independent
+    # readings retain the original newline separating the authors.
+    block = a.ocr(main.page)["unified"][-row.block - 1]
+    readings = {}
+    for channel, parts in block.get("members", {}).items():
+        if not parts:
+            continue
+        first = (parts[0].get("text") or "").partition("\n")[0]
+        first = clean(re.sub(r"(?:\^\{\d+\}|<sup>\d+</sup>|[¹²³⁴⁵⁶⁷⁸⁹]+)$", "", first))
+        if first.startswith(label) and first.isupper() and re.search(r"\b(?:19|20)\d{2}\.?$", first):
+            readings.setdefault(first, set()).add(channel)
+    for text, channels in readings.items():
+        if len(channels) >= 2 and any(key(r.text).startswith(key(main.text + text)) for r in a.lines(main.page)):
+            return [main, replace(row, text=text)]
+    return [main]
+
+
 def band(a):
     code = a.profile
     if code == "media" and len(a.first) < 8:
@@ -117,7 +140,17 @@ def band(a):
     if code == "school" and any(l.text.startswith("СТАРТУЕТ в ") for l in a.first):
         return [l for l in a.first if l.size == 18 and l.bold and l.y < 240]
     if code == "foresight" and any(l.text == "СЕКЦИЯ" for l in a.first[:7]):
-        return [l for l in a.first if l.y < 147 and l.size >= 12]
+        rows = [l for l in a.first if l.y < 147 and l.size >= 12]
+        date = next((l for l in a.first if rows and l.y > rows[-1].bottom - 2), None)
+        if (
+            date
+            and date.y - rows[-1].bottom < 12
+            and abs(date.x + date.end - a.w) < 14
+            and 11 <= date.size <= 13
+            and re.fullmatch(r"\d{1,2}[–−-]\d{1,2} [а-яё]+ (?:19|20)\d{2} г\.", date.text)
+        ):
+            rows.append(date)
+        return rows
     if code == "demography" and "ОБРАЩЕНИЕ ГЛАВНОГО РЕДАКТОРА" in a.first[0].text:
         return a.first[:1]
     if code == "sociology":
@@ -276,6 +309,25 @@ def _english_citation(a):
 def _media_subtitle(a, span):
     """Follow an attached subtitle across a change of weight or font size."""
     first = span[0]
+    # A book's authors can be printed between its English title and the
+    # review label. Never take an ordinary "By ..." line as a subtitle.
+    later = [r for r in a.lines(first.page) if r.y > span[-1].y + 2]
+    if len(later) >= 3:
+        credit, label, reviewer = later[:3]
+        if (
+            re.match(r"^By\s+\S", credit.text, re.I)
+            and re.fullmatch(r"\(book review\)", label.text, re.I)
+            and credit.block == label.block == span[-1].block
+            and credit.bold and not label.bold
+            and 13 <= credit.size <= 15 and 11 <= label.size <= 13
+            and abs(credit.x - first.x) < 4 and abs(label.x - first.x) < 4
+            and abs(credit.y - span[-1].bottom) < 5 and abs(label.y - credit.bottom) < 5
+            and reviewer.bold and reviewer.block != label.block and reviewer.x > label.x + 45
+        ):
+            cited = key("Рецензия на " + credit.text[3:] + " ".join(r.text for r in span))
+            if cited in key(" ".join(r.text for r in a.first)):
+                span.extend([credit, label])
+                return
     extra = []
     for row in a.lines(first.page):
         last = extra[-1] if extra else span[-1]
@@ -304,6 +356,78 @@ def _media_subtitle(a, span):
         span.extend(extra)
 
 
+def _sociology_subtitle(a, span):
+    """Mirror a printed Russian subtitle only when the English page prints its own band."""
+    russian = " ".join(r.text for r in a.title_rows)
+    last = span[-1]
+    later = [r for r in a.lines(last.page) if r.y > last.bottom - 2]
+    if not russian or not later or later[0].y - last.bottom > 22:
+        return
+    first = later[0]
+    if (
+        first.bold
+        and 13 <= first.size <= 14
+        and abs((first.x + first.end) - (last.x + last.end)) < 6
+        and re.fullmatch(r"\d{1,2} [A-Za-z]+ \d{4} [—–-] \d{1,2} [A-Za-z]+ \d{4}", first.text)
+        and re.findall(r"\d+", first.text) == re.findall(r"\d+", russian)
+    ):
+        span.append(first)
+        return
+    review = bool(
+        re.search(r"Рецензия на книгу\b", russian, re.I)
+        and re.match(r"Book review\s*:", first.text, re.I)
+    )
+    if not review and not re.search(r"конференци|семинар", russian, re.I):
+        return
+    # A single narrow-spaced, left-aligned block ends before the author and
+    # abstract columns. Stop even if the next column shares a font size.
+    extra = []
+    for row in later:
+        if row.block != first.block:
+            break
+        if abs(row.x - span[0].x) > 4 or (extra and row.y - extra[-1].bottom > 4):
+            return
+        if review:
+            if row.bold or not 11.8 <= row.size <= 12.2:
+                return
+        elif not (row.bold and 13 <= row.size <= 14.2 or row.italic and 11.8 <= row.size <= 12.2):
+            return
+        extra.append(row)
+    subtitle = " ".join(r.text for r in extra)
+    years = re.findall(r"\b(?:19|20)\d{2}\b", subtitle)
+    if not any(year in russian for year in years) or not _english(subtitle):
+        return
+    if review or re.search(r"\b(?:Conference|Seminar)\b", " ".join(r.text for r in span + extra), re.I):
+        span.extend(extra)
+
+
+def _demography_subtitle(a, span, row):
+    """A smaller bold event line can precede the English abstract."""
+    if not (
+        row and row.bold and not row.italic and 11 <= row.size < 13
+        and abs(row.x - span[0].x) <= 4 and 0 <= row.y - span[-1].bottom < 14
+        and re.match(r"^(?:Round table|Conference|Seminar|Symposium)\b", row.text, re.I)
+    ):
+        return
+    russian = " ".join(r.text for r in a.title_rows)
+    date = re.search(r"\(((?:19|20)\d{2})\)(\d{1,2})?$", row.text)
+    if not date or date[1] not in russian or not re.search(
+        r"круглый стол|конференци|семинар|симпозиум", russian, re.I
+    ):
+        return
+    if date[2]:
+        # Footnote numbers are removed only when both the PDF's raised glyph
+        # and the corresponding note on this page identify the same marker.
+        base = row.text[: date.start(2)]
+        marks = a.pages[row.page - 1].get("note_markers", {})
+        if not any(marker == date[2] and plain == base for marker, plain in marks.values()):
+            return
+        if not any(r.y > a.h * 0.55 and r.text.startswith(date[2] + " ") for r in a.lines(row.page)):
+            return
+        row = replace(row, text=base)
+    span.append(row)
+
+
 def _english_title(a):
     # The second title is normally beside the English abstract. Take only a
     # contiguous display band and reject running headers, names and headings.
@@ -330,7 +454,8 @@ def _english_title(a):
                     and _english(line.text)
                     and not re.match(r"ACKNOWLEDG|REFERENCES", line.text)
                 ):
-                    return line.text, [line]
+                    span = _media_ocr_review(a, line, "REVIEW FOR THE BOOK:")
+                    return join((r.text for r in span), article=a), span
     low, high = limits[code]
     for p in range(a.start + 1, a.count + 1):
         raw = a.pages[p - 1]["lines"]
@@ -375,6 +500,7 @@ def _english_title(a):
                     r"^\[.+\((?:19|20)\d{2}\)", following.text
                 ):
                     continue
+                _demography_subtitle(a, span, following)
             if code == "media":
                 _media_subtitle(a, span)
             text = join((r.text for r in span), article=a).strip("*† ")
@@ -401,12 +527,62 @@ def _clean_english(a, text, proof):
     return clean(text.replace(" * ", " "))
 
 
+def _translated_heading(a, cover):
+    """A translation editor's preface may have a separate display title.
+
+    Require the translated paper's own byline and abstract, and corroborate
+    its heading and author with the running head on the very first page.
+    Keep the original article pagination, which includes the introduction.
+    """
+    if a.profile != "media" or not cover or cover[0].page != 1:
+        return None
+    if not any(
+        re.fullmatch(r"\(?научный редактор перевода\)?", row.text, re.I)
+        and 0 <= row.y - cover[-1].bottom < 100 for row in a.first
+    ):
+        return None
+    if any(re.match(r"^Аннотация\s*:", r.text, re.I) for r in a.first):
+        return None
+    running = {key(r.text) for r in a.first if r.y < 105 and 9 <= r.size <= 12}
+    matches = []
+    for page in range(2, min(a.count, 8) + 1):
+        rows = a.lines(page)
+        for n, row in enumerate(rows[:-1]):
+            if not (
+                110 < row.y < 320 and row.bold and 14 <= row.size <= 18
+                and cyr(row.text) and row.text.isupper() and key(row.text) in running
+            ):
+                continue
+            author = rows[n + 1]
+            if not (
+                author.bold and 10 <= author.size < row.size and key(author.text) in running
+                and re.fullmatch(r"[А-ЯЁ][а-яё-]+\s+(?:[А-ЯЁ]\.\s*){1,2}", author.text)
+                and 0 <= author.y - row.bottom < 55
+            ):
+                continue
+            below = [r for r in rows[n + 2:] if author.y < r.y < author.y + 300]
+            if any(re.match(r"^Переводчик(?:и)?\s*:", r.text, re.I) for r in below) and any(
+                re.match(r"^Аннотация\s*:", r.text, re.I) for r in below
+            ):
+                matches.append([row])
+    return matches[0] if len(matches) == 1 else None
+
+
 def apply(a, meta):
     rows = band(a)
     a.title_rows = rows
-    value = title_value(a, rows)
+    # A shared review/byline OCR block is evidence for the text only. Keep
+    # the byline search boundary above it so the first affiliation survives.
+    proof = rows
+    if a.profile == "media" and len(rows) == 1 and rows[0].block < 0:
+        proof = _media_ocr_review(a, rows[0], "РЕЦЕНЗИЯ НА:")
+    translation = _translated_heading(a, proof)
+    if translation:
+        proof = translation
+    value = title_value(a, proof)
     if value and cyr(value) and 3 <= len(value) < 600:
-        a.set(meta, "title", value, rows, "ru_printed_title")
+        rule = "ru_translated_title" if translation else "ru_printed_title"
+        a.set(meta, "title", value, proof, rule)
     if a.start > 1:
         folios = [l for l in a.first if l.y > a.h * 0.90 and l.text.isdigit()]
         if folios:
@@ -417,6 +593,15 @@ def apply(a, meta):
     secondary, proof = _english_title(a)
     if secondary:
         secondary = _clean_english(a, secondary, proof)
+        if a.profile == "sociology":
+            # The subtitle can itself be a multilingual bibliographic citation.
+            # Preserve its original script instead of transliterating initials.
+            extended = proof.copy()
+            _sociology_subtitle(a, extended)
+            if len(extended) > len(proof):
+                extra = join((r.text for r in extended[len(proof) :]), article=a)
+                if len(secondary) + 1 + len(extra) < 550:
+                    secondary, proof = secondary + " " + extra, extended
         a.set(meta, "title_en", secondary, proof, "ru_printed_title_en")
     elif meta.get("title_en"):
         a.clear(meta, "title_en", "ru_no_english_title_band")

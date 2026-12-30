@@ -117,6 +117,23 @@ def _skip(a, row):
     return False
 
 
+def _continuation_date(a, prev, row):
+    """A wrapped publication date may resemble a footnote number."""
+    return (
+        a.profile == "world"
+        and prev.page == row.page
+        and prev.block == row.block >= 0
+        and abs(row.x - prev.x) < 1
+        and abs(row.size - prev.size) < .2
+        and 7 < row.y - prev.y < 16
+        and re.search(r"(?:19|20)\d\d\.$", prev.text)
+        and re.match(
+            r"^(?:[12]?\d|3[01])\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)"
+            r"\.?\s+Режим доступа:\s+https?://", row.text
+        )
+    )
+
+
 def _refs_region(a, rows, head):
     """Only the primary list; do not join translated abstracts or an appendix."""
     tail = []
@@ -159,7 +176,8 @@ def _refs_region(a, rows, head):
         if a.profile in ("hse", "demography", "sociology", "world", "society"):
             if notes_page == l.page:
                 continue
-            if tail and _begins_note(a, l, source[i + 1] if i + 1 < len(source) else None):
+            if (tail and _begins_note(a, l, source[i + 1] if i + 1 < len(source) else None)
+                    and not _continuation_date(a, tail[-1], l)):
                 notes_page = l.page
                 continue
         if (
@@ -264,6 +282,28 @@ def _numbered(rows):
     return entries
 
 
+def _continued_organisation(a, lines, row):
+    """Verify a split name by another printed occurrence and a merged OCR block."""
+    from . import reference_overlap
+
+    prev = lines[-1]
+    if (row.page != prev.page + 1 or prev.y < a.pages[prev.page - 1]["h"] * .84
+            or row.y > a.pages[row.page - 1]["h"] * .16 or abs(row.size - prev.size) > .2):
+        return False
+    before = re.search(r"\b[A-Z][a-z]{5,}$", prev.text)
+    after = re.match(r"^([A-Z][a-z]+(?: [a-zA-Z]+){1,6})\. Режим доступа: https?://", row.text)
+    if not before or not after or not re.search(r"[a-z] [A-Z]", after[1]):
+        return False
+    phrase = before[0] + " " + after[1]
+    if len(phrase) < 25 or phrase not in a.full:
+        return False
+    uid = a.location(lines).get("uid")
+    nxt = a.location(row).get("uid")
+    block = reference_overlap._source(a, row.page, nxt) if nxt else None
+    proof = (block or {}).get("cross_page") or {}
+    return bool(uid and proof.get("role") == "head" and proof.get("merged_into") == uid)
+
+
 def _hanging(a, rows):
     """Follow hanging indents or paragraph starts for the unnumbered journals."""
     if not rows:
@@ -303,6 +343,8 @@ def _hanging(a, rows):
                 )
                 and bool(re.match(r"^[A-ZА-ЯЁÀ-Ý«“\d]", row.text))
             )
+            if begin and last and a.profile == "world" and row.page != last.page:
+                begin = not _continued_organisation(a, entries[-1][1], row)
         elif a.profile == "hse":
             begin = begin or (
                 (
@@ -1303,17 +1345,309 @@ def _recover(a, meta, rows, head):
     )
     if changed:
         values = [_entry(a, *item) for item in candidates]
+        rule = "ru_printed_reference_list"
+        if a.profile == "world" and values != refs:
+            proof = []
+            for index, (_, lines, raw) in enumerate(candidates):
+                for offset, (prev, nxt) in enumerate(zip(lines, lines[1:]), start=1):
+                    if _continuation_date(a, prev, nxt):
+                        action = "wrapped_date"
+                    elif prev.page != nxt.page and _continued_organisation(a, lines[:offset], nxt):
+                        action = "continued_organisation"
+                    else:
+                        continue
+                    proof.append(dict(index=index, action=action, page=prev.page, page_end=nxt.page,
+                                      lines=[prev.text, nxt.text], raw=raw))
+            if proof:
+                rule = "ru_world_reference_boundary"
+                a.evidence["world_reference_boundary"] = dict(rule=rule, items=proof)
         a.set(
             meta,
             "references",
             values,
             rows[head.first : head.last + 1] + candidates[0][1],
-            "ru_printed_reference_list",
+            rule,
         )
 
 
+def _bibliography_footer(a, head):
+    """Require a body superscript, a separate small-print area and matching OCR."""
+    if a.profile != "foresight" or key(head.text) != "библиография" or head.block < 0:
+        return []
+    p = head.page
+    page = a.pages[p - 1]
+    h = page["h"]
+    rows = a.rows(p)
+    marks = set()
+    for i, (numbers, _) in (page.get("note_markers") or page.get("superscripts") or {}).items():
+        if rows[int(i)].y < head.y:
+            marks.update(re.findall(r"\d+", numbers))
+    if not marks:
+        return []
+    below = sorted((l for l in rows if head.y < l.y < h * .945), key=lambda l: l.y)
+    fine = [l for l in below if l.y > h * .82 and 7.8 <= l.size <= 8.2]
+    if not fine or below[-len(fine):] != fine:
+        return []
+    prior = below[:-len(fine)]
+    if (len(prior) < 2 or not all(8.6 <= r.size <= 9.4 for r in prior[-2:])
+            or fine[0].y < prior[-1].bottom + 4 or abs(fine[0].x - min(l.x for l in prior)) > 2):
+        return []
+    groups = []
+    for l in fine:
+        start = re.match(r"^([1-9]\d{0,2})\s+(?=https?://|[А-ЯЁ])", l.text)
+        if start:
+            number = start[1]
+            if (number not in marks or abs(l.x - fine[0].x) > 1
+                    or groups and int(number) != int(groups[-1][0]) + 1):
+                return []
+            groups.append((number, [l]))
+        elif groups and 3 <= l.x - fine[0].x <= 9 and l.y - groups[-1][1][-1].y <= 12:
+            groups[-1][1].append(l)
+        else:
+            return []
+    ocr = a.ocr(p)
+    ratio = h / (ocr.get("h") or h)
+    found = []
+    for number, lines in groups:
+        raw = _join(lines)
+        k = key(raw)
+        supported = []
+        for b in ocr.get("unified", ()):
+            if b.get("type") != "Footnote" or not b.get("box"):
+                continue
+            if not b["box"][1] * ratio - 16 <= lines[0].y <= b["box"][3] * ratio + 7:
+                continue
+            readings = [b.get("main_text"), *(r.get("text") for r in b.get("readings") or [])]
+            for value in readings:
+                text = key(re.sub(r"<[^>]+>", "", value or ""))
+                if len(k) >= 30 and k[:14] in text and k[-14:] in text:
+                    supported.append(b["uid"])
+                    break
+        if len(supported) != 1:
+            return []
+        found.append((number, lines, raw, supported[0]))
+    return found
+
+
+def _separate_footer(a, meta, head):
+    """Relocate only printed notes swallowed whole by the first hanging-list page."""
+    found = _bibliography_footer(a, head)
+    if not found:
+        return
+    from . import reference_overlap as overlap
+
+    refs = meta.get("references") or []
+    notes = meta.get("footnote_refs") or []
+    spans = meta.get("citation_spans") or []
+    if (overlap._protect(a, meta, refs, spans)
+            or "footnote_refs" in (getattr(a, "protected", None) or ())
+            or any(overlap._manual(r) or r["page"] >= head.page for r in notes)
+            or any(s.get("linked_notes") or s.get("candidate_refs") for s in spans)):
+        return
+    page_refs = [i for i, r in enumerate(refs) if r.get("page") == head.page]
+    if not page_refs or page_refs[0] or page_refs[-1] == len(refs) - 1:
+        return
+    dropped = []
+    extra = []
+    proof = []
+    for number, lines, raw, uid in found:
+        hits = [i for i in page_refs if refs[i].get("raw") == raw]
+        if len(hits) == 1:
+            r = refs[hits[0]]
+            if (r.get("style") != "authoryear" or r.get("num") is not None
+                    or (r.get("confidence") or {}).get("source") != "ru_printed_reference"):
+                return
+            dropped.append(hits[0])
+        elif hits or not dropped or any(key(raw)[:25] in key(r.get("raw")) for r in refs):
+            return
+        # Unlisted adjacent prose notes need all the same positive evidence.
+        proof.append(dict(num=number, raw=raw, page=head.page, y=lines[0].y, ocr_uid=uid))
+        extra.append(_entry(a, number, lines, raw[len(number):].lstrip(), note=True))
+    if not dropped or dropped[0] < 2 or page_refs[-len(dropped):] != dropped:
+        return
+    if any(link["index"] in dropped for s in spans for link in s.get("linked_refs") or ()):
+        return
+    keep = [i for i in range(len(refs)) if i not in dropped]
+    remap = {old: new for new, old in enumerate(keep)}
+    final = [refs[i] for i in keep]
+    linked = []
+    for span in spans:
+        links = span.get("linked_refs")
+        if links:
+            links = [dict(r, index=remap[r["index"]]) for r in links]
+            span = dict(span, linked_refs=links)
+        linked.append(span)
+    if not overlap._valid(linked, final):
+        return
+    rule = "ru_bibliography_footer"
+    a.evidence["bibliography_footer"] = dict(
+        rule=rule, page=head.page, notes=proof,
+        previous=[dict(index=i, record=refs[i]) for i in dropped],
+        old_to_new=[remap.get(i) for i in range(len(refs))],
+    )
+    meta["references"] = final
+    meta["footnote_refs"] = notes + extra
+    a.changes["references"] = a.changes["footnote_refs"] = rule
+    if linked != spans:
+        meta["citation_spans"] = linked
+        a.changes["citation_spans"] = rule
+    audit = meta.setdefault("footnote_ref_validation", {})
+    audit.update(entry_count=len(notes) + len(extra),
+                 per_page=dict(Counter(str(n["page"]) for n in notes + extra)))
+    audit["candidate_blocks"] = max(audit.get("candidate_blocks", 0), audit["entry_count"])
+
+
+def _hanging_repetitions(a, meta, head):
+    """Check suspicious OCR regions against individual printed hanging indents."""
+    if a.profile != "foresight" or key(head.text) != "библиография":
+        return
+    from . import reference_overlap as overlap, foresight_sections as sections
+
+    refs = meta.get("references") or []
+    spans = meta.get("citation_spans") or []
+    if (overlap._protect(a, meta, refs, spans)
+            or any(s.get("linked_notes") or s.get("candidate_refs") for s in spans)
+            or any(v.get("source_review") for v in [*refs, *spans])):
+        return
+    # Limit the full layout scan to the two kinds of overlapping OCR output.
+    blocks = defaultdict(list)
+    long = []
+    for i, r in enumerate(refs):
+        if (r.get("style") != "authoryear" or not r.get("uid")
+                or (r.get("confidence") or {}).get("source") != "layoutx_region"):
+            continue
+        raw = r.get("raw") or ""
+        if not r.get("num") and len(raw) >= 90:
+            blocks[r["page"], r["uid"], sections._key(raw)[:60]].append(i)
+        elif i and len(raw) >= 500 and re.match(r"^[1-9]\d?\s+[A-Z]", raw):
+            long.append(i)
+    # Ordinary copies are already reconciled later. Only attempt a linked
+    # reading with a spurious OCR letter in the DOI and an unlinked witness.
+    cited = {v["index"] for span in spans for v in span.get("linked_refs") or []}
+    pairs = []
+    for slots in blocks.values():
+        if len(slots) != 2:
+            continue
+        i, other = slots
+        left = refs[i].get("doi") or ""
+        right = refs[other].get("doi") or ""
+        if i in cited and other not in cited and right and len(left) == len(right) + 1:
+            if any(c.isalpha() and left[:j] + left[j + 1:] == right for j, c in enumerate(left)):
+                pairs.append(slots)
+    if not long and not pairs:
+        return
+    scan = sections._scan(a)
+    if not scan or scan[0] != head:
+        return
+    _, rows = scan
+    text, keys, mapping, _, _ = sections._map(a, meta, head, rows)
+    changed = {}
+    removed = {}
+    proofs = []
+    cache = {}
+    for i in long:
+        # The leading numeral repeats the tail of the preceding printed DOI.
+        # Every subsequent work also exists independently in the same OCR block.
+        r = refs[i]
+        label, _, tail = r["raw"].partition(" ")
+        prior = mapping.get(i - 1, [])
+        if len(prior) != 1 or str(r.get("num")) != label or not tail:
+            continue
+        j = prior[0] + 1
+        if j >= len(rows) or rows[j][0].page != r["page"] or rows[j - 1][-1].page != r["page"]:
+            continue
+        doi_tail = r"10\.\d{4,9}/\S+[-_]" + label + "$"
+        if not all(re.search(doi_tail, re.sub(r"\s+", "", q)) for q in [text[j - 1], refs[i - 1]["raw"]]):
+            continue
+        s = sections._key(tail)
+        if not s.startswith(keys[j]) or len(keys[j]) < 60:
+            continue
+        end = j + 1
+        while end < len(rows) and i + end - j < len(refs):
+            pos = i + end - j
+            if (mapping.get(pos) != [end] or refs[pos].get("uid") != r["uid"]
+                    or rows[end][-1].page != r["page"] or keys[end][:30] not in s):
+                break
+            end += 1
+        if end < j + 3 or not sections._same(s, "".join(keys[j:end])):
+            continue
+        proof = sections._support(a, rows[j], text[j], cache)
+        if not proof or proof["uid"] != r["uid"]:
+            continue
+        item = sections._new(a, rows[j], text[j], proof)
+        if not item or not item.get("doi") or item["doi"] != r.get("doi"):
+            continue
+        changed[i] = item
+        proofs.append(dict(proof, action="overlapping_tail", index=i, next_works=end - j - 1,
+                           preceding_doi=refs[i - 1].get("doi"), printed=text[j]))
+    for i, other in pairs:
+        first = mapping.get(i, [])
+        if len(first) != 1 or mapping.get(other) != first:
+            continue
+        j = first[0]
+        # Multiple printings or a different article sharing a title are ambiguous.
+        if (sum(k[:60] == keys[j][:60] for k in keys) != 1
+                or any(k not in (i, other) and j in js for k, js in mapping.items())
+                or refs[i].get("year") != refs[other].get("year")):
+            continue
+        proof = sections._support(a, rows[j], text[j], cache)
+        if not proof or proof["uid"] != refs[i]["uid"]:
+            continue
+        item = sections._new(a, rows[j], text[j], proof)
+        if (not item or not item.get("doi") or item["doi"] != refs[other].get("doi")
+                or item["year"] != refs[i].get("year")):
+            continue
+        changed[i] = item
+        removed[other] = i
+        proofs.append(dict(proof, action="same_printed_entry", index=i, duplicate=other, printed=text[j]))
+    if not changed:
+        return
+    keep = [i for i in range(len(refs)) if i not in removed]
+    remap = {old: new for new, old in enumerate(keep)}
+    final = [changed.get(i, refs[i]) for i in keep]
+    linked = []
+    for span in spans:
+        links = []
+        for link in span.get("linked_refs") or []:
+            ix = link["index"]
+            if ix in removed:
+                return
+            if ix in changed:
+                item = changed[ix]
+                # Two-letter surnames need a literal author-year match.
+                if (not sections._recognise(span, item["raw"])
+                        and key(span.get("citation_text")) != key(item["raw"].split()[0] + item["year"])):
+                    return
+            new = remap[ix]
+            links.append({**link, **overlap._target(final[new], new)})
+        linked.append(dict(span, linked_refs=links) if links else span)
+    if not overlap._valid(linked, final):
+        return
+    rule = "ru_hanging_repetition"
+    a.evidence["repeated_reference"] = dict(
+        rule=rule, proofs=proofs, old_to_new=[remap.get(i) for i in range(len(refs))],
+        previous=[dict(index=i, record=refs[i]) for i in sorted(set(changed) | set(removed))],
+        old_citations={str(i): s for i, s in enumerate(spans) if s != linked[i]},
+    )
+    meta["references"] = final
+    a.changes["references"] = rule
+    if linked != spans:
+        meta["citation_spans"] = linked
+        a.changes["citation_spans"] = rule
+
+
 def apply(a, meta):
-    for field in ("references", "footnote_refs", "citation_spans"):
+    from . import reference_overlap
+
+    # The three lists form one graph. Rebuilding any one of them can move
+    # user-verified targets even when a protected record itself is unmodified.
+    fields = ("references", "footnote_refs", "citation_spans")
+    if (set(fields).intersection(getattr(a, "protected", None) or ())
+            or meta.get("manual") or meta.get("manual_note") or meta.get("protected")
+            or any(reference_overlap._manual(r) or r.get("source_review")
+                   for k in fields for r in meta.get(k) or ())):
+        return
+    for field in fields:
         values = meta.setdefault(field, [])
         if a.start > 1:
             keep = [v for v in values if (v.get("page") or a.start) >= a.start]
@@ -1378,6 +1712,9 @@ def apply(a, meta):
         from .sidenotes import add_side_notes
 
         add_side_notes(a, meta, before)
+        if head:
+            _separate_footer(a, meta, rows[head.first])
+            _hanging_repetitions(a, meta, rows[head.first])
     if not head:
         _split_note_sources(a, meta)
         if not form:

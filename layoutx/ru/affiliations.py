@@ -383,9 +383,53 @@ def _institution(a, text):
     )
 
 
-def extract(a):
+_SUPERVISOR = re.compile(
+    rf"^Научный руководитель\s*[:–—-]\s*({PERSON_WORD})\s+{PERSON_WORD}\s+{PERSON_WORD}(?=\s*[,–—-])"
+)
+_REPORT_CREDIT = re.compile(r"(?<=\.)\s+АВТОРЫ ДОКЛАДА:\s*(?=[А-ЯЁ]\.\s*[А-ЯЁ]\.\s*[А-ЯЁ]{2})")
+_STUDENT_GROUP = re.compile(
+    rf"^(\d{{1,3}})\s+({PERSON_WORD})\s+{PERSON_WORD}\s+{PERSON_WORD}\s*[–—-]\s*"
+    r"студент(?:ка)? группы [А-ЯЁA-Z0-9-]+\s*\.?$"
+)
+
+
+def _author_scope(a, rows, separate):
+    """Keep a separately credited person's note outside the author institution."""
+    if not a.byline_rows or a.profile not in ("society", "demography"):
+        return rows
+    for i, row in enumerate(rows):
+        if a.profile == "society":
+            match = _SUPERVISOR.match(row.text)
+            if not match or not any(l.page == row.page and l.y < row.y for l in a.byline_rows):
+                continue
+            # Explicitly credited coauthors can also be supervisors.
+            if any(key(match[1]) in key(line.text) for line in a.byline_rows):
+                continue
+            if not ORG.search(join(l.text for l in rows[i:])):
+                continue
+            kept, rule = rows[:i], "ru_separate_supervisor"
+        else:
+            match = _REPORT_CREDIT.search(row.text)
+            if not match or len(a.byline_rows) != 1 or not ORG.search(a.byline_rows[0].text):
+                continue
+            kept = rows[:i] + [replace(row, text=row.text[:match.start()])]
+            if not ORG.search(join(l.text for l in kept)):
+                continue
+            rule = "ru_separate_report_credit"
+        if separate is not None:
+            separate.append(
+                dict(a.location(rows), rule=rule, lines=[dict(a.location(l), text=l.text) for l in rows])
+            )
+        return kept
+    return rows
+
+
+def extract(a, *, separate=None):
     notes = []
     for rows in groups(a):
+        rows = _author_scope(a, rows, separate)
+        if not rows:
+            continue
         raw = join(l.text for l in rows)
         if a.profile == "foresight" and "@" in raw and not re.match(r"^[IVX]+\s", raw):
             # Keep raised post markers in the evidence, outside the name of the department.
@@ -477,6 +521,21 @@ def _absence_reason(a):
             return "两条署名脚注仅列个人项目、授课情况、自媒体及联系方式，未注明任职机构。"
         if re.search(r"выпускни[кц].*программы профессиональной переподготовки", notes, re.IGNORECASE):
             return "署名脚注只给出进修课程、结业年份及联系方式，未列单位。"
+    if a.profile == "society" and len(a.byline_rows) == 1:
+        # A class identifier is not an institution. Require the entire note area,
+        # the same byline number and surname, and an independently named supervisor.
+        rows = zone(a)
+        if len(rows) >= 2 and (student := _STUDENT_GROUP.fullmatch(rows[0].text)):
+            line = a.byline_rows[0]
+            if (
+                student[1] in re.findall(r"\d+", line.text)
+                and key(student[2]) in key(line.text)
+                and _SUPERVISOR.match(rows[1].text)
+                and ORG.search(join(l.text for l in rows[1:]))
+                and _author_scope(a, rows, None) == rows[:1]
+                and not any(re.match(r"^\d+\s*[А-ЯЁ]", l.text) for l in rows[2:])
+            ):
+                return "原文未列作者机构。署名脚注只注明班级，后列院系属于另署姓名的导师。"
     if a.profile == "media" and not ORG.search(notes):
         if re.search(
             r"Магистр медиакоммуникаций|бакалавр по специальности|Кандидат (?:искусствоведения|социологических наук)",
@@ -728,6 +787,12 @@ def _review_links(a, authors, notes):
 
 
 def apply(a, meta):
+    if a.evidence.get("text_credit") and a.byline_rows:
+        a.absent(
+            meta, "affiliations", "仅有撰稿署名，原页未列作者机构。",
+            "ru_no_author_institution", pages=[a.evidence["text_credit"]["page"]],
+        )
+        return
     if "authors" in a.absences:
         meta.setdefault("affiliations", [])
         a.absent(meta, "affiliations", _absence_reason(a), "ru_unsigned_material")
@@ -736,7 +801,10 @@ def apply(a, meta):
     proof = []
     seen = set()
     authors = meta.get("authors") or []
-    notes = extract(a)
+    separate = []
+    notes = extract(a, separate=separate)
+    if separate:
+        a.evidence["separate_credits"] = separate
     for s, rows in notes:
         k = key(s)
         if k not in seen:
@@ -770,10 +838,13 @@ def apply(a, meta):
         reason = _absence_reason(a)
         if reason:
             meta.setdefault("affiliations", [])
+            pages = sorted({1, a.count, *(l.page for l in a.section_credits or a.byline_rows)})
+            if a.profile == "society" and separate:
+                pages = sorted({note["page"] for note in separate} | {l.page for l in a.byline_rows})
             a.absent(
                 meta,
                 "affiliations",
                 reason,
                 "ru_no_author_institution",
-                pages=sorted({1, a.count, *(l.page for l in a.section_credits or a.byline_rows)}),
+                pages=pages,
             )

@@ -34,7 +34,7 @@ ENGLISH = {
     "foresight": r"Foresight (?:and|&) STI Governance|Foresight[- ]Russia",
     "hse": r"HSE Economic Journal",
     "world": r"Contemporary World Economy",
-    "corporate": r"(?:E-)?Journal of [CС]orporate Finance Research|[CС]orporate Finance",
+    "corporate": r"(?:(?:E-)?Journal|J\.) of [CС]orporate Finance Research|[CС]orporate Finance",
     "sociology": r"Journal of Economic Sociology",
     "demography": r"Demographic Review",
     "informatics": r"Business Informatics",
@@ -426,9 +426,16 @@ def _english_journal(a, meta):
     if pattern:
         for p, page in enumerate(a.pages, 1):
             for raw in page["lines"]:
-                x, y, _, _, _, _, _, text = raw
+                x, y, _, bottom, _, _, _, text = raw
                 if code == "corporate":
-                    if (x > 75 and y > 48) or not ("©" in text or re.search(r"\b[А-ЯЁ]{4,}", text)):
+                    # On rotated spines the section name may be letter-spaced.
+                    spine = (
+                        x < 75
+                        and bottom - y > page["h"] * 0.35
+                        and pattern.match(text)
+                        and re.search(r"\b(?:[А-ЯЁ]\s+){3,}[А-ЯЁ]\b", text)
+                    )
+                    if (x > 75 and y > 48) or not ("©" in text or re.search(r"\b[А-ЯЁ]{4,}", text) or spine):
                         continue
                 elif code == "foresight":
                     if y < page["h"] * 0.90 or len(text) > 36:
@@ -436,18 +443,35 @@ def _english_journal(a, meta):
                 elif code == "hse":
                     if y > 105 and p > 2:
                         continue
+                elif code == "media" and y >= page["h"] * 0.84:
+                    # Some even pages print the imprint just above the usual footer.
+                    if not re.fullmatch(
+                        r"(?:\d+\s+)?(?:©\s*)?Communications?[. ]+Media[. ]+Design,\s*"
+                        r"Vol(?:ume|\.)\s*\d+,\s*№\s*\d+,\s*(?:19|20)\d\d(?:\s+\d+)?",
+                        text,
+                        re.I,
+                    ):
+                        continue
                 elif y > 80 and y < page["h"] * 0.87:
                     continue
                 rows = [Line(p, *raw)]
                 match = pattern.search(text)
                 if not match:
                     continue
+                # An entry in the bibliography may itself mention the same journal.
+                # Require a masthead, not just a title and a year near the page edge.
+                if code in ("demography", "informatics", "media") and not re.fullmatch(
+                    r"(?:\d+\s+)?(?:©\s*)?", text[: match.start()]
+                ):
+                    continue
                 if code in ("media", "society", "demography", "world", "sociology", "informatics"):
                     if not (YEAR.search(text) or NUMBER.search(text) or "©" in text):
                         continue
                 if code == "hse" and y > 105 and not (YEAR.search(text) or "журнал" in text.lower()):
                     continue
-                value = match.group().replace("С", "C").replace("с", "c")
+                value = match.group()
+                if not value.lower().startswith("j. of "):
+                    value = value.replace("С", "C").replace("с", "c")
                 a.set(meta, "journal_en", value, rows, "ru_printed_journal_en")
                 return
     if meta.get("journal_en"):

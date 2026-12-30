@@ -132,5 +132,9 @@ def apply(a, meta, language, *, protected=()):
         ref_parts.apply(a, meta, language)
         work_dates.apply(a, meta, language)
         printed_dates.apply(a, meta, language)
+        if language == "ru":
+            from . import printed_refcheck
+
+            printed_refcheck.apply(a, meta, language)
         _review(a, meta, language, protected)
     return {k for k in _LISTS if a.changes.get(k) != before[k]}

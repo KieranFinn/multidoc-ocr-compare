@@ -37,17 +37,66 @@ def _clean_terms(raw):
         elif ch in ")]»":
             depth = max(0, depth - 1)
         elif ch in delimiter and not depth:
+            # «Иное, чем …» is a comparative construction within a term.
+            # Retain the printed comma, including inflected forms of иной.
+            if (
+                ch == ","
+                and re.match(r"\s+чем\s+\w", s[pos + 1:], re.I)
+                and re.search(r"\bин(?:ой|ая|ое|ые|ого|ому|ым|ом|ую|ых|ыми)\s*$", s[begin:pos], re.I)
+            ):
+                continue
             parts.append(s[begin:pos])
             begin = pos + 1
     parts.append(s[begin:])
     for part in parts:
-        part = clean(part).strip(":.•*; ")
+        part = clean(part).strip(":.•*;, ")
         if not part or part.isnumeric() or key(part) in ("ключевыеслова", "keywords"):
             continue
         if len(part) > 180 or "@" in part or "http" in part.lower():
             break
         values.append(part)
     return values
+
+
+def _parallel_terms(values):
+    """Verify mixed delimiters against the other printed list on this article."""
+    if not {"keywords", "keywords_en"} <= values.keys():
+        return
+    left, right = sorted(("keywords", "keywords_en"), key=lambda k: len(values[k][0]))
+    terms, rows = values[left]
+    parallel, other = values[right]
+    if len(terms) >= len(parallel) or any(l.block < 0 for l in rows + other):
+        return
+    # Require two independently labelled lists and an unambiguous parallel
+    # list. A bilingual parenthesis or a list with only commas is insufficient.
+    if rows == other or not all(KW.match(group[0].text) for group in (rows, other)):
+        return
+    if not all(";" in " ".join(l.text for l in group) for group in (rows, other)):
+        return
+    if any("," in t for t in parallel):
+        return
+    result = []
+    for term in terms:
+        if "," not in term:
+            result.append(term)
+            continue
+        # Keep titles, parentheticals, decimal numbers, suspended prefixes
+        # and modifiers intact. Split only whole phrases already in print.
+        if re.search(r"""[()\[\]«»“”"]|-,|,(?!\s)|,\s+(?:and|or|и|или|чем|котор\w*|which|who)\b""", term, re.I):
+            return
+        parts = re.split(r",\s+", term)
+        if any(len(key(t)) < 2 or t.isnumeric() for t in parts):
+            return
+        for j, part in enumerate(parts, len(result)):
+            if j >= len(parallel):
+                return
+            if re.search(r"\b(?:и|или|and|or)\b", part, re.I) and not re.search(
+                r"\b(?:и|или|and|or)\b", parallel[j], re.I
+            ):
+                return
+        result.extend(parts)
+    if len(result) == len(parallel):
+        values[left] = result, rows
 
 
 def _candidate(rows, start, article=None):
@@ -170,10 +219,47 @@ def find(a):
     return results
 
 
+def _ocr_word_list(a, items, rows):
+    """Correct one extra OCR letter only against a fully delimited native list."""
+    if len(rows) != 1 or rows[0].block >= 0 or len(items) < 3:
+        return items
+    matches = [
+        m[1]
+        for line in a.rows(rows[0].page)
+        if (m := re.search(r"Ключевые\s*слова\s*:\s*(.+?)\s*Введение", line.text, re.I))
+    ]
+    if len(matches) != 1:
+        return items
+    native = _clean_terms(matches[0])
+    if len(native) != len(items):
+        return items
+    def compact(v):
+        return "".join(v.split())
+
+    diff = [i for i, s in enumerate(items) if compact(s) != compact(native[i])]
+    if len(diff) != 1:
+        return items
+    i = diff[0]
+    term = items[i]
+    target = compact(native[i])
+    if len(target) + 1 != len(compact(term)):
+        return items
+    variants = {
+        term[:n] + term[n + 1:]
+        for n, ch in enumerate(term) if ch.isalpha() and compact(term[:n] + term[n + 1:]) == target
+    }
+    if len(variants) == 1:
+        return [*items[:i], variants.pop(), *items[i + 1:]]
+    return items
+
+
 def apply(a, meta):
     values = find(a)
+    _parallel_terms(values)
     if "keywords" in values:
         items, proof = values["keywords"]
+        items = _ocr_word_list(a, items, proof)
+        values["keywords"] = items, proof
         pair = re.search(r"\s*\(([a-zA-Z][a-zA-Z ,\-']{25,})\)$", items[-1])
         if pair and pair[1].count(",") >= 2:
             items[-1] = items[-1][: pair.start()]

@@ -25,14 +25,19 @@ def extract(article, meta, audit, *, protected=()):
         terms,
     )
 
+    protected = frozenset(protected)
     protected_fields = {k: deepcopy(meta[k]) for k in protected if k in meta}
     if not imprint.apply(article, meta):
         return False
-    for parser in (headings, people, affiliations, terms, summaries, bibliography):
+    for parser in (headings, people, affiliations, terms, summaries):
         parser.apply(article, meta)
+    # Each citation contains positional indices into both lists. Replacing just
+    # one protected list after a split would invalidate the other two.
+    if not ({"references", "citation_spans", "footnote_refs"} & protected):
+        bibliography.apply(article, meta)
     if not ({"authors", "affiliations"} & protected_fields.keys()):
         byline_recheck.apply(article, meta)
-    revised = reconcile.apply(article, meta, "ru", protected=protected_fields)
+    revised = reconcile.apply(article, meta, "ru", protected=protected)
 
     for field, value in protected_fields.items():
         meta[field] = value
@@ -60,6 +65,9 @@ def extract(article, meta, audit, *, protected=()):
         "evidence": article.evidence,
         "protected": sorted(protected_fields),
     }
+    from . import original_review
+
+    original_review.apply(article, meta, audit, protected=protected)
     return True
 
 

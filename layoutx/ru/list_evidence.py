@@ -92,7 +92,15 @@ def synchronize_supplements(meta, audit, changes, revised=()):
         "ru_printed_sidenote",
         "ru_printed_citation",
         "ru_relink_printed_references",
+        "ru_bibliography_footer",
+        "ru_hanging_repetition",
+        "ru_world_reference_boundary",
     }
     added = {k: rule for k, rule in changes.items() if rule in rules or k in revised}
+    if changes.get("references") == "ru_world_reference_boundary":
+        # Restoring the boundary may also change which rows count as notes.
+        for field in ("footnote_refs", "citation_spans"):
+            if field in changes:
+                added[field] = changes[field]
     if added:
         synchronize_lists(meta, audit, added, audit.setdefault("pre_ru", {}))

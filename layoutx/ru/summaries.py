@@ -18,6 +18,29 @@ STOP = re.compile(
 )
 
 
+def _printed_wraps(parts):
+    """Distinguish duplicated break marks from compounds at a line end."""
+    merged = []
+    for part in parts:
+        if merged and re.search(r"[а-яё]--$", merged[-1]) and re.match("[а-яё]", part):
+            merged[-1] = merged[-1][:-1]
+        prefix = re.search(r"\b([а-яёa-z]+)-$", merged[-1], re.I) if merged else None
+        suffix = re.match(r"([а-яёa-z]+)", part)
+        if prefix and suffix:
+            first, last = prefix[1].casefold(), suffix[1]
+            compound = first + "-" + last
+            if (
+                re.fullmatch(r"во-(?:первых|вторых)|в-(?:третьих|четвертых|четвёртых)", compound)
+                or re.fullmatch(r"[a-z]{3,}-(?:based|added|objective|dimensional|industrial)", compound)
+                or re.fullmatch(r"(?:intra|inter)-industry|ex-(?:ante|post)", compound)
+                or re.search(r"[a-z]+-service-$", merged[-1], re.I) and last == "ratio"
+            ):
+                merged[-1] += part
+                continue
+        merged.append(part)
+    return merged
+
+
 def assemble(rows, *, article=None):
     """Keep PDF reading order inside each column, including printed drop caps."""
     if not rows:
@@ -41,6 +64,8 @@ def assemble(rows, *, article=None):
             pass
         else:
             parts = [parts[0] + parts[1]] + parts[2:]
+    if article is not None:
+        parts = _printed_wraps(parts)
     text = join(parts, article=article)
     text = re.sub(r"\s+([,.;:!?%])", r"\1", text)
     return re.sub(r"^[:•. \-—]+", "", text).strip()
@@ -96,6 +121,15 @@ def _marked(a, head, stop, english=False):
         end = (min(a.count, head.page + 1), a.h * 0.90)
     if profile == "foresight":
         end = (head.page, stop[1] - 2 if stop and stop[0] == head.page else a.h * 0.87)
+    if profile == "sociology" and english:
+        # A short standalone heading on the left is filtered out with the
+        # author sidebar in _stream. Read the boundary before filtering.
+        for p in range(head.page, end[0] + 1):
+            for row in a.rows(p):
+                if start < (p, row.y) < end and row.bold and re.fullmatch(
+                    r"Acknowledg(?:e)?ments?[.:]?", row.text, re.I
+                ):
+                    end = (p, row.y)
     sidebar = (
         profile == "media"
         and head.x >= 145
@@ -109,6 +143,16 @@ def _marked(a, head, stop, english=False):
 
     def allow(l):
         info = a.pages[l.page - 1]
+        if profile == "corporate" and english and stop and head.page + 1 == stop[0]:
+            # This layout carries the same 12 pt column across both margins.
+            # The running title, rotated masthead and folio lie outside it.
+            return (
+                24 <= l.y < info["h"] * 0.96
+                and 11.8 <= l.size <= 12.1
+                and l.x > 60
+                and l.bottom - l.y < 24
+                and "©" not in l.text
+            )
         if l.y > info["h"] * 0.92 or l.y < info["h"] * 0.051:
             return False
         if l.block < 0:
@@ -322,7 +366,7 @@ def _unmarked(a, stop):
                 11.8 <= l.size <= 12.1
                 and l.y >= 24
                 and l.x > 45
-                and l.y < 745
+                and l.y < (a.pages[l.page - 1]["h"] * 0.96 if l.page < stop[0] else 745)
                 and l.bottom - l.y < 24
                 and "©" not in l.text
             ),
@@ -367,6 +411,54 @@ def _continued_ocr(a, line, text):
     return [first]
 
 
+def _media_native(a, page):
+    """Require a single native abstract and word list in the same PDF block."""
+    matches = [
+        part
+        for row in a.rows(page)
+        for part in re.findall(r"Abstract\s*:\s*(.*?)\s*Key\s*words?\s*:", row.text)
+    ]
+    return "".join(matches[0].split()) if len(matches) == 1 else ""
+
+
+def _media_spelling(a, line):
+    """Retain printed spellings when OCR silently edits a single word."""
+    native = _media_native(a, line.page)
+    ocr = "".join(line.text.split())
+    if len(native) < 500 or native == ocr or native[:80] != ocr[:80] or native[-80:] != ocr[-80:]:
+        return line
+    if len(native) == len(ocr):
+        changes = [(x, y) for x, y in zip(native, ocr) if x != y]
+        if len(changes) == 1 and all(ch.isalpha() for ch in changes[0]):
+            chars = iter(native)
+            return replace(line, text="".join(ch if ch.isspace() else next(chars) for ch in line.text))
+    elif 0 < len(ocr) - len(native) <= 3:
+        # An extra short OCR word must be independently delimited. Everything
+        # else, including punctuation and case, must match the full PDF span.
+        options = []
+        for word in re.finditer(r"(?<= )[a-z]{1,3} ", line.text):
+            candidate = line.text[:word.start()] + line.text[word.end():]
+            if "".join(candidate.split()) == native:
+                options.append(candidate)
+        if len(options) == 1:
+            return replace(line, text=options[0])
+    return line
+
+
+def _media_body(a, line, text):
+    """An OCR block can put the Abstract label between two body paragraphs."""
+    parts = re.split(r"\s+(?:##\s*)?Abstract\s*:", text, flags=re.I)
+    if len(parts) == 2 and parts[1].strip():
+        combined = " ".join(part.strip() for part in parts)
+        # Require the entire body between explicit native PDF boundaries,
+        # preserving PDF punctuation and taking only the spacing from OCR.
+        native = _media_native(a, line.page)
+        if native.replace("’", "'") == "".join(combined.split()).replace("’", "'"):
+            chars = iter(native)
+            return "".join(ch if ch.isspace() else next(chars) for ch in combined)
+    return parts[0]
+
+
 def _media_translation(a, until):
     """Handle labelled OCR text merged with a journal footer, before any heuristics."""
     for p in range(max(a.start, until.page - 1), until.page + 1):
@@ -399,6 +491,36 @@ def _media_translation(a, until):
             # verified. Do not let a subsequent heuristic accept the same text.
             return []
     return None
+
+
+def _foresight_translation(a):
+    """A conference report may close with a separate two-column English lead."""
+    title = a.evidence.get("title_en", {})
+    if a.count < 2 or title.get("page") != a.count or not re.search(
+        r"\b(?:conference|symposium|forum)\b", title.get("quote", ""), re.I
+    ):
+        return []
+    rows = a.rows(a.count)
+    heading = [l for l in rows if l.bold and l.size >= 12 and l.y > a.h * 0.4 and not cyr(l.text)]
+    if not heading or not any(re.search(r"\b(?:conference|symposium|forum)\b", l.text, re.I) for l in heading):
+        return []
+    y = max(l.bottom for l in heading)
+    if not any(cyr(l.text) and len(l.text) > 20 and l.bottom < y for l in rows):
+        return []
+    band = [l for l in rows if y < l.y < a.h * 0.95]
+    caps = [l for l in band if l.size > 20 and re.fullmatch("[A-Z]", l.text)]
+    if len(caps) != 1 or caps[0].x > a.w * 0.25 or caps[0].y - y > 36:
+        return []
+    body = [l for l in band if l != caps[0]]
+    if any(not 9.3 <= l.size <= 11.5 or l.bold or cyr(l.text) or STOP.match(l.text) for l in body):
+        return []
+    left = sorted((l for l in body if l.end < a.w * 0.52), key=lambda l: l.y)
+    right = sorted((l for l in body if l.x > a.w * 0.5), key=lambda l: l.y)
+    if len(left) + len(right) != len(body) or min(len(left), len(right)) < 5:
+        return []
+    if abs(left[0].y - right[0].y) > 10 or not right[-1].text.endswith((".", "!", "?")):
+        return []
+    return [caps[0], *left, *right]
 
 
 def _demography_reply(a):
@@ -490,6 +612,8 @@ def find(a, english=False):
     stop = (until.page, until.y - 2) if until else None
     pattern = EN if english else HEAD
     if english:
+        if a.profile == "foresight" and not until:
+            return _foresight_translation(a)
         if a.profile == "demography" and not until:
             return _demography_reply(a)
         if a.profile in ("hse", "demography", "society"):
@@ -510,7 +634,7 @@ def find(a, english=False):
                             continue
                         m = re.search(r"(?:\S+@\S+\s+|^)(The (?:article|paper|study) .{90,})", l.text, re.I)
                         if m:
-                            raw = re.split(r"\s+(?:##\s*)?Abstract\s*:", m[1], flags=re.I)[0]
+                            raw = _media_body(a, l, m[1])
                             return _continued_ocr(a, l, raw)
         if not until:
             if a.profile != "media":
@@ -608,14 +732,73 @@ def _absence(a, meta):
         return "核对题名、署名后的正文起点及全文，未见单列的俄文摘要。"
 
 
+def _hse_math(a, row):
+    """Restore subscript and superscript fragments skipped by baseline alignment."""
+    text = row.text
+    end = re.search(r"\b([A-Za-z])\s+\.$", text)
+    groups = list(re.finditer(r"\(\s*([a-zA-Z])\s*\)", text))
+    if not end and not groups:
+        return row
+    raw = [
+        l for l in a.rows(row.page) if l.block == row.block and abs(l.y - row.y) < 8
+        and row.x - 1 <= l.x < row.end + 1
+    ]
+    if end:
+        bases = [l for l in raw if l.italic and l.text == end[0]]
+        if len(bases) == 1:
+            b = bases[0]
+            subs = [
+                l for l in raw if l.italic and b.x < l.x < b.end and l.y > b.y + 3
+                and l.size < b.size * 0.8 and re.fullmatch("[a-z]{1,3}", l.text)
+            ]
+            if len(subs) == 1:
+                return replace(row, text=text[:end.start()] + end[1] + "_" + subs[0].text + ".")
+    if not groups:
+        return row
+    bases = sorted((l for l in raw if l.italic and re.fullmatch("[a-zA-Z]", l.text)), key=lambda l: l.x)
+    if [l.text for l in bases] != [m[1] for m in groups]:
+        return row
+    for m, base in reversed(list(zip(groups, bases))):
+        marks = [
+            l for l in raw if re.fullmatch(r"\*{1,2}", l.text) and abs(l.x - base.end) < 2
+            and l.size < base.size * 0.8 and l.bottom < base.bottom - 2
+        ]
+        if len(marks) == 1:
+            raised = "^*" if marks[0].text == "*" else "^{**}"
+            text = text[:m.start()] + "(" + base.text + raised + ")" + text[m.end():]
+    return replace(row, text=text)
+
+
+def _school_marker(a, value):
+    """Recover a control-encoded note number only with matching page evidence."""
+    if value.count("\x04") != 1:
+        return value
+    left, right = value.split("\x04")
+    if min(len(left), len(right)) < 20 or not right.startswith("."):
+        return value
+    rows = a.ocr_lines(a.start)
+    pattern = re.compile(re.escape(left) + r"([1-9]\d?)" + re.escape(right))
+    for row in rows:
+        if match := pattern.search(row.text):
+            if any(l.text.startswith(match[1] + " См.") and l.y > row.y for l in rows):
+                return match[0]
+    return value
+
+
 def apply(a, meta):
     for english in (False, True):
         field = "abstract_en" if english else "abstract"
         proof = find(a, english)
+        if english and a.profile == "hse":
+            proof = [_hse_math(a, row) for row in proof]
+        if english and a.profile == "media" and len(proof) == 1 and proof[0].block < 0:
+            proof = [_media_spelling(a, proof[0])]
         value = assemble(proof, article=a)
+        if a.profile == "school" and not english:
+            value = _school_marker(a, value)
         if appropriate(value, english):
             rule = "ru_abstract_en" if english else "ru_abstract"
-            if english and a.profile == "demography" and "keywords_en" not in a.terms:
+            if english and a.profile in ("demography", "foresight") and "keywords_en" not in a.terms:
                 rule = "ru_translated_lead"
             if english and a.profile == "media" and any(
                 re.fullmatch(r"FROM THE EDITORIAL\s*:", l.text, re.I)
